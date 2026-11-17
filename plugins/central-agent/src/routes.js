@@ -96,6 +96,7 @@ export async function handleRoute(name, service, request, unavailableReason = nu
             title: body.title,
             taskId: body.taskId,
             intent: body.intent,
+            topic: body.topic,
           })
           return json(200, result)
         }
