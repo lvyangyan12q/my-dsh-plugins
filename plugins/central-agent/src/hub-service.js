@@ -10,9 +10,12 @@
  * 宿主会话、时钟、标识生成、存储与 git/验证端口全部通过参数注入，测试用 fake。
  *
  * 实施编排在 implementation-service.js、实施审查/返工在 review-service.js、
- * 补充通道在 followup-service.js、验收与集成在 integration-service.js；本类只做应用边界与视图组装。
- * 停止/清理/投递恢复/崩溃对账/跨工作区属后续票据，未实现。
+ * 补充通道在 followup-service.js、验收与集成在 integration-service.js；
+ * 知识背景包在 context-pack.js（派发前按索引构建，票 21）；
+ * 投递恢复（票 17）在 delivery-recovery.js，待投递正文的持久化在 delivery-outbox.js。
+ * 本类只做应用边界与视图组装。停止/清理/崩溃对账/跨工作区属后续票据，未实现。
  */
+import { join } from 'node:path'
 import { systemClock } from './clock.js'
 import { createIdFactory } from './ids.js'
 import {
@@ -24,6 +27,7 @@ import {
 import { inspectWorkspace, pathKey, samePath } from './workspace.js'
 import { assertActionAllowed } from './read-only-policy.js'
 import { buildAnalysisPrompt, buildReviewPrompt } from './prompts.js'
+import { buildKnowledgeContext } from './context-pack.js'
 import { parseAnalysisReport, parseReviewVerdict } from './report-parser.js'
 import {
   collectTaskFollowups,
@@ -37,6 +41,8 @@ import { ImplementationCoordinator } from './implementation-service.js'
 import { ImplementationReviewCoordinator } from './review-service.js'
 import { IntegrationCoordinator } from './integration-service.js'
 import { acceptanceView } from './acceptance.js'
+import { createDeliveryOutbox } from './delivery-outbox.js'
+import { createDeliveryRecovery } from './delivery-recovery.js'
 import { buildRecoveryPackage } from './recovery.js'
 import {
   DEFAULT_NOTIFICATION_MERGE_WINDOW_MS,
@@ -51,6 +57,21 @@ const ANALYSIS = 'analysis'
 const READ_ONLY_SANDBOX = 'read-only'
 
 const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
+
+/**
+ * 知识接入配置（票 21）：`source` 是可注入知识源端口；未注入即降级为无知识依据。
+ * `topic` 是可选主题提示，`limits` 覆盖背景包条数/字符上限。
+ * @param {any} knowledge
+ */
+function normalizeKnowledgeConfig(knowledge) {
+  if (!knowledge || typeof knowledge !== 'object') return { source: null, topic: null, limits: null }
+  const directSource = typeof knowledge.readPolicy === 'function' ? knowledge : null
+  return {
+    source: knowledge.source && typeof knowledge.source === 'object' ? knowledge.source : directSource,
+    topic: nonEmptyString(knowledge.topic) ? knowledge.topic.trim() : null,
+    limits: knowledge.limits && typeof knowledge.limits === 'object' ? knowledge.limits : null,
+  }
+}
 
 /**
  * 由宿主会话 ID 反向定位执行尝试。
@@ -121,7 +142,10 @@ export class CentralAgentService {
     integrationService = null,
     integrationVerification = null,
     integrationQueue = null,
+    deliveryOutbox = null,
+    deliveryRecovery = null,
     notificationMergeWindowMs = DEFAULT_NOTIFICATION_MERGE_WINDOW_MS,
+    knowledge = null,
   } = {}) {
     if (!store) throw new Error('CentralAgentService 需要任务存储（store）')
     if (!gateway) throw new Error('CentralAgentService 需要会话网关（gateway）')
@@ -130,6 +154,8 @@ export class CentralAgentService {
     this.clock = clock
     this.ids = ids
     this.inspector = inspector
+    // 知识接入（票 21）：source 缺省时背景包降级为“无知识依据”，不阻塞任务派发。
+    this.knowledge = normalizeKnowledgeConfig(knowledge)
     // 通知合并窗口：同一任务同一事件类型在窗口内合并，不逐条唤醒中枢。
     this.notificationMergeWindowMs =
       Number.isFinite(notificationMergeWindowMs) && notificationMergeWindowMs >= 0
@@ -137,13 +163,46 @@ export class CentralAgentService {
         : DEFAULT_NOTIFICATION_MERGE_WINDOW_MS
     // 审查调度端口：默认派发独立只读审查会话；宿主/测试可注入替代实现。
     this.reviewScheduler = typeof reviewScheduler === 'function' ? reviewScheduler : null
+    // 待投递正文的持久化 outbox（票 17）：数据目录下的独立子目录，宿主接纳后删除。
+    this.outbox =
+      deliveryOutbox ??
+      (typeof store.dir === 'string' && store.dir.trim() !== ''
+        ? createDeliveryOutbox({ dir: join(store.dir, 'delivery-outbox') })
+        : null)
     // 补充要求通道：消息状态机、去重、问题呈现与回执证据（票 10）。
     this.followup = createFollowupService({
       store: this.store,
       gateway: this.gateway,
       clock: this.clock,
       ids: this.ids,
+      outbox: this.outbox,
     })
+    // 投递恢复（票 17）：重启后对账未完成消息，按证据推进，不重放业务命令。
+    this.recovery =
+      deliveryRecovery ??
+      createDeliveryRecovery({
+        store: this.store,
+        gateway: this.gateway,
+        clock: this.clock,
+        ids: this.ids,
+        outbox: this.outbox,
+        // 需要人工核查的恢复结论进入票 11 的通知分级（同任务同类型窗口内合并）。
+        notify: (state, { taskId, at, attemptId, items }) =>
+          recordNotification(state, {
+            id: typeof this.ids?.notification === 'function' ? this.ids.notification() : undefined,
+            taskId,
+            attemptId,
+            type: 'failure',
+            kind: 'delivery-recovery',
+            title: '输入投递恢复需要人工核查',
+            detail: items
+              .map((item) => `${item.messageId}:${item.code}${item.detail ? `（${item.detail}）` : ''}`)
+              .join('；')
+              .slice(0, 300),
+            at,
+            mergeWindowMs: this.notificationMergeWindowMs,
+          }),
+      })
     // 实施编排：批准校验、基线确认、worktree 生命周期与交接（票 12）。
     const resolvedImplementationSandbox =
       typeof implementationSandboxMode === 'string' && implementationSandboxMode.trim() !== ''
@@ -270,7 +329,7 @@ export class CentralAgentService {
       })
     }
 
-    return this.#dispatch({ task, description, title: input.title, intent, target })
+    return this.#dispatch({ task, description, title: input.title, intent, target, topic: input.topic })
   }
 
   /** 查询单个任务视图；不存在返回 null。 */
@@ -399,6 +458,20 @@ export class CentralAgentService {
     const task = state.tasks[taskId]
     if (!task) throw new NotFoundError('task-not-found', `未知任务：${taskId}`)
     return collectTaskFollowups(state, task)
+  }
+
+  /**
+   * 执行一次投递恢复与对账（票 17）：重启后对未完成消息判定「可重投 / 已接纳等待 /
+   * 已消费按证据推进 / 无法判定需人工」。可重复调用；同一实例并发调用合并为一次。
+   * @returns {Promise<object>} 恢复报告（同时持久化为 `state.recovery.latest`）
+   */
+  async recoverDeliveries() {
+    return this.recovery.recover()
+  }
+
+  /** 最近一次投递恢复报告；从未恢复过返回 null。 */
+  async getRecoveryReport() {
+    return this.recovery.getReport()
   }
 
   /**
@@ -818,6 +891,7 @@ export class CentralAgentService {
           readOnly: true,
           status: 'clarification_required',
           workspace: null,
+          knowledge: null,
           clarification: null,
           attention: null,
           decision: null,
@@ -839,6 +913,7 @@ export class CentralAgentService {
       }
       current.clarification = { reason, message, candidates, askedAt: now }
       if (!keepStatus) current.status = 'clarification_required'
+      current.knowledge ??= null
       current.updatedAt = now
       this.#notify(state, {
         taskId,
@@ -854,14 +929,22 @@ export class CentralAgentService {
     return { outcome: 'clarification_required', task: this.#taskView(state, taskId) }
   }
 
-  async #dispatch({ task, description, title, intent, target }) {
+  async #dispatch({ task, description, title, intent, target, topic = null }) {
     const startedAt = this.clock.now()
     const taskId = task?.id ?? this.ids.task()
     const attemptId = this.ids.attempt()
     const requestedSessionId = this.ids.session()
     const requestId = `${taskId}:analysis:1`
     const workspace = { path: target.canonical, requestedPath: target.requested, isGit: target.isGit }
-    const prompt = buildAnalysisPrompt({ description, workspace: target.canonical })
+    // 知识背景包（票 21）：政策/索引不可读时降级为“无知识依据”，任务照常派发。
+    const knowledge = await buildKnowledgeContext({
+      source: this.knowledge.source,
+      workspace: target.canonical,
+      topic: nonEmptyString(topic) ? topic.trim() : this.knowledge.topic,
+      limits: this.knowledge.limits,
+      clock: this.clock,
+    })
+    const prompt = buildAnalysisPrompt({ description, workspace: target.canonical, knowledge })
 
     await this.store.mutate((state) => {
       let current = state.tasks[taskId]
@@ -874,6 +957,7 @@ export class CentralAgentService {
           readOnly: true,
           status: 'dispatching',
           workspace,
+          knowledge: null,
           clarification: null,
           attention: null,
           decision: null,
@@ -894,6 +978,7 @@ export class CentralAgentService {
         state.tasks[taskId] = current
       }
       current.workspace = workspace
+      current.knowledge = knowledge
       current.clarification = null
       current.attention = null
       current.status = 'dispatching'
@@ -1120,6 +1205,7 @@ export class CentralAgentService {
       readOnly: task.readOnly,
       status: task.status,
       workspace: task.workspace,
+      knowledge: task.knowledge ?? null,
       plan: task.plan ?? null,
       currentAttemptId: task.currentAttemptId ?? null,
       approval: approval ? approvalView(approval) : null,
@@ -1162,6 +1248,8 @@ export class CentralAgentService {
       followups: followups.messages,
       questions: followups.questions,
       pendingQuestions: followups.pendingQuestions,
+      // 票 17：最近一次恢复对未完成消息的判定（等待/需人工/已重投/已按证据推进）。
+      deliveryRecovery: deliveryRecoveryView(followups.messages, state.recovery?.latest ?? null),
       history: taskHistoryView(state, taskId),
     }
   }
@@ -1169,6 +1257,7 @@ export class CentralAgentService {
   #summaryView(task, state = null) {
     // 摘要视图只用任务上记录的最终结论，不复制报告正文或转录。
     const questionIds = Array.isArray(task.questionIds) ? task.questionIds : []
+    const messageIds = Array.isArray(task.messageIds) ? task.messageIds : []
     return {
       id: task.id,
       title: task.title,
@@ -1176,6 +1265,8 @@ export class CentralAgentService {
       intent: task.intent,
       workspacePath: task.workspace?.path ?? null,
       isGit: task.workspace?.isGit ?? null,
+      knowledgeStatus: task.knowledge?.status ?? null,
+      knowledgeGapCodes: (task.knowledge?.gaps ?? []).map((gap) => gap.code),
       planVersion: task.plan?.version ?? null,
       worktreePath: task.worktree?.path ?? null,
       worktreeBranch: task.worktree?.branch ?? null,
@@ -1193,9 +1284,36 @@ export class CentralAgentService {
       pendingQuestionCount: state
         ? questionIds.filter((id) => state.questions?.[id]?.status === 'pending').length
         : 0,
+      // 票 17：恢复后仍等待或需人工的投递消息数量（侧栏提示用，不含正文）。
+      deliveryAttentionCount: state
+        ? messageIds.filter((id) => {
+            const outcome = state.messages?.[id]?.recovery?.outcome
+            return outcome === 'needs_attention' || outcome === 'waiting'
+          }).length
+        : 0,
       updatedAt: task.updatedAt,
       createdAt: task.createdAt,
     }
+  }
+}
+
+/**
+ * 任务视图里的投递恢复摘要：只列消息 id、判定与缺口说明，不含正文。
+ * @param {object[]} messages 任务补充消息视图（含 recovery 标注）
+ * @param {object | null} latestRun 最近一次恢复报告
+ */
+function deliveryRecoveryView(messages, latestRun) {
+  const needsAttention = messages
+    .filter((message) => message.recovery?.outcome === 'needs_attention')
+    .map((message) => ({ messageId: message.id, code: message.recovery.code, detail: message.recovery.detail }))
+  const waiting = messages
+    .filter((message) => message.recovery?.outcome === 'waiting')
+    .map((message) => ({ messageId: message.id, code: message.recovery.code, status: message.status }))
+  return {
+    lastRunId: latestRun?.id ?? null,
+    lastRunAt: latestRun?.finishedAt ?? null,
+    needsAttention,
+    waiting,
   }
 }
 

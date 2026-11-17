@@ -105,6 +105,7 @@ export function createHarness(
     worktreeRoot = null,
     userActionResolver = null,
     verification = null,
+    knowledge = null,
   } = {},
 ) {
   const workspace = mkdtempSync(join(tmpdir(), `ca-${workspaceName}-`))
@@ -126,6 +127,7 @@ export function createHarness(
     userActionResolver: userActionResolver ?? createUserActionResolver(),
     implementationSandboxMode: 'workspace-write',
     integrationVerification: verification,
+    knowledge,
   }
   const service = new CentralAgentService(deps)
   return {
@@ -135,11 +137,12 @@ export function createHarness(
     verification: deps.integrationVerification,
     ...deps,
     service,
-    makeService({ gateway: nextGateway = null, ids = null } = {}) {
+    makeService({ gateway: nextGateway = null, ids = null, knowledge: nextKnowledge = undefined } = {}) {
       return new CentralAgentService({
         ...deps,
         gateway: nextGateway ?? deps.gateway,
         ...(ids ? { ids } : {}),
+        ...(nextKnowledge !== undefined ? { knowledge: nextKnowledge } : {}),
       })
     },
   }
