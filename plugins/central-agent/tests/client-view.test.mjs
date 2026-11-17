@@ -550,8 +550,14 @@ test('审批动作只来自已实现且服务端校验的目录，按状态启�
   assert.equal(approvePlan.request, null)
   assert.match(approvePlan.reason, /用户动作/)
   const accept = reviewed.actions.find((action) => action.id === 'accept-result')
-  assert.equal(accept.enabled, true)
-  assert.deepEqual(accept.request, { method: 'POST', path: '/api/central-agent/accept', body: { taskId: 'task-1', by: 'user' } })
+  assert.equal(accept.enabled, false)
+  assert.deepEqual(accept.missing, ['actionId'])
+  assert.equal(accept.request, null)
+  const acceptReady = actionAreaView(task({ status: 'reviewed' }), { actionId: 'action-accept' })
+  assert.deepEqual(acceptReady.actions.find((action) => action.id === 'accept-result').request.body, {
+    taskId: 'task-1',
+    actionId: 'action-accept',
+  })
 
   const approvable = actionAreaView(task({ status: 'reviewed' }), { actionId: 'action-42', scopeSummary: '只调整入口装配' })
   assert.deepEqual(approvable.actions.find((action) => action.id === 'approve-plan').request.body, {

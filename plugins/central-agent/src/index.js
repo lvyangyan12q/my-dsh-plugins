@@ -1,5 +1,5 @@
 /**
- * 中枢 Agent v0.1 插件入口（Host 侧，ESM 无构建）。
+ * 中枢（central-agent）v0.1 插件入口（Host 侧，ESM 无构建）。
  *
  * apply 时通过 `ctx.connection.fetch` 注册 `/api/central-agent/*`；宿主会话网关、
  * 任务存储、时钟与标识生成按 `config` / `config.deps` 注入，缺省时用真实 DSH 服务。
@@ -17,6 +17,7 @@
  * 效果标注（票 24）」、「实施/集成中断后的只读对账、按证据续接、旧执行尝试隔离（重启时自动跑一次）」
  * 与「集成验证成功且安全条件全部满足后清理任务 worktree 与已合并本地任务分支」十五个切片。
  */
+import { nonEmptyString } from './util/strings.js'
 import { join } from 'node:path'
 import { createTaskStore } from './task-store.js'
 import { CentralAgentService } from './hub-service.js'
@@ -130,7 +131,6 @@ export const name = 'central-agent'
 export const inject = ['connection']
 
 const DEFAULT_UNAVAILABLE = '中枢服务未配置（缺少任务存储或会话网关）'
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
 /**
  * 解析知识接入配置（票 21）：`config.knowledge` 可直接给 `source`，
@@ -178,30 +178,28 @@ export function resolveKnowledgeMaintenanceConfig(config = {}, deps = {}) {
 }
 
 /**
- * 用显式注入的依赖组装服务（测试/宿主显式注入）。
- * 缺少 gateway 或 store 时返回 null（路由返回 503）。
- * @param {object} config
- * @returns {CentralAgentService | null}
+ * 单一服务装配工厂：`createService`（显式注入依赖）与 `createHostService`（真实 Host 服务）
+ * 共用同一份参数映射，避免两条装配路径分叉（历史缺陷：Host 路径漏传 `integrationService`）。
+ *
+ * 缺省值按调用路径传入：进程内测试路径的 `git` / `worktreeRoot` 缺省为 null，
+ * Host 路径缺省为真实 git 端口与 `<dataDir>/worktrees`；其余参数两条路径完全一致。
+ * @param {{ config?: object, deps?: object, store: object, gateway: object,
+ *   defaultGit?: object | null, defaultWorktreeRoot?: string | null }} input
+ * @returns {CentralAgentService}
  */
-export function createService(config = {}) {
-  const deps = config.deps ?? {}
-  const gateway = deps.gateway ?? config.gateway ?? null
-  const store =
-    deps.store ??
-    config.store ??
-    (nonEmptyString(config.dataDir) ? createTaskStore({ dir: config.dataDir }) : null)
-  if (!gateway || !store) return null
+function assembleService({ config = {}, deps = {}, store, gateway, defaultGit = null, defaultWorktreeRoot = null }) {
   const maintenance = resolveKnowledgeMaintenanceConfig(config, deps)
-  const service = new CentralAgentService({
+  return new CentralAgentService({
     store,
     gateway,
     clock: deps.clock ?? config.clock ?? systemClock,
     ids: deps.ids ?? config.ids ?? createIdFactory(),
     reviewScheduler: deps.reviewScheduler ?? config.reviewScheduler ?? null,
-    git: deps.git ?? config.git ?? null,
-    worktreeRoot: deps.worktreeRoot ?? config.worktreeRoot ?? null,
+    git: deps.git ?? config.git ?? defaultGit,
+    worktreeRoot: deps.worktreeRoot ?? config.worktreeRoot ?? defaultWorktreeRoot,
     userActionResolver: deps.userActionResolver ?? config.userActionResolver ?? null,
     implementationSandboxMode: deps.implementationSandboxMode ?? config.implementationSandboxMode ?? null,
+    // 集成协调器可注入替代实现（测试/宿主）；两条装配路径都必须透传（否则配置面分叉）。
     integrationService: deps.integrationService ?? config.integrationService ?? null,
     // 集成合并后的验证端口：宿主/测试注入；缺省时集成批准 fail closed（500 integration-ports-missing）。
     integrationVerification: deps.integrationVerification ?? config.integrationVerification ?? null,
@@ -215,6 +213,14 @@ export function createService(config = {}) {
     knowledgeMaintenanceChecker: maintenance.checker,
     retrospective: deps.retrospective ?? config.retrospective ?? null,
   })
+}
+
+/**
+ * 启动后的异步旁路动作（两条装配路径共用）：投递恢复 → 执行/集成中断对账 → 补派复盘。
+ * 失败都不阻塞插件加载，也不改变对外可用性。
+ * @param {CentralAgentService} service
+ */
+function runStartupReconciliation(service) {
   // 票 17：启动后异步执行一次投递恢复；失败不阻塞插件加载，也不影响对外可用。
   // 票 18：投递恢复完成后做一次执行/集成中断对账（先核查再续接，不重放）。
   void service
@@ -224,6 +230,24 @@ export function createService(config = {}) {
     .catch(() => {})
   // 票 22：启动后异步补派已登记未派发的复盘（单并发；失败只记录在复盘自身）。
   void service.runRetrospectives().catch(() => {})
+}
+
+/**
+ * 用显式注入的依赖组装服务（测试/宿主显式注入）。
+ * 缺少 gateway 或 store 时返回 null（路由返回 503）。
+ * @param {object} config
+ * @returns {CentralAgentService | null}
+ */
+export function createService(config = {}) {
+  const deps = config.deps ?? {}
+  const gateway = deps.gateway ?? config.gateway ?? null
+  const store =
+    deps.store ??
+    config.store ??
+    (nonEmptyString(config.dataDir) ? createTaskStore({ dir: config.dataDir }) : null)
+  if (!gateway || !store) return null
+  const service = assembleService({ config, deps, store, gateway })
+  runStartupReconciliation(service)
   return service
 }
 
@@ -267,39 +291,16 @@ export function createHostService(host, config = {}) {
     onSessionEvent: (sessionId, event) => service?.onSessionEvent(sessionId, event),
   })
   try {
-    const maintenance = resolveKnowledgeMaintenanceConfig(config)
-    service = new CentralAgentService({
+    service = assembleService({
+      config,
+      deps: {},
       store: createTaskStore({ dir: dataDir }),
       gateway,
-      clock: config.clock ?? systemClock,
-      ids: config.ids ?? createIdFactory(),
-      reviewScheduler: config.reviewScheduler ?? null,
-      git: config.git ?? createGitWorktreePort(),
       // 任务 worktree 放在中枢数据目录下，默认不进被分析仓库。
-      worktreeRoot: config.worktreeRoot ?? join(dataDir, 'worktrees'),
-      userActionResolver: config.userActionResolver ?? null,
-      implementationSandboxMode: config.implementationSandboxMode ?? null,
-      integrationVerification: config.integrationVerification ?? null,
-      integrationQueue: config.integrationQueue ?? null,
-      // 票 16：产物保存校验端口与清理协调器（宿主/测试可注入替代实现）。
-      artifacts: config.artifacts ?? null,
-      cleanupService: config.cleanupService ?? null,
-      notificationMergeWindowMs: config.notificationMergeWindowMs ?? undefined,
-      knowledge: resolveKnowledgeConfig(config),
-      knowledgeWriter: maintenance.writer,
-      knowledgeMaintenanceChecker: maintenance.checker,
-      retrospective: config.retrospective ?? null,
+      defaultGit: createGitWorktreePort(),
+      defaultWorktreeRoot: join(dataDir, 'worktrees'),
     })
-    // 票 17：用真实 Host 服务组装后先做一次投递恢复（与创建会话等动作不并发冲突：
-    // 恢复完成前不会自动开启新的派发，新派发由调用方显式触发）。
-    // 票 18：投递恢复后做一次执行/集成中断对账（只读核查 + 按证据续接，不重放副作用）。
-    void service
-      .recoverDeliveries()
-      .catch(() => {})
-      .then(() => service.reconcileExecution({ source: 'startup' }))
-      .catch(() => {})
-    // 票 22：启动后异步补派已登记未派发的复盘。
-    void service.runRetrospectives().catch(() => {})
+    runStartupReconciliation(service)
     return { gateway, service, dataDir }
   } catch (error) {
     gateway.dispose()

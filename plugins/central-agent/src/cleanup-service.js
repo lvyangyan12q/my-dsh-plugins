@@ -17,6 +17,7 @@
  *
  * 崩溃对账（18）、循环重试与客户端面板不在本模块。
  */
+import { nonEmptyString } from './util/strings.js'
 import { appendHistory } from './history.js'
 import { BadRequestError, HubError, NotFoundError } from './errors.js'
 import { DEFAULT_NOTIFICATION_MERGE_WINDOW_MS, recordNotification } from './notifications.js'
@@ -36,7 +37,6 @@ import {
 
 const CLEANUP_FACT_VERSION = 1
 
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 const clone = (value) => structuredClone(value)
 
 function requireTaskId(taskId) {

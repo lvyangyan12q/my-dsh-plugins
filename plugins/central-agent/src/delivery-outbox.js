@@ -12,6 +12,7 @@
  * outbox 不是权威业务状态：是否已投递只由消息状态与宿主证据决定。outbox 只回答
  * 「这条未完成消息要投递的正文是什么」。
  */
+import { nonEmptyString } from './util/strings.js'
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -20,8 +21,6 @@ export const DELIVERY_OUTBOX_VERSION = 1
 
 const fileKey = (messageId) =>
   createHash('sha256').update(String(messageId)).digest('hex').slice(0, 40)
-
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
 /**
  * @param {{ dir: string }} options outbox 目录（调用方传入数据目录下的子目录）

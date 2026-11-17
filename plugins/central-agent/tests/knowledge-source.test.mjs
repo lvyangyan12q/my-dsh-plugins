@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createFileKnowledgeSource } from '../src/knowledge-source.js'
+import { createVault as createVaultFixture } from './fixtures.mjs'
 import { createFakeClock } from './helpers.mjs'
 
 const POLICY_TEXT = '# 知识政策\n\n只允许引用已确认的知识；不得把推测写成约束。\n'
@@ -29,14 +30,12 @@ const ARTICLE_TEXT = '# 代码约定\n\n禁止直接修改生成物；生成物�
 
 /** 建立最小样例 Vault（只含政策、主索引、一个主题索引与一篇文章）。 */
 function createVault(t, { policy = true, master = true, topic = true, article = true } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'ca-knowledge-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  mkdirSync(join(root, 'wiki', 'project-constraints'), { recursive: true })
-  if (policy) writeFileSync(join(root, 'knowledge-policy.md'), POLICY_TEXT, 'utf8')
-  if (master) writeFileSync(join(root, 'wiki', '_master-index.md'), MASTER_INDEX_TEXT, 'utf8')
-  if (topic) writeFileSync(join(root, 'wiki', 'project-constraints', '_index.md'), TOPIC_INDEX_TEXT, 'utf8')
-  if (article) writeFileSync(join(root, 'wiki', 'project-constraints', 'conventions.md'), ARTICLE_TEXT, 'utf8')
-  return root
+  const files = {}
+  if (policy) files['knowledge-policy.md'] = POLICY_TEXT
+  if (master) files['wiki/_master-index.md'] = MASTER_INDEX_TEXT
+  if (topic) files['wiki/project-constraints/_index.md'] = TOPIC_INDEX_TEXT
+  if (article) files['wiki/project-constraints/conventions.md'] = ARTICLE_TEXT
+  return createVaultFixture(t, files, { prefix: 'ca-knowledge-' })
 }
 
 test('按路径读取政策、主索引、主题索引与文章，并记录真实路径与读取时间', async (t) => {

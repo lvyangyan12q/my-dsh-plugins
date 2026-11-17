@@ -5,41 +5,12 @@
  * 拒绝在非目标分支或有未提交修改的目标上合并。绝不操作本仓库或其他真实工作区。
  */
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createGitWorktreePort } from '../src/worktree.js'
-
-function gitAvailable() {
-  try {
-    execFileSync('git', ['--version'], { stdio: 'ignore', windowsHide: true })
-    return true
-  } catch {
-    return false
-  }
-}
-
-const IDENTITY = ['-c', 'user.name=CentralAgentTest', '-c', 'user.email=ca-test@example.com']
-
-function git(args, cwd) {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
-}
-
-function commitAll(root, message) {
-  git(['add', '.'], root)
-  git([...IDENTITY, 'commit', '-m', message], root)
-}
-
-function makeRepo(t) {
-  const root = mkdtempSync(join(tmpdir(), 'ca-merge-repo-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  git(['init', '-b', 'main'], root)
-  writeFileSync(join(root, 'README.md'), 'line-1\nline-2\nline-3\n')
-  commitAll(root, 'base commit')
-  return root
-}
+import { commitAll, git, gitAvailable, makeRepo } from './fixtures.mjs'
 
 /**
  * 在临时容器里创建任务分支 worktree 并提交一次改动。

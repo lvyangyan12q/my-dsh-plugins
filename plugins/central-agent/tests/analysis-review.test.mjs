@@ -107,10 +107,10 @@ test('审查通过后用户接受任务即完成；审查阻断时任务不可�
   assert.equal(reviewed.task.review.sessionId, reviewSession)
 
   // 纯分析任务：审查通过 → 用户接受 → completed（无 worktree、无集成）。
-  const accepted = await h.service.acceptResult(task.id, { by: 'user-test', note: '结论可用' })
+  const accepted = await h.accept(task.id, { note: '结论可用' })
   assert.equal(accepted.status, 'completed')
   assert.equal(accepted.decision.kind, 'accepted')
-  assert.equal(accepted.decision.by, 'user-test')
+  assert.equal(accepted.decision.by, 'user:test')
   assert.equal((await h.service.listTasks())[0].status, 'completed')
 })
 
@@ -141,7 +141,7 @@ test('审查 blocked 时记录阻断项，任务不可验收', async (t) => {
     { issue: '引用的文件路径在工作区中不存在', evidence: ['src/index.js'] },
   ])
 
-  await assert.rejects(h.service.acceptResult(task.id), (error) => {
+  await assert.rejects(h.accept(task.id), (error) => {
     assert.equal(error.code, 'task-not-reviewable')
     assert.equal(error.status, 409)
     return true

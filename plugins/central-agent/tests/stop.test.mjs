@@ -433,7 +433,7 @@ test('没有活动执行的任务停止立即确认；已完成任务拒绝停�
 
   // 已完成任务不可再停止。
   const reviewed = await driveToReviewed(h)
-  await h.service.acceptResult(reviewed.id, { by: 'user' })
+  await h.accept(reviewed.id)
   await assert.rejects(h.service.stopTask(reviewed.id), (error) => {
     assert.equal(error.code, 'task-not-stoppable')
     assert.equal(error.status, 409)

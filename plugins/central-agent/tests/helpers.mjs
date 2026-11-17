@@ -256,6 +256,18 @@ export function promptText(call) {
   return blocks.map((block) => (typeof block?.text === 'string' ? block.text : '')).join('\n')
 }
 
+let maintenanceActionSeq = 0
+
+/**
+ * 模拟用户发起知识维护：登记 `kind:'knowledge-maintenance'` 的宿主可信动作，
+ * 并把 `actionId` 补进请求（`requester` 由服务端从可信动作派生，不再由调用方提供）。
+ */
+export function registerKnowledgeMaintenanceAction(h, input, actionId = null) {
+  const id = actionId ?? `maintenance-action-${++maintenanceActionSeq}`
+  h.userActionResolver.register(id, { taskId: input?.taskId ?? null, kind: 'knowledge-maintenance' })
+  return { ...input, actionId: id }
+}
+
 /** 每个测试独立临时工作区 + 数据目录 + 全套 fake 依赖。 */
 export function createHarness(
   t,
@@ -266,7 +278,7 @@ export function createHarness(
     reviewScheduler = null,
     git = null,
     worktreeRoot = null,
-    userActionResolver = null,
+    userActionResolver = undefined,
     verification = null,
     knowledge = null,
     knowledgeWriter = null,
@@ -290,7 +302,8 @@ export function createHarness(
     reviewScheduler,
     git: git ?? createFakeGit(),
     worktreeRoot: worktreeRootDir,
-    userActionResolver: userActionResolver ?? createUserActionResolver(),
+    // 显式传 null 表示「宿主没有用户动作注册表」，用于验证 fail closed；未传则用模拟注册表。
+    userActionResolver: userActionResolver === undefined ? createUserActionResolver() : userActionResolver,
     implementationSandboxMode: 'workspace-write',
     integrationVerification: verification,
     knowledge,
@@ -299,6 +312,20 @@ export function createHarness(
     artifacts,
   }
   const service = new CentralAgentService(deps)
+  let actionSeq = 0
+  /** 在模拟宿主注册表里登记一个用户动作（默认普通方案批准）。 */
+  const registerAction = (kind, taskId, actionId = `${kind}-action-${++actionSeq}`) => {
+    if (typeof deps.userActionResolver?.register !== 'function') {
+      throw new Error('当前 harness 未注入用户动作注册表，无法登记动作')
+    }
+    deps.userActionResolver.register(actionId, { taskId, kind })
+    return actionId
+  }
+  /** 模拟用户点击「验收」：登记 `kind:'acceptance'` 的可信动作后调用验收。 */
+  const accept = (taskId, { note = null, actionId = null } = {}) => {
+    const id = actionId ?? registerAction('acceptance', taskId)
+    return service.acceptResult(taskId, { actionId: id, note })
+  }
   return {
     workspace,
     dir,
@@ -306,6 +333,8 @@ export function createHarness(
     verification: deps.integrationVerification,
     ...deps,
     service,
+    registerAction,
+    accept,
     makeService({
       gateway: nextGateway = null,
       ids = null,
@@ -467,7 +496,8 @@ export async function driveToCodeReviewed(
  */
 export async function driveToAccepted(h, options = {}) {
   const flow = await driveToCodeReviewed(h, options)
-  const task = await h.service.acceptResult(flow.task.id, { by: 'user-test', note: '验收通过' })
+  // 验收来源必须是可信用户动作：harness 的 accept() 会先登记 `kind:'acceptance'` 的模拟宿主动作。
+  const task = await h.accept(flow.task.id, { note: '验收通过' })
   return { ...flow, task }
 }
 

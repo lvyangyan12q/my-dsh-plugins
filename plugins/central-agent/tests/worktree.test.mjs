@@ -6,38 +6,12 @@
  * 绝不操作本仓库或其他真实 worktree。
  */
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createGitWorktreePort } from '../src/worktree.js'
-
-function gitAvailable() {
-  try {
-    execFileSync('git', ['--version'], { stdio: 'ignore', windowsHide: true })
-    return true
-  } catch {
-    return false
-  }
-}
-
-function git(args, cwd) {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
-}
-
-function makeRepo(t) {
-  const root = mkdtempSync(join(tmpdir(), 'ca-real-repo-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  git(['init', '-b', 'main'], root)
-  writeFileSync(join(root, 'README.md'), '# demo\n')
-  git(['add', '.'], root)
-  git(
-    ['-c', 'user.name=CentralAgentTest', '-c', 'user.email=ca-test@example.com', 'commit', '-m', 'base commit'],
-    root,
-  )
-  return root
-}
+import { git, gitAvailable, makeRepo } from './fixtures.mjs'
 
 test('真实 git：inspect 确认仓库身份/分支/基线提交，并识别未提交修改', async (t) => {
   if (!gitAvailable()) return t.skip('环境没有 git，跳过真实 worktree 端口测试')

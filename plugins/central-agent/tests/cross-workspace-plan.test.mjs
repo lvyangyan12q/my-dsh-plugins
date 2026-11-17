@@ -359,7 +359,7 @@ test('跨工作区实施由票 20 接管：统一批准后按子任务创建 wor
     h.gateway.calls.create.slice(createsBefore).every((call) => call.sandboxMode === 'workspace-write'),
   )
   // 缺少各子任务独立审查与联调证据时不得验收（不再按单任务验收口径判完成）。
-  await assert.rejects(h.service.acceptResult(planned.id), (error) => {
+  await assert.rejects(h.accept(planned.id), (error) => {
     assert.equal(error.code, 'task-not-reviewable')
     assert.equal(error.status, 409)
     return true

@@ -259,7 +259,7 @@ function decisionView(state, task) {
         kind: 'review-rework',
         kinds: ['review-rework'],
         actions: [],
-        ask: '独立审查阻断：需要用户决定返工或放弃（返工闭环属票 14，未实现）',
+        ask: '分析阶段独立审查阻断：需要用户决定补充要求或放弃（分析审查不自动返工；实施审查的一轮自动返工见 review-service.js / 票 14）',
       }
     case 'question_pending': {
       // 执行会话提出的问题（票 10）：换会话后仍需用户回答，问题文本随待决策项给出。
@@ -699,7 +699,8 @@ export function buildRecoveryPackage(state, options = {}) {
     capabilities: {
       // 票 13 已实现停止请求、核实与恢复；票 16 已实现满足条件后的环境安全清理；
       // 票 18 已实现执行/集成中断对账；票 20 已实现跨工作区实施/联调/验收/串行集成；
-      // 知识上下文仍未实现。
+      // 知识背景包（票 21）在**派发时**生成，恢复包只给索引/摘要，不携带知识正文。
+      // 因此 knowledgeContext=false 表示「恢复包不含知识背景」，不是「知识能力未实现」。
       stop: true,
       crossWorkspaceExecution: true,
       cleanup: true,

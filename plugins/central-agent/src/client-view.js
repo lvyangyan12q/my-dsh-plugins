@@ -923,10 +923,23 @@ export function actionAreaView(task, context = {}) {
   }
 
   if (statusCode === 'reviewed') {
-    add('accept-result', {
-      enabled: true,
-      request: { method: 'POST', path: '/api/central-agent/accept', body: { taskId, by: 'user' } },
-    })
+    // 验收来源必须是宿主记录的用户动作：没有 actionId 就禁用，不携带可提交请求。
+    if (!nonEmptyString(context.actionId)) {
+      add('accept-result', {
+        enabled: false,
+        missing: ['actionId'],
+        reason: '验收需要宿主记录的用户动作引用（actionId）；调用参数或客户端状态不能产生授权。',
+      })
+    } else {
+      add('accept-result', {
+        enabled: true,
+        request: {
+          method: 'POST',
+          path: '/api/central-agent/accept',
+          body: { taskId, actionId: context.actionId.trim() },
+        },
+      })
+    }
   }
 
   if (statusCode === 'accepted') {

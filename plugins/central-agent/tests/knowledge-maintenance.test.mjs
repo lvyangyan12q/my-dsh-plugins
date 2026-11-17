@@ -11,14 +11,14 @@
  * 所有样例都在临时目录；写入端口是真实文件实现（带调用计数），政策源用真实只读源。
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createFileKnowledgeSource } from '../src/knowledge-source.js'
 import { contentHash, createFileKnowledgeWriter } from '../src/knowledge-writer.js'
 import { createIndexConsistencyChecker } from '../src/index-consistency.js'
-import { createHarness, driveToReviewed } from './helpers.mjs'
+import { createVault as createVaultFixture } from './fixtures.mjs'
+import { createHarness, driveToReviewed, registerKnowledgeMaintenanceAction, reopenService } from './helpers.mjs'
 
 const POLICY_TEXT = '# 知识政策\n\n只有确认过的知识可进入 Wiki；维护必须来自明确请求。\n'
 const OLD_ARTICLE = '# A\n\n原始内容，参见 [[b]]。\n'
@@ -28,15 +28,16 @@ const NEW_INDEX = '# 主题 A\n\n- [A 已整理](a.md) — 更新后的摘要\n'
 
 /** 临时维护根：政策 + 主题索引 + 两篇文章。 */
 function createVault(t) {
-  const root = mkdtempSync(join(tmpdir(), 'ca-maintenance-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  const dir = join(root, 'wiki', 'topic-a')
-  mkdirSync(dir, { recursive: true })
-  writeFileSync(join(root, 'knowledge-policy.md'), POLICY_TEXT, 'utf8')
-  writeFileSync(join(dir, 'a.md'), OLD_ARTICLE, 'utf8')
-  writeFileSync(join(dir, 'b.md'), '# B\n\n被引用的文章。\n', 'utf8')
-  writeFileSync(join(dir, '_index.md'), OLD_INDEX, 'utf8')
-  return root
+  return createVaultFixture(
+    t,
+    {
+      'knowledge-policy.md': POLICY_TEXT,
+      'wiki/topic-a/a.md': OLD_ARTICLE,
+      'wiki/topic-a/b.md': '# B\n\n被引用的文章。\n',
+      'wiki/topic-a/_index.md': OLD_INDEX,
+    },
+    { prefix: 'ca-maintenance-' },
+  )
 }
 
 /** 带调用计数的真实写端口（不伪造写入结果）。 */
@@ -108,6 +109,11 @@ function validRequest(root, taskId, overrides = {}) {
   }
 }
 
+/** 经服务边界发起维护请求：先登记模拟宿主的 knowledge-maintenance 可信动作。 */
+function requestMaintenance(service, h, input) {
+  return service.requestKnowledgeMaintenance(registerKnowledgeMaintenanceAction(h, input))
+}
+
 /** 建立临时 Vault + 服务（知识源与写端口都指向同一临时根）。 */
 async function createMaintenanceHarness(t, { withKnowledge = true, writer = null } = {}) {
   const root = createVault(t)
@@ -128,7 +134,7 @@ test('普通查询、审计、总结确认与复盘确认都不触发知识写�
   await h.service.getFollowups(task.id)
   await h.service.getRetrospective(task.id)
   await assert.rejects(() => h.service.confirmRetrospective(task.id, { decision: 'confirmed' }), /复盘/)
-  await h.service.acceptResult(task.id, { by: 'user', note: '验收' })
+  await h.accept(task.id, { note: '验收' })
 
   assert.deepEqual(writer.calls.write, [], '只读操作不得调用知识写入端口')
   assert.deepEqual(writer.calls.read, [], '只读操作不得调用知识写入端口')
@@ -139,7 +145,7 @@ test('政策不可读时拒绝维护并返回 knowledge-policy-unavailable，零
   const before = treeSnapshot(root)
 
   await assert.rejects(
-    () => h.service.requestKnowledgeMaintenance(validRequest(root, task.id)),
+    () => requestMaintenance(h.service, h, validRequest(root, task.id)),
     (error) => {
       assert.equal(error.code, 'knowledge-policy-unavailable')
       assert.equal(error.status, 409)
@@ -163,13 +169,17 @@ test('明确维护请求：只写列明对象，回传前后哈希/摘要与来�
   const before = treeSnapshot(root)
   const request = validRequest(root, task.id)
 
-  const result = await h.service.requestKnowledgeMaintenance(request)
+  const result = await requestMaintenance(h.service, h, request)
 
   assert.equal(result.outcome, 'applied')
   const record = result.maintenance
   assert.equal(record.status, 'applied')
   assert.equal(record.taskId, task.id)
-  assert.equal(record.requester, 'user')
+  // 请求者来自可信用户动作的 actor（不是调用方自报的 requester）。
+  assert.equal(record.requester, 'user:test')
+  assert.equal(record.source.kind, 'user-action')
+  assert.match(record.source.actionId, /^maintenance-action-/)
+  assert.equal(record.source.actor, 'user:test')
   assert.equal(record.policy.path, join(root, 'knowledge-policy.md'))
   assert.deepEqual(record.basis, request.basis)
   assert.deepEqual(record.scope.topics, ['topic-a'])
@@ -210,7 +220,7 @@ test('写入前发现并发编辑：返回 concurrent-edit 冲突，不覆盖任
   writeFileSync(join(root, 'wiki/topic-a/a.md'), '# A\n\n用户刚改的内容。\n', 'utf8')
 
   await assert.rejects(
-    () => h.service.requestKnowledgeMaintenance(request),
+    () => requestMaintenance(h.service, h, request),
     (error) => {
       assert.equal(error.code, 'concurrent-edit')
       assert.equal(error.status, 409)
@@ -230,7 +240,7 @@ test('写入前发现并发编辑：返回 concurrent-edit 冲突，不覆盖任
 
   // 重新读取后更新 baseHash 再请求 → 成功（“需重新读取后再写”）。
   request.changes[0].baseHash = hashOf(root, 'wiki/topic-a/a.md')
-  const retried = await h.service.requestKnowledgeMaintenance(request)
+  const retried = await requestMaintenance(h.service, h, request)
   assert.equal(retried.outcome, 'applied')
 })
 
@@ -247,7 +257,7 @@ test('越界路径拒绝：维护根之外的路径不读不写', async (t) => {
   }
 
   await assert.rejects(
-    () => h.service.requestKnowledgeMaintenance(request),
+    () => requestMaintenance(h.service, h, request),
     (error) => {
       assert.equal(error.code, 'knowledge-path-outside-root')
       assert.equal(error.status, 422)
@@ -268,7 +278,7 @@ test('维护只更新已存在对象：目标缺失时拒绝，不新建文件',
   }
 
   await assert.rejects(
-    () => h.service.requestKnowledgeMaintenance(request),
+    () => requestMaintenance(h.service, h, request),
     (error) => {
       assert.equal(error.code, 'knowledge-target-missing')
       assert.equal(error.status, 422)
@@ -293,7 +303,7 @@ test('请求形状不完整时拒绝且不写：缺依据引用、空内容、�
   ]
   for (const [patch, code] of cases) {
     await assert.rejects(
-      () => h.service.requestKnowledgeMaintenance({ ...base, ...patch }),
+      () => requestMaintenance(h.service, h, { ...base, ...patch }),
       (error) => {
         assert.equal(error.code, code, `期望 ${code}，实际 ${error.code}: ${error.message}`)
         return true
@@ -304,7 +314,7 @@ test('请求形状不完整时拒绝且不写：缺依据引用、空内容、�
   assert.deepEqual(writer.calls.read, [], '形状校验失败不应触碰写入端口')
 
   await assert.rejects(
-    () => h.service.requestKnowledgeMaintenance({ ...base, taskId: 'task-missing' }),
+    () => requestMaintenance(h.service, h, { ...base, taskId: 'task-missing' }),
     (error) => {
       assert.equal(error.code, 'task-not-found')
       assert.equal(error.status, 404)
@@ -327,7 +337,7 @@ test('一致性校验失败：报告问题并回滚原内容，不静默成功',
     knowledgeMaintenanceChecker: failingChecker,
   })
 
-  const outcome = await service.requestKnowledgeMaintenance(validRequest(root, task.id))
+  const outcome = await requestMaintenance(service, h, validRequest(root, task.id))
   assert.equal(outcome.outcome, 'inconsistent')
   assert.equal(outcome.maintenance.status, 'inconsistent')
   assert.equal(outcome.maintenance.restored, true)
@@ -364,7 +374,7 @@ test('默认校验器拦截“索引条目指向缺失文件”的请求：回�
     },
   ]
 
-  const result = await service.requestKnowledgeMaintenance(request)
+  const result = await requestMaintenance(service, h, request)
   assert.equal(result.outcome, 'inconsistent')
   assert.ok(result.maintenance.problems.some((item) => item.code === 'unresolved-index-link'))
   assert.equal(readFileSync(join(root, 'wiki/topic-a/a.md'), 'utf8'), OLD_ARTICLE, '文章应回滚到请求前内容')
@@ -381,7 +391,7 @@ test('写入端口失败：回滚已写文件并报告失败，产生失败通�
     knowledgeMaintenanceChecker: createIndexConsistencyChecker({ read: (path) => writer.read(path) }),
   })
 
-  const outcome = await service.requestKnowledgeMaintenance(validRequest(root, task.id))
+  const outcome = await requestMaintenance(service, h, validRequest(root, task.id))
   assert.equal(outcome.outcome, 'failed')
   assert.equal(outcome.maintenance.status, 'failed')
   assert.equal(outcome.maintenance.error.code, 'knowledge-write-failed')
@@ -391,4 +401,46 @@ test('写入端口失败：回滚已写文件并报告失败，产生失败通�
 
   const failures = await service.listNotifications({ taskId: task.id, type: 'failure' })
   assert.ok(failures.some((item) => item.kind === 'knowledge-maintenance-failed'))
+})
+
+test('维护来源必须是可信用户动作：未注入 resolver 或动作未注册一律 403，且零写入', async (t) => {
+  const { h, root, writer, task } = await createMaintenanceHarness(t)
+  const before = treeSnapshot(root)
+
+  // 1) 有 resolver，但动作未注册（调用方自报 requester/actionId 无效）。
+  await assert.rejects(
+    () => h.service.requestKnowledgeMaintenance({ ...validRequest(root, task.id), actionId: 'forged-maintenance' }),
+    (error) => {
+      assert.equal(error.code, 'knowledge-maintenance-source-untrusted')
+      assert.equal(error.status, 403)
+      assert.match(error.details.reason, /unknown-action|not-trusted/)
+      return true
+    },
+  )
+  // 2) 完全没有 resolver（宿主未提供用户动作注册表）。
+  const bare = reopenService(h, {
+    userActionResolver: null,
+    knowledgeWriter: writer,
+    knowledge: { source: createFileKnowledgeSource({ root }) },
+  })
+  await assert.rejects(
+    () => bare.requestKnowledgeMaintenance({ ...validRequest(root, task.id), actionId: 'forged-maintenance' }),
+    (error) => {
+      assert.equal(error.code, 'knowledge-maintenance-source-untrusted')
+      assert.equal(error.details.reason, 'resolver-missing')
+      return true
+    },
+  )
+  await assert.rejects(() => bare.requestKnowledgeMaintenance(validRequest(root, task.id)), (error) => {
+    assert.equal(error.code, 'knowledge-maintenance-source-untrusted')
+    assert.equal(error.details.reason, 'action-id-missing')
+    return true
+  })
+
+  // 零写入、零维护记录：来源校验失败发生在政策读取与写入端口之前。
+  assert.deepEqual(writer.calls.write, [], '来源不可信时不得调用写入端口')
+  assert.deepEqual(writer.calls.read, [], '来源不可信时不得读取维护目标')
+  assert.deepEqual(treeSnapshot(root), before, '拒绝时不得改动任何文件')
+  const persisted = JSON.parse(readFileSync(h.store.file, 'utf8')).knowledgeMaintenance ?? {}
+  assert.deepEqual(persisted, {}, '拒绝时不得留下维护记录')
 })

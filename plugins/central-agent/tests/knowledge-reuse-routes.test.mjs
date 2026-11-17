@@ -3,42 +3,38 @@
  * 不接触真实 Vault（临时目录 + fake 注册表）。
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createFileKnowledgeSource } from '../src/knowledge-source.js'
 import { contentHash, createFileKnowledgeWriter } from '../src/knowledge-writer.js'
 import { registerRoutes } from '../src/routes.js'
 import { createFakeFetchRegistry } from './fake-routes.mjs'
-import { createHarness } from './helpers.mjs'
+import { createVault as createVaultFixture } from './fixtures.mjs'
+import { createHarness, registerKnowledgeMaintenanceAction } from './helpers.mjs'
 
 const OLD_ARTICLE = '# 文章 A\n\n原始经验。\n'
 const NEW_ARTICLE = '# 文章 A\n\n整理后经验。\n'
 
 function createVault(t) {
-  const root = mkdtempSync(join(tmpdir(), 'ca-reuse-routes-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  mkdirSync(join(root, 'wiki', 'topic-a'), { recursive: true })
-  mkdirSync(join(root, 'wiki', 'topic-b'), { recursive: true })
-  writeFileSync(join(root, 'knowledge-policy.md'), '# 知识政策\n\n维护必须有明确请求。\n', 'utf8')
-  writeFileSync(
-    join(root, 'wiki', '_master-index.md'),
-    [
-      '# 主索引',
-      '',
-      '## 全局',
-      '- [主题 A](wiki/topic-a/_index.md) — 经验',
-      '- [主题 B](wiki/topic-b/_index.md) — 无关经验',
-      '',
-    ].join('\n'),
-    'utf8',
+  return createVaultFixture(
+    t,
+    {
+      'knowledge-policy.md': '# 知识政策\n\n维护必须有明确请求。\n',
+      'wiki/_master-index.md': [
+        '# 主索引',
+        '',
+        '## 全局',
+        '- [主题 A](wiki/topic-a/_index.md) — 经验',
+        '- [主题 B](wiki/topic-b/_index.md) — 无关经验',
+        '',
+      ].join('\n'),
+      'wiki/topic-a/_index.md': '# 主题 A\n\n- [文章 A](wiki/topic-a/a.md) — 经验\n',
+      'wiki/topic-a/a.md': OLD_ARTICLE,
+      'wiki/topic-b/_index.md': '# 主题 B\n\n- [文章 B](wiki/topic-b/b.md) — 无关\n',
+      'wiki/topic-b/b.md': '# 文章 B\n\n无关经验。\n',
+    },
+    { prefix: 'ca-reuse-routes-' },
   )
-  writeFileSync(join(root, 'wiki', 'topic-a', '_index.md'), '# 主题 A\n\n- [文章 A](wiki/topic-a/a.md) — 经验\n', 'utf8')
-  writeFileSync(join(root, 'wiki', 'topic-a', 'a.md'), OLD_ARTICLE, 'utf8')
-  writeFileSync(join(root, 'wiki', 'topic-b', '_index.md'), '# 主题 B\n\n- [文章 B](wiki/topic-b/b.md) — 无关\n', 'utf8')
-  writeFileSync(join(root, 'wiki', 'topic-b', 'b.md'), '# 文章 B\n\n无关经验。\n', 'utf8')
-  return root
 }
 
 function requestFor(root, taskId) {
@@ -67,7 +63,9 @@ async function setup(t) {
   })
   const submitted = await h.service.submit({ workspace: h.workspace, description: '维护来源任务' })
   const task = await h.service.getTask(submitted.task.id)
-  const applied = await h.service.requestKnowledgeMaintenance(requestFor(root, task.id))
+  const applied = await h.service.requestKnowledgeMaintenance(
+    registerKnowledgeMaintenanceAction(h, requestFor(root, task.id)),
+  )
   assert.equal(applied.outcome, 'applied')
   const registry = createFakeFetchRegistry()
   registerRoutes(registry, h.service)

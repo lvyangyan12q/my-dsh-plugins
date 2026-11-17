@@ -302,7 +302,7 @@ test('任务/尝试不存在、已结束或不可接收时返回明确错误，�
     reason: { kind: 'completed' },
     finalText: reviewVerdictText(),
   })
-  await h4.service.acceptResult(submitted4.task.id)
+  await h4.accept(submitted4.task.id)
   await assert.rejects(h4.service.addFollowup(submitted4.task.id, { content: '补充' }), (error) => {
     assert.equal(error.code, 'task-not-accepting-followup')
     assert.equal(error.details.status, 'completed')

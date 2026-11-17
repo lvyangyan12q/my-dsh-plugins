@@ -143,7 +143,11 @@ export async function handleRoute(name, service, request, unavailableReason = nu
           return json(200, result)
         }
         case 'accept': {
-          const task = await service.acceptResult(requireTaskId(body), { by: body.by, note: body.note })
+          // 验收来源必须是宿主记录的用户动作；调用方自报的 by 不参与授权（仅作为请求参数忽略）。
+          const task = await service.acceptResult(requireTaskId(body), {
+            actionId: body.actionId ?? body.grantedBy?.actionId,
+            note: body.note,
+          })
           return json(200, { task })
         }
         case 'follow-up': {

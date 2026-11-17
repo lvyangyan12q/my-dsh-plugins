@@ -2,7 +2,8 @@
  * 验收后的独立集成批准与串行集成执行（票 15）。
  *
  * 边界（执行契约 §2/§3/§7/§11）：
- * - `acceptResult` 只记录用户验收并进入 `accepted`，不合并、不代表集成许可；
+ * - `acceptResult` 只记录用户验收并进入 `accepted`，不合并、不代表集成许可；验收来源必须是
+ *   宿主记录的真实用户动作（`kind:'acceptance'`），未注入/校验失败一律 403 fail closed；
  * - `approveIntegration` 是**单独**的批准：绑定任务验收、目标分支/提交范围与可信用户动作，
  *   未获批准绝不合并；批准不含 push / 部署 / 删除远程分支；
  * - 合并只调用注入的 git 端口 `merge`，合并后必须用注入的验证端口重新验证，通过才 `completed`；
@@ -11,12 +12,14 @@
  *   不自动回滚其他已合并任务；
  * - 重复验收/重复集成批准幂等，已合入的任务重复请求返回明确状态而不是重复合并。
  *
- * 清理（16）未实现。崩溃后的在途集成对账（18）在 execution-reconciliation.js：
- * 只读核查目标分支后，确认已合并只补记事实并续跑合并后验证，确认未合并/无法确认
- * 一律不重复合并；队列是进程内设施，重启后由启动对账处理（见 `resumeFromMergedEvidence`）。
+ * 清理在 cleanup-service.js（票 16，服务层在集成完成后按条件触发）；崩溃后的在途集成对账
+ * （票 18）在 execution-reconciliation.js：只读核查目标分支后，确认已合并只补记事实并续跑
+ * 合并后验证，确认未合并/无法确认一律不重复合并；队列是进程内设施，重启后由启动对账处理
+ * （见 `resumeFromMergedEvidence`）。
  */
+import { nonEmptyString } from './util/strings.js'
 import { appendHistory } from './history.js'
-import { resolveUserActionSource } from './approval.js'
+import { resolveUserActionSource, ACCEPTANCE_ACTION_KIND } from './approval.js'
 import {
   BadRequestError,
   ConflictError,
@@ -46,8 +49,6 @@ export const INTEGRATION_LIMITS = Object.freeze({ push: false, deploy: false, de
 export const MAX_CONFLICTS = 50
 const MAX_SUMMARY = 1000
 const MAX_MESSAGE = 1000
-
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
 function requireTaskId(taskId) {
   if (!nonEmptyString(taskId)) {
@@ -313,12 +314,22 @@ export class IntegrationCoordinator {
 
   /**
    * 记录用户验收。代码任务进入 `accepted`（仍需单独集成批准）；纯分析任务直接 `completed`。
-   * 重复验收幂等：已有验收记录时不改写、不重复通知。
+   * 验收来源必须是宿主记录的真实用户动作（`kind:'acceptance'`）：resolver 未注入或校验失败
+   * 一律 403 `acceptance-source-untrusted`，且**在任何读写之前**拒绝（不留下验收事实）。
+   * 重复验收幂等：已有验收记录时不改写、不重复通知（仍要求可信来源）。
    * @param {string} taskId
-   * @param {{ by?: string, note?: string | null }} [options]
+   * @param {{ actionId?: string, note?: string | null }} [options]
    */
-  async acceptResult(taskId, { by = 'user', note = null } = {}) {
+  async acceptResult(taskId, { actionId = null, note = null } = {}) {
     const id = requireTaskId(taskId)
+    const grantedBy = await resolveUserActionSource({
+      actionId,
+      taskId: id,
+      kind: ACCEPTANCE_ACTION_KIND,
+      resolver: this.userActionResolver,
+      code: 'acceptance-source-untrusted',
+      message: '验收来源不可信',
+    })
     const state = await this.store.read()
     const task = requireTask(state, id)
     if (task.acceptance) {
@@ -333,8 +344,15 @@ export class IntegrationCoordinator {
     const at = this.clock.now()
     const acceptanceId = this.#newId('acceptance', 'acceptance')
     const acceptance = isCodeTask(task)
-      ? buildAcceptance({ id: acceptanceId, task, evidence: codeTaskAcceptanceEvidence(task), by, note, at })
-      : buildAcceptance({ id: acceptanceId, task, evidence: analysisAcceptanceEvidence(state, task), by, note, at })
+      ? buildAcceptance({ id: acceptanceId, task, evidence: codeTaskAcceptanceEvidence(task), grantedBy, note, at })
+      : buildAcceptance({
+          id: acceptanceId,
+          task,
+          evidence: analysisAcceptanceEvidence(state, task),
+          grantedBy,
+          note,
+          at,
+        })
     const codeTask = isCodeTask(task)
 
     const recorded = await this.store.mutate((draft) => {

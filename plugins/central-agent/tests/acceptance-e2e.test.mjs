@@ -14,7 +14,6 @@
  * 也不能替代真实 Vault 知识闭环验收。边界与逐条结论见 `docs/acceptance-v0.1.md`。
  */
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -23,6 +22,7 @@ import { CentralAgentService } from '../src/hub-service.js'
 import { createTaskStore } from '../src/task-store.js'
 import { createGitWorktreePort } from '../src/worktree.js'
 import { createFakeVerifier, createUserActionResolver } from './fake-git.mjs'
+import { commitAll, git, gitAvailable, makeRepo } from './fixtures.mjs'
 import {
   analysisReportText,
   createFakeClock,
@@ -34,26 +34,16 @@ import {
   reviewVerdictText,
 } from './helpers.mjs'
 
-const IDENTITY = ['-c', 'user.name=CentralAgentAcceptance', '-c', 'user.email=ca-acceptance@example.com']
 const SCOPE = '只调整 README.md：追加一行验收说明，不改动其他文件'
 const FOLLOWUP_ID = 'followup-1'
 
-function gitAvailable() {
-  try {
-    execFileSync('git', ['--version'], { stdio: 'ignore', windowsHide: true })
-    return true
-  } catch {
-    return false
-  }
-}
-
-function git(args, cwd) {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
-}
-
-function commitAll(root, message) {
-  git(['add', '.'], root)
-  git([...IDENTITY, 'commit', '-m', message], root)
+/** 两个隔离项目各一个文件的真实临时 Git 仓库（标签用于目录名与基线提交说明）。 */
+function makeAcceptanceRepo(t, label) {
+  return makeRepo(t, {
+    prefix: `ca-accept-${label}-`,
+    baseContent: '# demo project\nline-1\n',
+    baseMessage: `${label} base commit`,
+  })
 }
 
 function headOf(root) {
@@ -94,16 +84,6 @@ function samePath(a, b) {
   return key(a) === key(b)
 }
 
-/** 两个隔离项目各一个文件的真实临时 Git 仓库。 */
-function makeRepo(t, label) {
-  const root = mkdtempSync(join(tmpdir(), `ca-accept-${label}-`))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  git(['init', '-b', 'main'], root)
-  writeFileSync(join(root, 'README.md'), '# demo project\nline-1\n')
-  commitAll(root, `${label} base commit`)
-  return root
-}
-
 /**
  * 验收 harness：真实 git 端口 + fake 会话网关/时钟/标识/用户动作 + 临时数据目录。
  * 与 tests/helpers.mjs 的 createHarness 同构，但工作区由调用方提供的真实仓库决定。
@@ -127,7 +107,18 @@ function createAcceptanceHarness(t, { verification = null, gateway = null } = {}
     integrationVerification: verification,
     notificationMergeWindowMs: 0,
   }
-  return { ...deps, dir, worktreeRoot, service: new CentralAgentService(deps) }
+  const service = new CentralAgentService(deps)
+  let actionSeq = 0
+  const registerAction = (kind, taskId, actionId = `${kind}-action-${++actionSeq}`) => {
+    deps.userActionResolver.register(actionId, { taskId, kind })
+    return actionId
+  }
+  // 模拟用户点击「验收」：登记 `kind:'acceptance'` 的可信动作后再调用服务。
+  const accept = (taskId, { note = null, actionId = null } = {}) => {
+    const id = actionId ?? registerAction('acceptance', taskId)
+    return service.acceptResult(taskId, { actionId: id, note })
+  }
+  return { ...deps, dir, worktreeRoot, service, registerAction, accept }
 }
 
 /**
@@ -375,7 +366,7 @@ async function runCompleteTaskFlow(t, { repo, verifier, label }) {
   )
 
   // 9) 用户验收：只记录验收事实，不合并（T18）。
-  const accepted = await h.service.acceptResult(taskId, { by: 'user-acceptance', note: '验收通过' })
+  const accepted = await h.accept(taskId, { note: '验收通过' })
   assert.equal(accepted.status, 'accepted')
   assert.equal(accepted.integration, null, '验收不构成集成许可')
   assert.equal(branchExists(repo, worktree.branch), true)
@@ -443,7 +434,7 @@ test('E2E：两个隔离 Git 项目中分别跑通分析→补充→批准→wor
   if (!gitAvailable()) return t.skip('环境没有 git，跳过真实仓库的整体验收')
   const evidence = []
   for (const label of ['project-a', 'project-b']) {
-    const repo = makeRepo(t, label)
+    const repo = makeAcceptanceRepo(t, label)
     const verifier = createFakeVerifier()
     const result = await runCompleteTaskFlow(t, { repo, verifier, label })
     evidence.push(result.evidence)
@@ -457,8 +448,8 @@ test('E2E：两个隔离 Git 项目中分别跑通分析→补充→批准→wor
 
 test('E2E 跨工作区：统一方案→逐子任务 worktree 实施→独立审查→联调→验收→串行集成部分失败（真实 git）', async (t) => {
   if (!gitAvailable()) return t.skip('环境没有 git，跳过跨工作区整体验收')
-  const repoA = makeRepo(t, 'xw-a')
-  const repoB = makeRepo(t, 'xw-b')
+  const repoA = makeAcceptanceRepo(t, 'xw-a')
+  const repoB = makeAcceptanceRepo(t, 'xw-b')
   const verifier = createFakeVerifier()
   const h = createAcceptanceHarness(t, { verification: verifier })
   const tag = 'cross-workspace-acceptance'
@@ -575,7 +566,7 @@ test('E2E 跨工作区：统一方案→逐子任务 worktree 实施→独立审
   assert.equal(verifier.calls[0].subtasks.length, 2)
 
   // 5) 验收只记录事实，绑定各子任务实施/审查证据。
-  const accepted = await h.service.acceptResult(taskId, { by: 'user-xw', note: '联调证据可用' })
+  const accepted = await h.accept(taskId, { note: '联调证据可用' })
   assert.equal(accepted.status, 'accepted')
   assert.equal(accepted.acceptance.subtaskEvidence.length, 2)
   assert.equal(accepted.integration, null)
@@ -616,7 +607,7 @@ test('E2E 跨工作区：统一方案→逐子任务 worktree 实施→独立审
 
 test('E2E 停止：真实 worktree 已产生后停止任务，竞态保持 stopping、迟到报告隔离、不自动回滚', async (t) => {
   if (!gitAvailable()) return t.skip('环境没有 git，跳过停止任务整体验收')
-  const repo = makeRepo(t, 'stop')
+  const repo = makeAcceptanceRepo(t, 'stop')
   const h = createAcceptanceHarness(t)
 
   const reviewed = await runAnalysisToReviewed(h, { workspace: repo, description: '停止测试：分析 README 改动方案' })
@@ -710,7 +701,7 @@ test('E2E 停止：真实 worktree 已产生后停止任务，竞态保持 stopp
 
 test('E2E 重启对账：实施中崩溃后重建服务，按真实 worktree/提交证据对账且不重放、不重建会话', async (t) => {
   if (!gitAvailable()) return t.skip('环境没有 git，跳过重启对账整体验收')
-  const repo = makeRepo(t, 'restart')
+  const repo = makeAcceptanceRepo(t, 'restart')
   const h = createAcceptanceHarness(t)
 
   const reviewed = await runAnalysisToReviewed(h, { workspace: repo, description: '重启测试：分析 README 改动方案' })
@@ -775,7 +766,7 @@ test('E2E 重启对账：实施中崩溃后重建服务，按真实 worktree/提
 
 test('E2E 既有构建失败：失败验证端口如实记录基线失败，不宣称完成、不回滚已合并内容', async (t) => {
   if (!gitAvailable()) return t.skip('环境没有 git，跳过失败验证端口整体验收')
-  const repo = makeRepo(t, 'baseline-failed')
+  const repo = makeAcceptanceRepo(t, 'baseline-failed')
   const verifier = createFakeVerifier()
   // fake 验证端口：模拟「目标分支基线构建本就失败」，不是新增失败（真实构建诊断需宿主通道）。
   verifier.behavior.result = {
@@ -822,7 +813,7 @@ test('E2E 既有构建失败：失败验证端口如实记录基线失败，不�
     reason: { kind: 'completed' },
     finalText: reviewVerdictText(),
   })
-  const accepted = await h.service.acceptResult(taskId, { by: 'user-fail' })
+  const accepted = await h.accept(taskId)
   assert.equal(accepted.status, 'accepted')
 
   const targetBase = headOf(repo)

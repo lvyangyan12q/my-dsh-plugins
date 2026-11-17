@@ -3,51 +3,42 @@
  * 无知识来源时明确降级但不阻塞派发；读取不写 Vault。样例 Vault 建在临时目录。
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { test } from 'node:test'
 import { createFileKnowledgeSource } from '../src/knowledge-source.js'
+import { createVault as createVaultFixture } from './fixtures.mjs'
 import { createHarness, promptText } from './helpers.mjs'
 
 const BODY_MARKER = 'ARTICLE-BODY-MARKER-不得进入提示词'
 
 /** 建立与当前工作区匹配的样例 Vault；project 取工作区目录名。 */
 function createVaultFor(t, workspace) {
-  const root = mkdtempSync(join(tmpdir(), 'ca-dispatch-vault-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
   const project = basename(workspace)
-  mkdirSync(join(root, 'wiki', 'project-constraints'), { recursive: true })
-  writeFileSync(join(root, 'knowledge-policy.md'), '# 知识政策\n\n只引用已确认知识。\n', 'utf8')
-  writeFileSync(
-    join(root, 'wiki', '_master-index.md'),
-    ['# 主索引', '', '## 全局', '- [项目约束](wiki/project-constraints/_index.md) — 约束入口', ''].join('\n'),
-    'utf8',
+  const root = createVaultFixture(
+    t,
+    {
+      'knowledge-policy.md': '# 知识政策\n\n只引用已确认知识。\n',
+      'wiki/_master-index.md': ['# 主索引', '', '## 全局', '- [项目约束](wiki/project-constraints/_index.md) — 约束入口', ''].join('\n'),
+      'wiki/project-constraints/_index.md': [
+        '# 项目约束',
+        '',
+        '## 全局',
+        '- [提交约定](wiki/project-constraints/git.md) — 一次提交只做一件事',
+        '',
+        `## 项目：${project}`,
+        '- [代码约定](wiki/project-constraints/conventions.md) — 禁止直接修改生成物',
+        '',
+        '## 项目：other',
+        '- [other 专属经验](wiki/project-constraints/other.md) — 与当前项目无关',
+        '',
+      ].join('\n'),
+      'wiki/project-constraints/git.md': '# 提交约定\n\n一次提交只做一件事。\n',
+      'wiki/project-constraints/conventions.md': `# 代码约定\n\n${BODY_MARKER}\n禁止直接修改生成物。\n`,
+      'wiki/project-constraints/other.md': '# other\n\n无关经验。\n',
+    },
+    { prefix: 'ca-dispatch-vault-' },
   )
-  writeFileSync(
-    join(root, 'wiki', 'project-constraints', '_index.md'),
-    [
-      '# 项目约束',
-      '',
-      '## 全局',
-      '- [提交约定](wiki/project-constraints/git.md) — 一次提交只做一件事',
-      '',
-      `## 项目：${project}`,
-      '- [代码约定](wiki/project-constraints/conventions.md) — 禁止直接修改生成物',
-      '',
-      '## 项目：other',
-      '- [other 专属经验](wiki/project-constraints/other.md) — 与当前项目无关',
-      '',
-    ].join('\n'),
-    'utf8',
-  )
-  writeFileSync(join(root, 'wiki', 'project-constraints', 'git.md'), '# 提交约定\n\n一次提交只做一件事。\n', 'utf8')
-  writeFileSync(
-    join(root, 'wiki', 'project-constraints', 'conventions.md'),
-    `# 代码约定\n\n${BODY_MARKER}\n禁止直接修改生成物。\n`,
-    'utf8',
-  )
-  writeFileSync(join(root, 'wiki', 'project-constraints', 'other.md'), '# other\n\n无关经验。\n', 'utf8')
   return { root, project }
 }
 

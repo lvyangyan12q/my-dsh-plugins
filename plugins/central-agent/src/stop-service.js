@@ -19,6 +19,7 @@
  * - `stop_failed` 仍是派发栅栏；只有用户显式 `resumeTask` 才解除栅栏（停止代次不变）；
  * - 停止结果（`stopped` / `stop_failed`）产生关键事件通知，`stopping` 不产生。
  */
+import { nonEmptyString } from './util/strings.js'
 import { BadRequestError, ConflictError, NotFoundError } from './errors.js'
 import { appendHistory } from './history.js'
 import { MESSAGE_STATES, advanceMessageRecord, isGradedMessage } from './message-states.js'
@@ -46,8 +47,6 @@ const PENDING_MESSAGE_STATUSES = new Set([
 ])
 const MAX_REASON = 500
 const MAX_NOTE = 1000
-
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
 function truncate(value, max) {
   if (!nonEmptyString(value)) return null

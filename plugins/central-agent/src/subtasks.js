@@ -6,8 +6,10 @@
  * 工作区、分析尝试与会话。子任务并行派发；单个子任务失败不阻塞其他子任务。
  *
  * 本模块只负责子任务的派发与事实记录；统一方案汇总（工作区范围、依赖顺序、验收条件、
- * 证据引用）在 `plan-aggregation.js`。跨工作区实施、联调与验收属票 20，未实现。
+ * 证据引用）在 `plan-aggregation.js`。跨工作区实施、联调、验收与串行集成在
+ * `cross-workspace-execution.js`（票 20），由 `hub-service.js` 路由。
  */
+import { nonEmptyString } from './util/strings.js'
 import { buildKnowledgeContext } from './context-pack.js'
 import { buildKnowledgeUsage, knowledgeUsageView } from './knowledge-usage.js'
 import { buildSubtaskAnalysisPrompt } from './prompts.js'
@@ -40,7 +42,6 @@ const MAX_DEPENDS = 20
 const MAX_SCOPE_PATHS = 100
 const MAX_ACCEPTANCE = 20
 const MAX_TEXT = 500
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
 function truncate(value, max) {
   const text = String(value ?? '').trim()
@@ -120,7 +121,6 @@ function normalizeSubtaskExtras(selected) {
 
   return { ok: true, fields: { interfaces, dependsOn, modifications, acceptance } }
 }
-
 
 export function isCrossWorkspaceTask(task) {
   return task?.kind === CROSS_WORKSPACE_KIND

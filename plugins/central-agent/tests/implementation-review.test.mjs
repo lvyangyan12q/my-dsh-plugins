@@ -150,7 +150,7 @@ test('审查通过：任务进入 reviewed，四类事实（自报/客观验证/
   assert.ok(unverified.some((item) => item.code === 'review-declared-unverified'))
 
   // 票 15：代码任务通过审查后只能先验收进入 accepted；集成需要单独批准与验证，不能直接完成。
-  const accepted = await h.service.acceptResult(task.id)
+  const accepted = await h.accept(task.id)
   assert.equal(accepted.status, 'accepted')
   assert.notEqual(accepted.status, 'completed')
   assert.equal(accepted.acceptance.executionAttemptId, implAttempt.id)
@@ -249,7 +249,7 @@ test('审查 blocked 且在原批准范围内：自动把问题交回原实施�
   assert.equal(reworked.task.currentAttemptId, reworkAttempt.id)
 
   // 阻断期间不能验收。
-  await assert.rejects(h.service.acceptResult(task.id), (error) => {
+  await assert.rejects(h.accept(task.id), (error) => {
     assert.equal(error.code, 'task-not-reviewable')
     return true
   })
@@ -318,7 +318,7 @@ test('第二轮仍 blocked：转 needs_attention，不无限自动返工', async
   assert.equal(result.task.rework.round, 1, '只自动返工一轮')
   assert.equal(h.gateway.calls.prompt.length, promptCallsBefore, '不得再派发返工')
   assert.equal(h.gateway.calls.create.length, createsBefore, '不得再派发第三轮审查')
-  await assert.rejects(h.service.acceptResult(task.id), (error) => {
+  await assert.rejects(h.accept(task.id), (error) => {
     assert.equal(error.code, 'task-not-reviewable')
     return true
   })
