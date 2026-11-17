@@ -151,14 +151,15 @@ export function assertApprovalUsable(approval, request = {}) {
 
 /**
  * 构造批准记录（尚未持久化）。字段对应执行契约 §3。
+ * 跨工作区总任务的批准同时绑定统一方案覆盖的工作区集合与子任务集合。
  * @param {object} task
- * @param {{ id: string, planVersion: string, workspaces: string[], scopeSummary: string, source: object, at: string }} input
+ * @param {{ id: string, planVersion: string, workspaces: string[], subtaskIds?: string[], scopeSummary: string, source: object, at: string }} input
  */
-export function buildApproval({ id, task, planVersion, workspaces, scopeSummary, source, at }) {
+export function buildApproval({ id, task, planVersion, workspaces, scopeSummary, source, at, subtaskIds = [] }) {
   return {
     id,
     taskId: task.id,
-    subtaskIds: [],
+    subtaskIds: [...subtaskIds],
     planVersion,
     workspaces: [...workspaces],
     scopeSummary,
@@ -174,25 +175,47 @@ export function buildApproval({ id, task, planVersion, workspaces, scopeSummary,
   }
 }
 
-/** 规范化批准请求里的工作区集合；v0.1 只允许任务自身工作区。 */
+/**
+ * 规范化批准请求里的工作区集合。
+ * - 单工作区任务：只允许任务自身工作区（既有行为）；
+ * - 跨工作区总任务（票 19）：允许范围是统一方案覆盖的工作区集合，默认绑定整个集合；
+ *   请求里的工作区必须落在集合内，集合外工作区需要另行批准。
+ */
 export function normalizeApprovalWorkspaces(task, rawWorkspaces) {
+  const crossWorkspace = task?.kind === 'cross-workspace'
+  const planWorkspaces = crossWorkspace
+    ? [...new Set((task?.unifiedPlan?.workspaces ?? []).filter((item) => nonEmptyString(item)))]
+    : []
   const taskWorkspace = task?.workspace?.path ?? null
-  if (!nonEmptyString(taskWorkspace)) {
-    throw new ConflictError('workspace-required', '任务缺少工作区，无法登记批准', { details: { taskId: task?.id ?? null } })
+  const allowed = crossWorkspace ? planWorkspaces : nonEmptyString(taskWorkspace) ? [taskWorkspace] : []
+  if (allowed.length === 0) {
+    throw new ConflictError(
+      'workspace-required',
+      crossWorkspace ? '总任务还没有可批准的统一方案工作区集合' : '任务缺少工作区，无法登记批准',
+      { details: { taskId: task?.id ?? null } },
+    )
   }
-  if (rawWorkspaces === undefined || rawWorkspaces === null) return [taskWorkspace]
+  if (rawWorkspaces === undefined || rawWorkspaces === null) return [...allowed]
   if (!Array.isArray(rawWorkspaces) || rawWorkspaces.some((item) => !nonEmptyString(item))) {
     throw new BadRequestError('workspaces-invalid', 'workspaces 必须是非空路径数组', { details: { field: 'workspaces' } })
   }
   const normalized = [...new Set(rawWorkspaces.map((item) => item.trim()))]
-  const outside = normalized.filter((item) => pathKey(item) !== pathKey(taskWorkspace))
+  const outside = normalized.filter((item) => !allowed.some((path) => pathKey(path) === pathKey(item)))
   if (outside.length > 0) {
-    throw new HubError('approval-workspace-out-of-scope', '批准工作区集合超出当前任务工作区范围；跨工作区需单独批准', {
-      status: 403,
-      details: { workspaces: outside, taskWorkspace },
-    })
+    throw new HubError(
+      'approval-workspace-out-of-scope',
+      crossWorkspace
+        ? '批准工作区集合超出统一方案覆盖范围；新增工作区需要重新批准'
+        : '批准工作区集合超出当前任务工作区范围；跨工作区需单独批准',
+      {
+        status: 403,
+        details: crossWorkspace
+          ? { workspaces: outside, planWorkspaces: allowed }
+          : { workspaces: outside, taskWorkspace },
+      },
+    )
   }
-  return [taskWorkspace]
+  return crossWorkspace ? normalized : [taskWorkspace]
 }
 
 /** 规范化范围摘要。 */

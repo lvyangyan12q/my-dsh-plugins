@@ -1,6 +1,6 @@
 # 中枢 Agent v0.1（Host 侧协调层）
 
-`dsh-central-agent` 是中枢 Agent v0.1 的 Host 侧协调层。已实现六个垂直切片：
+`dsh-central-agent` 是中枢 Agent v0.1 的 Host 侧协调层。已实现七个垂直切片：
 
 - **票 09（只读分析）**：用户提交「工作区 + 分析需求」→ 中枢创建独立执行会话（显式 read-only）→ 执行只读分析 → 回报结构化摘要与证据引用 → 派发**执行会话之外的独立只读审查会话** → 记录审查结论 `passed` / `blocked` → 用户接受后任务完成。
 - **票 10（向原任务可靠补充要求）**：执行过程中用户可以对**原任务**补充约束、纠正方向或回答执行会话提出的问题。补充投递到原任务绑定的执行会话（不新建任务、不换工作区），消息状态按证据分级显示 `saved → admitted → seen → processed`；同一 `messageId` 重复提交不产生第二条业务命令；旧尝试/重复报告只进历史，不覆盖当前状态。
@@ -8,12 +8,13 @@
 - **票 14（实施结果独立审查 + 一轮自动返工）**：实施尝试结束后，中枢记录**执行自报**、由协调层读取**实际差异**与未验证项，派发执行会话之外的**只读审查会话**；审查 `passed` 才进入 `reviewed`，`blocked` 且在原批准范围内自动把问题交回**原实施会话**返工一轮并复审；第二轮仍阻断或审查要求扩大范围 → `needs_attention`，等待用户决定。审查尝试上的写/提交动作被拒绝，审查报告声称有写入即判边界违例。
 - **票 11（换会话恢复）**：新中枢会话可请求**恢复包**（活跃任务索引、每任务阶段与工作区、待决策项、批准引用、未交付结果摘要、最近失败/停止状态、待处理通知、记录缺口），只来自持久任务记录，不复制聊天/日志/报告正文；关键事件（待决策 / 失败 / 停止 / 交付）生成可恢复、可去重的通知记录，普通进度只落任务记录。
 - **票 17（输入投递中断后恢复）**：待投递正文先写入数据目录下的投递 outbox，消息记录以 `saved` 落盘后才调用宿主；重启时对未完成消息做一次对账：确认未投递才用同一 `messageId`/`requestId` 重投，已接纳/已消费的只按宿主证据推进、绝不重放业务命令，无法核实的进入 `needs_attention` 并说明缺口。每次恢复产出可查询的报告。
+- **票 19（跨工作区分析 → 统一方案）**：一次提交多个工作区 → 总任务 + 每工作区子任务，各自建立独立只读分析会话并行派发；子任务只把摘要、接口约定、依赖、修改范围、验收条件与证据引用交给协调层，不复制会话转录；全部子任务有终态后汇总统一方案（覆盖工作区集合、每工作区修改范围、依赖顺序、验收条件、证据引用）并登记方案版本；单个子任务失败/阻断不阻塞其他子任务，但总任务不因此判完成；批准按总任务绑定统一方案覆盖的工作区集合与子任务，范围外工作区需另行批准。跨工作区实施、联调与集成属票 20，未实现。
 
 本包是纯 ESM JavaScript，**无构建步骤**，测试只依赖 Node 内置 `node --test`，不需要 `pnpm install`。
 
 ## 当前边界（重要）
 
-- 实现「分析闭环 + 补充要求通道 + 方案批准/进入实施 + 实施结果独立审查/一轮返工 + 换会话恢复 + 输入投递恢复 + 按索引最小知识背景」。**不实现停止（13）、验收/串行集成（15）、worktree 清理（16）、崩溃对账与副作用核查（18）、跨工作区（19/20）**。
+- 实现「分析闭环 + 补充要求通道 + 方案批准/进入实施 + 实施结果独立审查/一轮返工 + 换会话恢复 + 输入投递恢复 + 按索引最小知识背景 + 跨工作区分析/统一方案」。**不实现停止（13）、验收/串行集成（15）、worktree 清理（16）、崩溃对账与副作用核查（18）、跨工作区实施与联调（20）**。
 - 投递恢复（票 17）只覆盖**补充要求通道的消息**（票 10 的四级状态机记录）。票 09/12 的分析/审查出站请求仍在 `prompt` 返回后才写 `accepted` 消息记录，**没有做投递前持久化**；恢复报告会把这类遗留记录列入 `gaps`，但不改写其尝试状态（属后续票据）。
 - 恢复**不承诺外部副作用恰好执行一次**：只有「宿主日志确认没有该请求」或「从未发起投递」才重投；无法核实时一律停在 `needs_attention`。真实宿主上 `rpcId` / `turn` 语义与 `sessionPersistence.open` 读取能力**尚未做运行态验收**。
 - 换会话恢复只给**索引与摘要**，不做崩溃后的对账与副作用核查（票 18）：`capabilities.crashReconciliation=false`。记录缺失/不一致只写进恢复包 `gaps`，不由模型猜测补齐；`state.json` 版本不符时恢复请求显式失败（500 `store/bad-version`），不返回空包。
@@ -63,6 +64,7 @@ new CentralAgentService({
   store, gateway, clock, ids, inspector, reviewScheduler, // 票 09
   git, worktreeRoot, userActionResolver, implementationSandboxMode, implementationService, // 票 12
   implementationReviewService, // 票 14（可注入替代实现）
+  subtaskCoordinator, // 票 19（可注入替代实现；缺省用内置跨工作区协调器）
   notificationMergeWindowMs, // 票 11（缺省 15 分钟）
   knowledge, // 票 21：{ source, topic?, limits? }；缺省无知识来源（降级）
 })
@@ -72,18 +74,18 @@ new CentralAgentService({
 
 | 方法 | 说明 |
 | --- | --- |
-| `submit({ workspace, workspaces?, description, title?, taskId?, intent?, topic? })` | 提交分析指令。`topic` 是可选知识主题提示（缺省按项目范围从主索引选择）。返回 `{ outcome, task }`；`outcome` 为 `dispatched` / `clarification_required` / `attention_required`。 |
-| `getTask(taskId)` | 任务视图；未知返回 `null`。 |
-| `listTasks()` | 任务侧栏摘要（按 `updatedAt` 倒序，含 `pendingQuestionCount`）。 |
+| `submit({ workspace, workspaces?, description, title?, taskId?, intent?, topic? })` | 提交分析指令。单工作区（`workspace` 或只含一个路径的 `workspaces`）走既有单任务流程；**一次提交 2 个及以上不同工作区**时创建跨工作区总任务 + 每工作区子任务（票 19），并行派发独立只读分析会话。`topic` 是可选知识主题提示（缺省按项目范围从主索引选择）。返回 `{ outcome, task }`；`outcome` 为 `dispatched` / `clarification_required` / `attention_required`（全部子任务派发失败时）。 |
+| `getTask(taskId)` | 任务视图；未知返回 `null`。跨工作区总任务额外给出 `kind`、`workspaces`、`subtasks`、`unifiedPlan`、`pendingDecisions`。 |
+| `listTasks()` | 任务侧栏摘要（按 `updatedAt` 倒序，含 `pendingQuestionCount`；总任务另含 `kind` / `workspaceCount` / `subtaskCount` / `subtaskStatusCounts` / `unifiedPlanStatus`）。 |
 | `onSessionTurnEnd(sessionId, { requestId, reason, finalText })` | 接收执行/审查会话回合结束事实；只处理当前 `running` 尝试与匹配的 `requestId`，重复/迟到回报只进历史。实施尝试回合结束会记录执行自报/实际差异并派发独立审查；实施审查回合结束会记录结论并决定通过/返工/交回用户。 |
 | `onSessionEvent(sessionId, { type: 'user/message', data: { source: { rpcId }, turn } })` | 接收宿主会话事件；`user/message` 的 `rpcId` 命中补充消息时记录模型可见证据（`seen`）。 |
 | `addFollowup(taskId, { messageId?, content, kind?, questionId? })` | 对原任务补充要求/纠正/回答问题。返回 `{ outcome, message, task }`；`outcome` 为 `admitted` / `duplicate` / `delivery_failed`。`kind` 为 `supplement`（默认）/ `correction` / `answer`。 |
 | `getFollowups(taskId)` | 任务的补充消息与问题（含消息状态与证据历史）；未知任务 404。 |
 | `recoverDeliveries()` | 执行一次投递恢复与对账（票 17）。可重复调用；同一实例并发调用合并为一次。返回恢复报告（同时持久化为 `state.recovery.latest`）。 |
 | `getRecoveryReport()` | 最近一次恢复报告；从未恢复过返回 `null`。 |
-| `acceptResult(taskId, { by, note })` | 用户验收。只有 `reviewed` 状态可验收；纯分析任务验收即 `completed`；代码任务（存在 worktree）返回 409 `integration-required`（集成属票 15）。 |
-| `approvePlan(taskId, { planVersion, scopeSummary, workspaces?, actionId })` | 记录方案批准：绑定任务、计划版本、工作区集合、范围摘要与可信用户动作来源；任务进入 `approved`，**不创建 worktree**。 |
-| `startImplementation(taskId, { planVersion?, workspace?, scopeSummary?, baselinePolicy?, handoffReason? })` | 显式「开始修改」：校验批准 → 确认基线 → 创建/复用 worktree → 切到受限实施会话并记录交接。`baselinePolicy` 为 `head-only`（保留原工作区未提交修改、以 HEAD 为基线）或 `cancel`。`outcome` 可为 `implementation_started` / `baseline_confirmation_required` / `implementation_cancelled` / `attention_required`。 |
+| `acceptResult(taskId, { by, note })` | 用户验收。只有 `reviewed` 状态可验收；纯分析任务验收即 `completed`；代码任务（存在 worktree）返回 409 `integration-required`（集成属票 15）；跨工作区总任务返回 409 `cross-workspace-acceptance-not-supported`（执行与联调属票 20）。 |
+| `approvePlan(taskId, { planVersion, scopeSummary, workspaces?, actionId })` | 记录方案批准：绑定任务、计划版本、工作区集合、范围摘要与可信用户动作来源；任务进入 `approved`，**不创建 worktree**。跨工作区总任务从 `plan_ready` 批准，绑定统一方案覆盖的工作区集合与子任务（`subtaskIds`）；`workspaces` 缺省为整个覆盖集合，显式只能缩小到子集，集合外工作区 403 `approval-workspace-out-of-scope`；方案不完整 409 `plan-incomplete`。 |
+| `startImplementation(taskId, { planVersion?, workspace?, scopeSummary?, baselinePolicy?, handoffReason? })` | 显式「开始修改」：校验批准 → 确认基线 → 创建/复用 worktree → 切到受限实施会话并记录交接。`baselinePolicy` 为 `head-only`（保留原工作区未提交修改、以 HEAD 为基线）或 `cancel`。`outcome` 可为 `implementation_started` / `baseline_confirmation_required` / `implementation_cancelled` / `attention_required`。跨工作区总任务返回 409 `cross-workspace-implementation-not-supported`（票 20 未实现），不触碰 git。 |
 | `assertAction(attemptIdOrSessionId, action)` | 动作边界校验：只读尝试上的实施类动作抛 403 `read-only-violation`；实施尝试（`workspace-write`）允许写入。 |
 | `recoveryPackage()` | 换会话恢复包：只从持久记录生成活跃任务索引、阶段/工作区、待决策项、批准引用、未交付结果摘要、最近失败/停止状态、待处理通知与缺口；不复制聊天/日志/报告正文。见下文「换会话恢复与通知」。 |
 | `listNotifications({ taskId?, type?, status? })` | 读取通知记录；默认 `status:'pending'`，`type` 为 `decision`/`failure`/`delivery`/`stop`，`status` 支持 `pending`/`acknowledged`/`all`。 |
@@ -94,7 +96,7 @@ new CentralAgentService({
 
 | 方法与路径 | 作用 |
 | --- | --- |
-| `POST /api/central-agent/tasks` | 提交指令，body：`workspace` / `workspaces` / `description` / `taskId` / `topic`；返回 `{ outcome, task }`。歧义时 `outcome=clarification_required`。 |
+| `POST /api/central-agent/tasks` | 提交指令，body：`workspace` / `workspaces` / `description` / `taskId` / `topic`；返回 `{ outcome, task }`。缺少工作区时 `outcome=clarification_required`；多个工作区时创建跨工作区总任务（票 19）。 |
 | `GET /api/central-agent/tasks` | 任务侧栏摘要 `{ tasks: [...] }`。 |
 | `GET /api/central-agent/task?taskId=...` | 任务详情 `{ task }`；未知 404。 |
 | `GET /api/central-agent/recovery` | 换会话恢复包 `{ recovery }`（见下文）；存储版本不符时 500 `store/bad-version`。 |
@@ -102,7 +104,7 @@ new CentralAgentService({
 | `POST /api/central-agent/accept` | 验收，body：`{ taskId, by?, note? }`；未审查通过 409。 |
 | `POST /api/central-agent/follow-up` | 补充要求/回答，body：`{ taskId, content, messageId?, kind?, questionId? }`；返回 `{ outcome, message, task }`。 |
 | `GET /api/central-agent/follow-ups?taskId=...` | 补充消息与问题 `{ messages, questions, pendingQuestions }`；未知任务 404。 |
-| `POST /api/central-agent/approve` | 方案批准，body：`{ taskId, planVersion, scopeSummary, actionId, workspaces? }`；`actionId` 是宿主记录的用户动作引用。返回 `{ outcome, task }`；来源不可信 403、版本不符 409。 |
+| `POST /api/central-agent/approve` | 方案批准，body：`{ taskId, planVersion, scopeSummary, actionId, workspaces? }`；`actionId` 是宿主记录的用户动作引用。返回 `{ outcome, task }`；来源不可信 403、版本不符 409。跨工作区总任务另受统一方案覆盖集合约束（集合外 403、方案不完整 409）。 |
 | `POST /api/central-agent/implement` | 显式开始修改，body：`{ taskId, planVersion?, workspace?, scopeSummary?, baselinePolicy?, handoffReason? }`。返回 `{ outcome, task }`；缺失批准 409、越界批准 403、非 Git 422、脏基线未决时 `outcome=baseline_confirmation_required`（200）。 |
 | `GET /api/central-agent/delivery-recovery` | 最近一次投递恢复报告 `{ report }`；从未恢复过为 `{ report: null }`。 |
 | `POST /api/central-agent/delivery-recover` | 手动触发一次投递恢复（可空 body）。返回 `{ report }`。 |
@@ -113,9 +115,9 @@ new CentralAgentService({
 
 ## 任务事实与状态
 
-数据落盘为 `<dataDir>/state.json`（版本化单文件，tmp + rename 原子替换，写入串行化），逻辑表：`tasks` / `attempts` / `messages` / `reports` / `reviews` / `questions` / `history` / `approvals` / `notifications` / `recovery`。待投递正文单独保存在 `<dataDir>/delivery-outbox/<sha256(messageId)>.json`（一消息一文件、原子替换），**不进入 `state.json`**。
+数据落盘为 `<dataDir>/state.json`（版本化单文件，tmp + rename 原子替换，写入串行化），逻辑表：`tasks` / `subtasks` / `attempts` / `messages` / `reports` / `reviews` / `questions` / `history` / `approvals` / `notifications` / `recovery`。待投递正文单独保存在 `<dataDir>/delivery-outbox/<sha256(messageId)>.json`（一消息一文件、原子替换），**不进入 `state.json`**。
 
-兼容性：`STORE_VERSION` 仍为 1；`questions` / `history` / `approvals` / `notifications` / `recovery` 都是**追加表**，读取旧 `state.json` 时缺表即补空表，不需要迁移，旧实现也不会因多出的表报错。补充消息记录另带 `version` 字段（`MESSAGE_RECORD_VERSION = 1`），只有带该版本号的记录参与补充通道状态机；票 09 的旧出站消息（`status:'accepted'`）不受影响。
+兼容性：`STORE_VERSION` 仍为 1；`subtasks` / `questions` / `history` / `approvals` / `notifications` / `recovery` 都是**追加表**，读取旧 `state.json` 时缺表即补空表，不需要迁移，旧实现也不会因多出的表报错。补充消息记录另带 `version` 字段（`MESSAGE_RECORD_VERSION = 1`），只有带该版本号的记录参与补充通道状态机；票 09 的旧出站消息（`status:'accepted'`）不受影响。
 
 分析切片状态（票 09 / 票 10，新增 `question_pending`）：
 
@@ -148,7 +150,6 @@ reviewed ──用户批准方案版本──▶ approved ──显式开始修�
 ```
 
 实施结果审查状态（票 14），从 `implementing` 继续：
-
 ```
 implementing ──实施会话回合结束──▶ review_pending ──▶ review_running
       ▲                                                   │
@@ -160,11 +161,26 @@ implementing ──实施会话回合结束──▶ review_pending ──▶ re
                                                                    └─▶ needs_attention（等用户决定）
 ```
 
+跨工作区总任务状态（票 19）：
+
+```
+subtasks_dispatching ──并行派发──▶ analysis_running ──全部子任务终态──▶ plan_ready ──用户批准──▶ approved
+        │                              │                                   │
+        │                              └─全部失败──▶ needs_attention        └─存在失败/阻断/越界依赖──▶ plan_incomplete（待决策）
+        └─全部子任务派发失败──────────────────────────────────────────────▶ needs_attention
+```
+
+- `plan_ready` 只表示统一方案已汇总、等待批准；**不会**自动进入 `implementing`（跨工作区执行属票 20，未实现）。
+- 单工作区任务不产生总任务/子任务，状态机与既有票 09/10/12/14 完全一致。
+- 单个子任务失败/阻断不阻塞其他子任务继续；只要不是全部失败，总任务仍等待其余子任务结论，最后标为 `plan_incomplete`，**不判完成**。
+
 关键事实：
 
 - 每次派发生成新的 `attempt`；`attempt.requestedSessionId` 是预生成请求值，`attempt.sessionId` 是**宿主实际返回**并持久化的身份，后续 `prompt` 一律用后者。
 - `messages` 记录出站投递。票 09 的记录 `status:'accepted'` 只表示宿主接纳，不等于已处理/完成；票 10 的补充消息使用四级状态（见下）。
 - `reports` 只保存 `summary` / `findings` / `evidence`，**不保存完整转录**；解析失败的报告也不落正文。
+- `subtasks` 记录跨工作区子任务：`id` / `taskId` / `workspace` / `status` / `currentAttemptId` / `attemptIds` / `reportIds` / `reportId` / `summary` / `interfaces` / `dependsOn` / `modifications` / `acceptance` / `failure`。子任务的分析尝试也在 `attempts` 表里，带 `subtaskId` 归属。
+- 总任务 `task.workspaces` 记录覆盖集合（不是单一 `workspace`）；`task.subtaskIds` 记录子任务顺序；`task.unifiedPlan` 记录统一方案，`task.plan` 复用票 12 的批准版本口径（`plan-N`，`reportId:null`，带 `workspaces` / `subtaskIds`）。
 - `reviews` 记录独立审查会话、结论、阻断项；票 14 起另带 `phase:'implementation'` / `round` / `forAttemptId` / `scopeExpansion` / `unverified`。
 - `questions` 记录执行会话的提问、状态（`pending` / `answered`）与回答摘要；任务视图通过 `questions` / `pendingQuestions` 呈现。
 - `history` 记录迟到/重复报告、requestId 不匹配、未知会话、无证据回执、旧尝试的迟到实施/审查结论等事实；任务视图只返回该任务相关历史的**摘要与元数据**。
@@ -379,6 +395,64 @@ saved（已持久化）──宿主接纳──▶ admitted（已投递/入队�
 7. **批准来源**：批准只认宿主记录的用户动作（注入 `userActionResolver`）；提示词、聊天摘要与模型输出不是许可。
 8. **提示词**：只说明任务、批准范围与输出格式，不作为权限边界。
 
+## 跨工作区分析与统一方案（票 19）
+
+一个需求覆盖多个工作区时，中枢不把多个工作区塞进一个会话，也不要求用户拆成多次任务：
+
+1. **总任务 + 子任务**：`submit({ workspaces: [wsA, wsB, ...] })`（2 个及以上不同工作区）创建 `kind:'cross-workspace'` 总任务，每个工作区一个子任务；子任务记录 `subtask_id`、工作区、自己的分析尝试与会话。单工作区提交仍走既有单任务流程，不生成总任务。
+2. **并行分析**：所有子任务并行派发独立只读会话（`sandboxMode:'read-only'`，cwd 各自工作区）。每个子任务按自己的工作区独立构建知识背景包（票 21）。一个子任务派发失败只记录在该子任务上，不阻塞其他子任务；全部失败时总任务 `needs_attention`。
+3. **协调层共享而非转录复制**：子任务报告在标准分析字段之外可声明 `interfaces`（接口约定）、`dependsOn`（依赖的其他工作区/子任务）、`modifications`（预计修改的相对路径）、`acceptance`（验收条件）。这些结构化事实进入协调层；完整转录、命令日志不进入中枢。
+4. **统一方案**：全部子任务到达终态（`reported` / `failed` / `blocked`）后自动汇总一次统一方案，登记为新的方案版本（`plan-1`），持久化在 `task.unifiedPlan`，并把版本/覆盖集合/子任务写入 `task.plan` 供批准绑定。汇总为纯函数（`src/plan-aggregation.js`），不推断缺失结论。
+5. **范围绑定与批准**：批准从 `plan_ready` 进入；缺省绑定统一方案覆盖的整个工作区集合与已报告子任务（`subtaskIds`）；显式 `workspaces` 只能缩小到子集，**集合外工作区一律 403 `approval-workspace-out-of-scope`**，需另行批准。方案不完整（存在失败/阻断/越界依赖/成环）时 409 `plan-incomplete`。
+6. **总任务不判完成**：跨工作区实施、联调、集成与验收属票 20，未实现；`startImplementation` 返回 409 `cross-workspace-implementation-not-supported`，`acceptResult` 返回 409 `cross-workspace-acceptance-not-supported`，不创建 worktree/实施会话。
+
+### 子任务报告契约（在标准分析报告之上追加）
+
+```json
+{
+  "kind": "analysis",
+  "summary": "本工作区结论摘要",
+  "findings": ["关键发现"],
+  "evidence": [{"path": "src/index.js", "lineStart": 1, "lineEnd": 20}],
+  "interfaces": [{"name": "ApiClient", "description": "对外暴露的接口约定"}],
+  "dependsOn": ["另一个工作区的绝对路径或子任务标识"],
+  "modifications": ["预计修改的本工作区相对路径"],
+  "acceptance": ["本工作区改动的验收条件"]
+}
+```
+
+额外字段做形状与边界校验：`modifications` 只接受工作区相对路径（拒绝绝对路径与 `..` 逃逸）；`dependsOn` 只能指向总任务覆盖的工作区或已有子任务；不合法的整份子任务报告判为 `subtask-report-invalid`，该子任务失败而不猜测补齐。
+
+### 统一方案字段（`getTask().unifiedPlan`）
+
+| 字段 | 内容 |
+| --- | --- |
+| `version` / `sequence` / `builtAt` | 方案版本（与 `task.plan.version` 一致）、单调序号、汇总时间 |
+| `status` / `complete` | `complete` / `incomplete`（有失败/阻断子任务）/ `blocked`（越界依赖、依赖成环、只读违例等结构性问题） |
+| `workspaces` | 统一方案覆盖的工作区集合（来自总任务，**不会**自动扩大） |
+| `subtasks[]` | 每工作区：`subtaskId`、`workspace`、`status`、`reportId`、`summary`、`modifications`（修改范围）、`acceptance`（验收条件）、`interfaces`、`dependsOn`、`evidenceRefs` |
+| `interfaces[]` | 经协调层汇总的接口约定：`subtaskId`、`workspace`、`name`、`description` |
+| `dependencies[]` / `dependencyOrder[]` | 依赖边（`from` 依赖 `to`，`reason` 为原始声明）与拓扑顺序（被依赖者在前；成环时为空） |
+| `evidenceRefs[]` | 子任务报告的证据引用：`subtaskId`、`reportId`、相对路径、行号；**不含**短引用/报告正文/会话转录 |
+| `gaps[]` / `decisions[]` | 记录缺口（`report-missing` / `dependency-out-of-scope` / `dependency-self` / `dependency-cycle`）与待决策项（`subtask-failed` / `subtask-blocked` / `dependency-*`） |
+| `summary` | 覆盖工作区数量、已汇总子任务数、依赖顺序与状态的一句话摘要 |
+
+### 总任务视图与恢复
+
+- `getTask(masterId)` 额外返回：`kind`、`workspaces`（覆盖集合路径）、`subtasks[]`（子任务状态/会话/摘要/失败事实）、`unifiedPlan`、`pendingDecisions`、`plan.version`。`task.reports` 为空（不保存子任务报告副本，报告在 `state.reports` 里按 `subtaskId` 归属）。
+- `listTasks()` 摘要额外给出 `kind`、`workspaceCount`、`subtaskCount`、`subtaskStatusCounts`、`unifiedPlanStatus`。
+- 恢复包（票 11）：总任务按 `plan_ready` / `plan_incomplete` 进入 `pendingDecisions`（`plan-approval` / `plan-incomplete`），`undeliveredResults` 给出统一方案摘要；不复制子任务转录。
+
+### 明确未实现 / 降级（票 19）
+
+- **跨工作区实施、联调、集成与验收（票 20）**：未实现；批准后只停在 `approved`。
+- **子任务独立审查**：本票只要求各工作区独立**分析**会话；子任务报告没有像单任务那样再派发独立审查会话（分析结论直接进入统一方案）。单任务的分析 → 审查闭环不变。若要求子任务级审查，属后续票。
+- **子任务之间实时共享接口**：接口约定在统一方案汇总时合并；分析进行中不向仍运行的兄弟会话推送新接口（并行派发时也没有先验接口可推送）。跨会话实时协作属票 20。
+- **失败子任务重试**：没有重试/补派入口；失败/阻断后总任务停在 `plan_incomplete` 等用户决定（重试闭环属票 18/20）。
+- **子任务提问与补充**：子任务会话若输出提问或补充回执，按「无结构化分析报告」判失败；`addFollowup` 不投递到子任务会话（补充通道仍只服务单任务分析尝试）。
+- **依赖声明语义**：`dependsOn` 只做工作区/子任务标识匹配与拓扑排序，不解析接口兼容性，也不验证依赖是否真的被实现；跨区联调证据属票 20。
+- **知识背景**：每个子任务按自己的工作区构建背景包；总任务视图不重复汇总知识正文，仅子任务视图给出 `knowledgeStatus`。
+
 ## 知识背景包（票 21）
 
 分析任务派发前按真实知识入口读取相关项目约束与经验，构建**最小背景包**：只附来源引用与摘要，不含文章正文；随任务记录持久化并写入分析提示词。政策/索引不可读时任务照常派发，但背景包明确标注「无知识依据」。复盘（22）、知识维护（23）、知识复用验证（24）与客户端展示不在本票范围。
@@ -459,8 +533,8 @@ config.knowledge = {
 | --- | --- |
 | `kind` / `version` / `generatedAt` | `hub-recovery` / `1` / 生成时间 |
 | `capabilities` | `{ stop:false, crashReconciliation:false, knowledgeContext:false }`：未实现能力如实标注；`knowledgeContext:false` 指恢复包不含知识背景（背景包在派发时生成，见票 21） |
-| `tasks[]` | 活跃任务索引（状态非 `completed`），按 `updatedAt` 倒序，默认最多 50 条。每项：`taskId`、`title`、`status`、`phase`（`clarification`/`analysis`/`review`/`decision`/`approved`/`implementation`/`attention`/`unknown`；`question_pending` 归入 `analysis`）、`workspacePath`、`planVersion`、`activeApprovalId`、`currentAttempt`（`attemptId`/`kind`/`status`/`sessionId` 绑定）、`worktree`、`latestResult`（`reportId`/`summary`/计数/审查结论）、`attentionCode`、`integrity` |
-| `pendingDecisions[]` | 待用户决策项：`kind` 为 `clarification` / `acceptance`（若存在方案，`kinds` 同时含 `plan-approval`）/ `question-answer`（含 `questions[]`：问题 ID、文本、选项）/ `implementation-start` / `review-rework` / `needs-attention`；含 `actions`、`ask`、`askedAt`、`attempt.available` |
+| `tasks[]` | 活跃任务索引（状态非 `completed`），按 `updatedAt` 倒序，默认最多 50 条。每项：`taskId`、`title`、`status`、`phase`（`clarification`/`analysis`/`review`/`decision`/`approved`/`implementation`/`attention`/`unknown`；`question_pending` 归入 `analysis`，`plan_ready`/`plan_incomplete` 归入 `decision`）、`kind`、`workspacePath`、`workspaceCount`、`planVersion`、`unifiedPlanStatus`、`activeApprovalId`、`currentAttempt`（`attemptId`/`kind`/`status`/`sessionId` 绑定）、`worktree`、`latestResult`（`reportId`/`summary`/计数/审查结论）、`attentionCode`、`integrity` |
+| `pendingDecisions[]` | 待用户决策项：`kind` 为 `clarification` / `acceptance`（若存在方案，`kinds` 同时含 `plan-approval`）/ `plan-approval`（跨工作区总任务统一方案就绪）/ `plan-incomplete`（方案不完整）/ `question-answer`（含 `questions[]`：问题 ID、文本、选项）/ `implementation-start` / `review-rework` / `needs-attention`；含 `actions`、`ask`、`askedAt`、`attempt.available` |
 | `approvals[]` | 批准引用：`approvalId`、`planVersion`、`workspaces`、`scopeSummary`、`grantedAt`、`grantedBy`、`status`（`active`/`expired`/`missing`） |
 | `undeliveredResults[]` | 未交付结果摘要：`reportId`、`summary`（≤280 字）、`findingsCount`/`evidenceCount`、`planVersion`、`reviewVerdict`；不含 findings/evidence 正文 |
 | `recentFailures[]` | 最近失败（≤5）：`attemptId`、`attemptKind`、`status`、`code`、`message`（≤240 字）、`at` |
@@ -510,9 +584,10 @@ node --test "tests/*.test.mjs"
 - 只依赖 Node 内置测试运行器（在 Node v24.22.1 上通过），无任何第三方依赖，无需 `pnpm install`。
 - 测试使用临时目录与 fake 网关/Host/git/用户动作来源，不接触真实 profile、会话存储或工作区之外的数据。
 - `worktree.test.mjs` 在**临时 git 仓库**上验证真实 `git worktree add` / 复用 / 脏文件识别 / `summarizeChanges` 实际差异读取；环境没有 git 时该文件整体 skip。**不会操作本仓库或其他真实 worktree。**
-- 覆盖接缝：`CentralAgentService`（提交/补充/回报/审查/验收/批准/进入实施/实施审查与返工/恢复包/通知/投递恢复）、批准校验纯函数、HTTP 路由映射、`HostSessionGateway` 端口映射与 `turn/end`/`user/message` 回报、`inspectDelivery` 会话日志核查、真实 git worktree 端口、插件包形态。
+- 覆盖接缝：`CentralAgentService`（提交/补充/回报/审查/验收/批准/进入实施/实施审查与返工/恢复包/通知/投递恢复/跨工作区总任务与统一方案）、批准校验纯函数、统一方案汇总纯函数、HTTP 路由映射、`HostSessionGateway` 端口映射与 `turn/end`/`user/message` 回报、`inspectDelivery` 会话日志核查、真实 git worktree 端口、插件包形态。
 - 崩溃/重启模拟：`delivery-recovery.test.mjs` 让宿主 `prompt` 悬挂制造「已 saved、正文已在 outbox、宿主未返回」的真实持久状态，然后用**同一数据目录重建服务实例**模拟重启；用可控的 `inspectDelivery` 证据表达「宿主收到/未收到/已回执/无法核查」。不伪造内部状态。
 - `recovery.test.mjs` 覆盖票 11：恢复包内容与字段、重启后恢复、缺口/孤儿记录与存储版本显式报错、通知分级（含提问与补充投递失败）与窗口去重、恢复后续作（批准/开始实施/澄清补充/补充要求/回答问题）与原尝试绑定、恢复/通知路由、旧 `state.json` 兼容。
+- `cross-workspace-plan.test.mjs` 覆盖票 19：多工作区提交 → 总任务/子任务/并行只读会话、子任务报告与统一方案字段（范围/依赖顺序/验收条件/证据引用）、单子任务失败与只读违例隔离、越界依赖与成环阻断、并发回报只登记一个方案版本、批准范围绑定与集合外拒绝、跨工作区实施/验收守卫、总任务视图/侧栏/恢复包查询、单工作区行为不变。
 
 ## 票 21 验收项对应
 
@@ -597,11 +672,23 @@ node --test "tests/*.test.mjs"
 | 验收项 | 落点 | 测试 |
 | --- | --- | --- |
 | 接受工作区+任务描述，创建执行会话，持久化宿主实际返回的会话 ID | `submit` / `sessionId` 持久化 | `submit.test.mjs`、`host-gateway.test.mjs` |
-| 目标/归属歧义先提问、不派发 | `clarification_required`（多候选工作区 / 任务工作区不匹配） | `submit.test.mjs`、`query-routes.test.mjs` |
+| 目标/归属歧义先提问、不派发 | `clarification_required`（缺少工作区 / 已有任务的工作区不匹配） | `submit.test.mjs`、`query-routes.test.mjs` |
 | 只读意图显式（sandbox 模式）、实现层拒绝实施类动作 | `sandboxMode:'read-only'`、`readOnlyEnforced` 校验、`assertAction`、报告违例检测 | `submit.test.mjs`、`analysis-review.test.mjs` |
 | 结果附证据引用，独立审查记录 passed/blocked | `reports.evidence` + 独立 `review` 会话 | `analysis-review.test.mjs` |
 | 非 Git 可分析；任务状态可查询 | `workspace.isGit=false`；`getTask/listTasks` + 路由 | `submit.test.mjs`、`query-routes.test.mjs` |
 | 普通执行日志不进入中枢 | 只存摘要/证据；转录标记不落盘、不回传 | `analysis-review.test.mjs` |
+
+## 票 19 验收项对应
+
+| 验收项 | 落点 | 测试 |
+| --- | --- | --- |
+| 中枢将一个需求拆分为多个工作区子任务，分别在对应工作区建立独立分析会话 | `subtasks.js`：总任务 `kind:'cross-workspace'` + 每工作区 `subtask`/`attempt`/`session`；`submit` 多工作区分支；并行只读派发 | `cross-workspace-plan.test.mjs`、`submit.test.mjs` |
+| 子任务经协调层共享接口约定与证据引用，不复制全部会话内容到中枢 | 子任务报告 `interfaces` / `dependsOn` / `modifications` / `acceptance` 结构化字段；`unifiedPlan.interfaces` / `evidenceRefs`；转录标记不落盘断言 | `cross-workspace-plan.test.mjs` |
+| 汇总的统一方案包含各工作区修改范围、依赖顺序与验收条件 | `plan-aggregation.js`：`subtasks[].modifications/acceptance`、`dependencies`、`dependencyOrder`（Kahn 拓扑） | `cross-workspace-plan.test.mjs` |
+| 方案范围之外的工作区不被自动纳入，需重新批准 | 方案 `workspaces` 只来自总任务；`normalizeApprovalWorkspaces` 集合外 403；`assertApprovalUsable` 复用校验 | `cross-workspace-plan.test.mjs`、`approval.test.mjs` |
+| 单个子任务失败/阻断不阻塞其他子任务；总任务不因此判完成 | 并行 `Promise.allSettled` 派发；失败只写该子任务；全部终态后 `plan_incomplete` / `needs_attention`，`acceptResult` 不完成 | `cross-workspace-plan.test.mjs` |
+| 总任务视图可查询子任务状态、方案版本、覆盖工作区与待决策项 | `getTask().subtasks/unifiedPlan/pendingDecisions`；`listTasks()` 摘要；恢复包待决策与结果摘要 | `cross-workspace-plan.test.mjs` |
+| 单工作区提交保持既有行为不变 | 单工作区仍走既有 `#dispatch`/审查/批准流程，不生成总任务 | `submit.test.mjs`、`analysis-review.test.mjs`、`implementation.test.mjs` |
 
 ## 明确未实现 / 降级
 
@@ -621,7 +708,7 @@ node --test "tests/*.test.mjs"
 - **审查验证命令通道**：契约 §8 允许审查运行已批准验证；本实现只依赖只读 sandbox 与提示词允许只读验证，**没有受限命令执行/输出捕获通道**，因此测试结果只能来自执行者自报的引用，并明确列入未验证项；不声称「审查已独立复跑测试」。
 - **返工范围校验**：自动返工只保证「同一 worktree、同一批准、同一原实施会话 + 提示词限制」；协调层不解析 diff 逐文件比对批准范围（无法可靠判定语义范围）。审查只能通过结构化 `scopeExpansion` 声明需要扩权；若审查未声明而实际改动越界，属未验证/后续票据（15/18）职责。
 - **审查结论解析**：只接受结构化 JSON；未输出/格式错误 → `needs_attention`，不推断结论。没有审查超时、重试或自动重派（属票 13/18 的恢复范围）。
-- **停止（13）、清理（16）、实施恢复（18）、跨工作区（19/20）**：均未实现。worktree 失败后的 git 残留需要票 18 的核查与人工决定；本票只保证不写假状态。
+- **停止（13）、清理（16）、实施恢复（18）、跨工作区实施/联调/验收（20）**：均未实现。跨工作区**分析**与统一方案（19）已实现；跨工作区执行、联调与集成仍需票 20。worktree 失败后的 git 残留需要票 18 的核查与人工决定；本票只保证不写假状态。
 - **投递恢复的边界（票 17）**：只覆盖补充要求通道（票 10 消息）；票 09/12 的分析/审查出站请求没有投递前持久化，恢复报告只把这些遗留记录记入 `gaps`，不改写尝试状态。真实宿主上的 `inspectDelivery`（读会话日志、`rpcId`/`turn` 语义）未做运行态验收，适配器不支持时恢复一律进入 `needs_attention`，不猜测重投。不承诺外部副作用「恰好执行一次」：崩溃窗口内「已发出但宿主日志尚未落盘」的请求判为无法确认、不重投，等人工核查。outbox 正文是**明文**暂存在中枢数据目录，宿主接纳/拒绝后删除；进程在「正文已写、消息记录未写」窗口崩溃会留下孤儿文件，下次恢复清理并计入报告。
 - **恢复后派发栅栏**：启动时异步跑一次恢复，但 `submit`/`addFollowup` 不等待恢复完成；启动窗口内并发派发依赖 `messageId` 去重与宿主 `requestId` 关联兜底，全局闸门属后续票据。
 - **`processed` 证据来源**：要求执行会话输出 `followup-ack`；真实模型是否稳定遵守该提示词未在运行环境验证。没有回执时消息停在 `seen`，不会显示为已处理。
@@ -665,6 +752,12 @@ node --test "tests/*.test.mjs"
 20. **存储版本**：`state.json` 顶层版本保持 1，通过追加表与记录级 `version` 兼容旧数据；`implementationReview` 与 `selfReport`/`objectiveVerification` 都是任务上的追加字段，旧数据缺失即视为未审查。正式的 schema 迁移策略仍未定（票 11 恢复需要载入这些事实）。
 21. **背景包上限**：契约要求上限按模型上下文窗口确定、不凭空固定。本实现给工程默认值（主题 3 / 条目 8 / 摘要总字符 2000 / 单条摘要 240）并允许配置，但具体数值仍需模型侧确认。
 22. **索引格式**：`parseMarkdownIndex` 的链接条目与 `## 全局` / `## 项目：<key>` 范围约定是临时约定，不是真实政策；真实入口就绪后必须替换解析器并回归，否则只能维持降级。
-23. **项目归属匹配**：当前按工作区目录名或路径后缀（忽略大小写）匹配 `项目：<key>`；多项目别名、同一仓库子目录、多工作区总任务的项目归属尚无契约，需后续确认。
+23. **项目归属匹配**：当前按工作区目录名或路径后缀（忽略大小写）匹配 `项目：<key>`；多项目别名、同一仓库子目录、多工作区总任务的项目归属尚无契约，需后续确认。票 19 起跨工作区总任务按**子任务工作区**分别匹配项目归属，总任务级项目归属未定义。
 24. **主题选择**：显式 `topic` 优先；未指定时取主索引中与当前项目匹配的主题（最多 `maxTopics`）。真实索引若按任务关键词/标签路由，需要新契约补充。
 25. **知识条目摘要来源**：只使用索引提供的摘要，不从文章正文摘录；索引条目无摘要时只有引用。是否允许从正文生成摘要需政策确认（避免把摘录当摘要）。
+26. **总任务方案批准状态**：契约 §2 用 `planning → approved`；本实现总任务从 `plan_ready`（统一方案已汇总、但**没有**独立审查闭环）进入 `approved`。若契约要求「批准前必须独立审查统一方案」，需要新增总任务级审查票；当前单任务的分析 → 独立审查闭环不变。
+27. **子任务粒度**：契约 §1 的子任务为 `task_id + subtask_id` 且各自绑定工作区；本实现用 `subtasks` 表 + 带 `subtaskId` 的 `attempts` 记录，`approvals.subtaskIds` 绑定已报告子任务。契约 §10 `attempts.subtask_id` 未拆成独立列，语义等价但 schema 未定稿。
+28. **依赖语义**：契约 §10 `subtasks` 含 `dependency` 字段；本实现保存子任务声明的 `dependsOn[]` 原始值，并在统一方案解析出 `dependencies`（依赖者 → 被依赖者）与 `dependencyOrder`。依赖只做工作区/子任务标识匹配与拓扑排序，**不**校验接口兼容性、不验证依赖产物。
+29. **统一方案版本**：`task.plan` 复用票 12 的 `plan-N` 口径，但总任务的 `plan.reportId` 为 `null`（方案由多份子任务报告汇总）。恢复包对总任务不做 `plan-report-missing` 检查；方案证据以 `unifiedPlan.evidenceRefs[].reportId` 指向子任务报告。
+30. **多工作区提交的行为变更**：票 09 的「多候选工作区 → clarification_required（multiple-workspaces）」被票 19 取代为「生成跨工作区总任务」。现在 `clarification_required` 只用于**缺少工作区**与**已有任务的工作区不匹配**。客户端需要按新语义处理（多工作区不再弹选择，而是展示总任务/子任务）。
+31. **子任务知识背景**：每个子任务按自己的工作区构建最小背景包（`subtask.knowledge`），总任务视图不合并知识正文；契约 §5 的「按任务/工作区构建」在跨工作区场景下按子任务工作区落地，总任务级项目归属未定义（见第 23 条）。

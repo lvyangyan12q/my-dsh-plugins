@@ -19,6 +19,7 @@ export function createEmptyState() {
   return {
     version: STORE_VERSION,
     tasks: {},
+    subtasks: {},
     attempts: {},
     messages: {},
     reports: {},
@@ -70,7 +71,16 @@ export function createTaskStore({ dir } = {}) {
     if (!parsed.tasks || typeof parsed.tasks !== 'object') {
       throw new HubError('store/corrupt', `任务存储缺少 tasks 对象：${file}`, { status: 500 })
     }
-    for (const table of ['attempts', 'messages', 'reports', 'reviews', 'questions', 'approvals', 'notifications']) {
+    for (const table of [
+      'subtasks',
+      'attempts',
+      'messages',
+      'reports',
+      'reviews',
+      'questions',
+      'approvals',
+      'notifications',
+    ]) {
       if (!parsed[table] || typeof parsed[table] !== 'object') parsed[table] = {}
     }
     if (!Array.isArray(parsed.history)) parsed.history = []

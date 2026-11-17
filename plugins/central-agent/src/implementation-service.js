@@ -102,7 +102,23 @@ export class ImplementationCoordinator {
         details: { taskId: id, status: task.status },
       })
     }
-    if (task.status !== 'reviewed') {
+    // 票 19：跨工作区总任务从统一方案就绪（plan_ready）进入批准，而不是单任务的分析审查状态。
+    const crossWorkspace = task.kind === 'cross-workspace'
+    if (crossWorkspace) {
+      if (
+        task.status === 'plan_incomplete' ||
+        (task.unifiedPlan !== null && task.unifiedPlan !== undefined && task.unifiedPlan.status !== 'complete')
+      ) {
+        throw new ConflictError('plan-incomplete', '统一方案不完整（存在失败/阻断/越界依赖）；需用户先决定', {
+          details: { taskId: id, planStatus: task.unifiedPlan?.status ?? null, status: task.status },
+        })
+      }
+      if (task.status !== 'plan_ready') {
+        throw new ConflictError('task-not-approvable', '只有统一方案已就绪的跨工作区总任务可以批准', {
+          details: { taskId: id, status: task.status },
+        })
+      }
+    } else if (task.status !== 'reviewed') {
       throw new ConflictError('task-not-approvable', '只有独立审查通过的任务可以批准实施方案', {
         details: { taskId: id, status: task.status },
       })
@@ -119,6 +135,17 @@ export class ImplementationCoordinator {
     }
     const scopeSummary = normalizeScopeSummary(input.scopeSummary)
     const workspaces = normalizeApprovalWorkspaces(task, input.workspaces)
+    // 总任务批准同时绑定统一方案里的子任务集合（契约 §3 subtask_ids）；
+    // 只绑定落在本次批准工作区集合内的已报告子任务。
+    const subtaskIds = crossWorkspace
+      ? (task.unifiedPlan?.subtasks ?? [])
+          .filter(
+            (entry) =>
+              entry.status === 'reported' &&
+              workspaces.some((path) => pathKey(path) === pathKey(entry.workspace)),
+          )
+          .map((entry) => entry.subtaskId)
+      : []
     const source = await resolveUserActionSource({
       actionId: input.actionId ?? input.grantedBy?.actionId,
       taskId: id,
@@ -127,7 +154,16 @@ export class ImplementationCoordinator {
 
     const approvalId = this.ids.approval()
     const at = this.clock.now()
-    const approval = buildApproval({ id: approvalId, task, planVersion, workspaces, scopeSummary, source, at })
+    const approval = buildApproval({
+      id: approvalId,
+      task,
+      planVersion,
+      workspaces,
+      subtaskIds,
+      scopeSummary,
+      source,
+      at,
+    })
     await this.store.mutate((current) => {
       const target = requireTask(current, id)
       current.approvals[approvalId] = approval
@@ -159,6 +195,14 @@ export class ImplementationCoordinator {
     const id = requireTaskId(taskId)
     const state = await this.store.read()
     const task = requireTask(state, id)
+    // 票 19：跨工作区总任务的实施、联调与集成属票 20，未实现；不得以单工作区 worktree 兜底。
+    if (task.kind === 'cross-workspace') {
+      throw new ConflictError(
+        'cross-workspace-implementation-not-supported',
+        '跨工作区实施、联调与集成属票 20，未实现；当前只完成统一方案与批准范围绑定',
+        { details: { taskId: id, status: task.status } },
+      )
+    }
     const approval = findApproval(state, task)
     if (!approval) {
       throw new ConflictError('approval-required', '任务没有生效中的方案批准；需要用户先批准具体方案版本', {

@@ -22,6 +22,10 @@ const PHASE_BY_STATUS = Object.freeze({
   dispatching: 'analysis',
   analysis_running: 'analysis',
   question_pending: 'analysis',
+  // 票 19：跨工作区总任务的派发/汇总阶段归入分析；方案就绪/不完整都需要用户决策。
+  subtasks_dispatching: 'analysis',
+  plan_ready: 'decision',
+  plan_incomplete: 'decision',
   review_pending: 'review',
   review_running: 'review',
   reviewed: 'decision',
@@ -148,7 +152,8 @@ function taskIndexView(state, task, gaps) {
     })
   }
   const needsWorkspace = status !== null && status !== 'clarification_required'
-  if (needsWorkspace && !task.workspace?.path) {
+  const hasWorkspaceSet = task.workspace?.path || (Array.isArray(task.workspaces) && task.workspaces.length > 0)
+  if (needsWorkspace && !hasWorkspaceSet) {
     gaps.push({
       code: 'workspace-missing',
       taskId: task.id,
@@ -160,8 +165,11 @@ function taskIndexView(state, task, gaps) {
     title: truncate(task.title, MAX_TITLE),
     status,
     phase: phaseOf(status),
+    kind: task.kind ?? null,
     workspacePath: task.workspace?.path ?? null,
+    workspaceCount: Array.isArray(task.workspaces) && task.workspaces.length > 0 ? task.workspaces.length : task.workspace?.path ? 1 : 0,
     planVersion: task.plan?.version ?? null,
+    unifiedPlanStatus: task.unifiedPlan?.status ?? null,
     activeApprovalId: task.activeApprovalId ?? null,
     currentAttempt,
     worktree: task.worktree ? { path: task.worktree.path ?? null, branch: task.worktree.branch ?? null } : null,
@@ -242,6 +250,25 @@ function decisionView(state, task) {
         actions: ['start-implementation'],
         ask: '方案已批准，等待用户显式「开始修改」',
       }
+    // 票 19：跨工作区总任务的统一方案就绪后待批准；不完整方案待用户决定。
+    case 'plan_ready':
+      return {
+        ...base,
+        kind: 'plan-approval',
+        kinds: ['plan-approval'],
+        actions: ['approve-plan'],
+        ask: '统一方案已就绪：可以批准方案覆盖的工作区与子任务范围',
+        askedAt: task.unifiedPlan?.builtAt ?? base.askedAt,
+      }
+    case 'plan_incomplete':
+      return {
+        ...base,
+        kind: 'plan-incomplete',
+        kinds: ['plan-incomplete'],
+        actions: [],
+        ask: truncate(task.unifiedPlan?.summary, MAX_MESSAGE) ?? '统一方案不完整：存在失败/阻断/越界依赖，需要用户决定',
+        askedAt: task.unifiedPlan?.builtAt ?? base.askedAt,
+      }
     case 'needs_attention':
       return {
         ...base,
@@ -258,7 +285,23 @@ function decisionView(state, task) {
 
 function resultView(state, task) {
   const latest = latestResultView(state, task)
-  if (!latest) return null
+  if (!latest) {
+    // 票 19：跨工作区总任务的「结果」是统一方案汇总，不是单份分析报告。
+    if (task.unifiedPlan) {
+      return {
+        taskId: task.id,
+        taskStatus: task.status ?? null,
+        reportId: null,
+        summary: truncate(task.unifiedPlan.summary, MAX_RESULT_SUMMARY),
+        findingsCount: (task.unifiedPlan.subtasks ?? []).length,
+        evidenceCount: (task.unifiedPlan.evidenceRefs ?? []).length,
+        planVersion: task.plan?.version ?? null,
+        reviewVerdict: null,
+        createdAt: task.unifiedPlan.builtAt ?? null,
+      }
+    }
+    return null
+  }
   return {
     taskId: task.id,
     taskStatus: task.status ?? null,

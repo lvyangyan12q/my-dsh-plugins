@@ -43,19 +43,17 @@ test('submit 创建独立只读分析会话，并持久化宿主实际返回的�
   assert.equal(view.attempts[0].sandboxMode, 'read-only')
 })
 
-test('目标歧义时记录待澄清状态且不派发；澄清后可派发同一任务', async (t) => {
+test('缺少工作区时记录待澄清状态且不派发；澄清后可派发同一任务', async (t) => {
   const h = createHarness(t)
-  const other = createTempDir(t)
 
   const ambiguous = await h.service.submit({
-    workspaces: [h.workspace, other],
     description: '分析这个项目的入口文件结构',
   })
 
   assert.equal(ambiguous.outcome, 'clarification_required')
   assert.equal(ambiguous.task.status, 'clarification_required')
-  assert.equal(ambiguous.task.clarification.reason, 'multiple-workspaces')
-  assert.deepEqual(ambiguous.task.clarification.candidates, [h.workspace, other])
+  assert.equal(ambiguous.task.clarification.reason, 'workspace-required')
+  assert.deepEqual(ambiguous.task.clarification.candidates, [])
   assert.equal(h.gateway.calls.create.length, 0, '歧义时不得创建执行会话')
   assert.equal(h.gateway.calls.prompt.length, 0)
 
@@ -64,7 +62,7 @@ test('目标歧义时记录待澄清状态且不派发；澄清后可派发同�
   assert.equal(listed.length, 1)
   assert.equal(listed[0].id, ambiguous.task.id)
   assert.equal(listed[0].status, 'clarification_required')
-  assert.equal(listed[0].clarificationReason, 'multiple-workspaces')
+  assert.equal(listed[0].clarificationReason, 'workspace-required')
 
   // 用户在澄清状态上补充明确工作区 → 同一任务派发，不新建任务。
   const resolved = await h.service.submit({
@@ -77,6 +75,22 @@ test('目标歧义时记录待澄清状态且不派发；澄清后可派发同�
   assert.equal(resolved.task.clarification, null)
   assert.equal(h.gateway.calls.create.length, 1)
   assert.equal((await h.service.listTasks()).length, 1)
+})
+
+test('多工作区提交形成跨工作区总任务，而不是待澄清任务', async (t) => {
+  const h = createHarness(t)
+  const other = createTempDir(t)
+
+  const result = await h.service.submit({
+    workspaces: [h.workspace, other],
+    description: '前后端协作：统一接口约定',
+  })
+
+  assert.equal(result.outcome, 'dispatched')
+  assert.equal(result.task.kind, 'cross-workspace')
+  assert.equal(result.task.clarification, null)
+  assert.equal(result.task.subtasks.length, 2)
+  assert.equal(h.gateway.calls.create.length, 2, '每个工作区一个独立分析会话')
 })
 
 test('任务归属歧义：已有任务的请求指向其他工作区时先提问且不派发', async (t) => {
