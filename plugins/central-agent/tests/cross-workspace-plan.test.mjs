@@ -333,7 +333,7 @@ test('方案不完整（子任务失败）时拒绝批准，需用户先决定',
   assert.equal((await h.service.getTask(submitted.task.id)).status, 'plan_incomplete')
 })
 
-test('跨工作区实施与验收属票 20 未实现：批准后也不创建 worktree 或实施会话', async (t) => {
+test('跨工作区实施由票 20 接管：统一批准后按子任务创建 worktree 与受限实施会话，未审查通过不得验收', async (t) => {
   const { h, task } = await submitCrossWorkspace(t)
   const planned = await reportAllSubtasks(h, task)
   assert.equal(planned.status, 'plan_ready')
@@ -346,24 +346,24 @@ test('跨工作区实施与验收属票 20 未实现：批准后也不创建 wor
   assert.equal(approved.outcome, 'approved')
   const createsBefore = h.gateway.calls.create.length
 
-  await assert.rejects(
-    h.service.startImplementation(planned.id, {
-      planVersion: planned.plan.version,
-      baselinePolicy: 'head-only',
-    }),
-    (error) => {
-      assert.equal(error.code, 'cross-workspace-implementation-not-supported')
-      assert.equal(error.status, 409)
-      return true
-    },
+  // 票 20：显式「开始修改」为每个已批准子任务创建独立 worktree 与实施会话。
+  const started = await h.service.startImplementation(planned.id, {
+    planVersion: planned.plan.version,
+    baselinePolicy: 'head-only',
+  })
+  assert.equal(started.outcome, 'implementation_started')
+  assert.equal(started.task.status, 'implementing')
+  assert.equal(h.git.calls.filter((call) => call.op === 'ensureWorktree').length, 2)
+  assert.equal(h.gateway.calls.create.length, createsBefore + 2, '每个子任务一个实施会话')
+  assert.ok(
+    h.gateway.calls.create.slice(createsBefore).every((call) => call.sandboxMode === 'workspace-write'),
   )
+  // 缺少各子任务独立审查与联调证据时不得验收（不再按单任务验收口径判完成）。
   await assert.rejects(h.service.acceptResult(planned.id), (error) => {
-    assert.equal(error.code, 'cross-workspace-acceptance-not-supported')
+    assert.equal(error.code, 'task-not-reviewable')
     assert.equal(error.status, 409)
     return true
   })
-  assert.equal(h.git.operations().length, 0, '跨工作区实施未实现，不读取或创建 worktree')
-  assert.equal(h.gateway.calls.create.length, createsBefore, '不创建实施会话')
 })
 
 test('单个子任务派发失败不阻塞其他子任务，总任务不因此判完成', async (t) => {

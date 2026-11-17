@@ -14,6 +14,7 @@
  * 如实标注。恢复包用 `capabilities` 如实标注，不伪造“已核查”。
  */
 import { listNotifications as listNotificationRecords } from './notifications.js'
+import { subtaskExecutionPhase } from './cross-workspace-execution.js'
 
 export const RECOVERY_VERSION = 1
 
@@ -167,6 +168,8 @@ function taskIndexView(state, task, gaps) {
     })
   }
   const worktree = task.worktree ? { path: task.worktree.path ?? null, branch: task.worktree.branch ?? null } : null
+  // 票 20：跨工作区总任务的逐子任务执行/审查/联调/集成事实（只给阶段与引用）。
+  const crossWorkspace = crossWorkspaceIndexView(state, task)
   const stop = task.stop
     ? {
         status: task.stop.status ?? null,
@@ -188,6 +191,7 @@ function taskIndexView(state, task, gaps) {
     workspaceCount: Array.isArray(task.workspaces) && task.workspaces.length > 0 ? task.workspaces.length : task.workspace?.path ? 1 : 0,
     planVersion: task.plan?.version ?? null,
     unifiedPlanStatus: task.unifiedPlan?.status ?? null,
+    crossWorkspace,
     activeApprovalId: task.activeApprovalId ?? null,
     currentAttempt,
     worktree,
@@ -225,6 +229,16 @@ function decisionView(state, task) {
         askedAt: task.clarification?.askedAt ?? base.askedAt,
       }
     case 'reviewed':
+      // 票 20：跨工作区总任务审查通过后只需验收；统一方案批准已在实施前完成，不再重复批准。
+      if (task.kind === 'cross-workspace') {
+        return {
+          ...base,
+          kind: 'acceptance',
+          kinds: ['acceptance'],
+          actions: ['accept-result'],
+          ask: '各子任务独立审查通过且联调证据已汇总：可以验收总任务结果',
+        }
+      }
       return {
         ...base,
         kind: 'acceptance',
@@ -458,6 +472,49 @@ function collectOrphanGaps(state, tasks, gaps) {
 }
 
 /**
+ * 跨工作区执行索引（票 20）：列出各子任务阶段、worktree、审查结论与联调证据状态。
+ * 只读事实，不含报告正文；记录缺失时返回 null 而不是猜测。
+ * @param {object} state
+ * @param {object} task
+ */
+function crossWorkspaceIndexView(state, task) {
+  const execution = task?.crossWorkspaceExecution ?? null
+  if (!execution) return null
+  return {
+    executionStatus: execution.status ?? null,
+    approvalId: execution.approvalId ?? null,
+    planVersion: execution.planVersion ?? null,
+    jointVerificationStatus: execution.jointVerification?.status ?? null,
+    jointVerificationCode: execution.jointVerification?.code ?? null,
+    failedCount: (execution.failed ?? []).length,
+    succeededCount: (execution.succeeded ?? []).length,
+    pendingCount: (execution.pending ?? []).length,
+    subtasks: Object.values(execution.subtasks ?? {}).map((entry) => {
+      const subtask = state?.subtasks?.[entry.subtaskId] ?? null
+      const facts = subtask?.execution ?? null
+      const rounds = facts?.review?.rounds ?? []
+      const latest = rounds.at(-1) ?? null
+      const integrationStep =
+        (task.integration?.subtasks ?? []).find((item) => item.subtaskId === entry.subtaskId) ?? null
+      return {
+        subtaskId: entry.subtaskId,
+        workspace: entry.workspace ?? subtask?.workspace?.path ?? null,
+        status: facts?.status ?? null,
+        phase: facts ? subtaskExecutionPhase(facts.status) : null,
+        worktreePath: facts?.worktree?.path ?? null,
+        worktreeBranch: facts?.worktree?.branch ?? null,
+        sessionId: facts?.sessionId ?? null,
+        reviewVerdict: latest?.verdict ?? null,
+        reviewId: latest?.reviewId ?? null,
+        reviewRound: latest?.round ?? null,
+        integrationStatus: integrationStep?.status ?? null,
+        failureCode: facts?.error?.code ?? null,
+      }
+    }),
+  }
+}
+
+/**
  * 生成恢复包。纯函数：不写存储、不调用会话网关、不读聊天记录。
  * @param {object} state `task-store` 快照（tasks/attempts/reports/reviews/approvals/notifications）
  * @param {{ now: string, maxTasks?: number, maxNotifications?: number, maxRecentFailures?: number }} options
@@ -522,8 +579,10 @@ export function buildRecoveryPackage(state, options = {}) {
     version: RECOVERY_VERSION,
     generatedAt: now,
     capabilities: {
-      // 票 13 已实现停止请求、核实与恢复；崩溃对账与知识上下文仍未实现。
+      // 票 13 已实现停止请求、核实与恢复；票 20 已实现跨工作区实施/联调/验收/串行集成；
+      // 崩溃对账与知识上下文仍未实现。
       stop: true,
+      crossWorkspaceExecution: true,
       crashReconciliation: false,
       knowledgeContext: false,
     },

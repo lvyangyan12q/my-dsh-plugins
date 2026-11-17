@@ -277,8 +277,172 @@ export function buildImplementationPrompt({ description, workspace, worktree, ap
   ].join('\n')
 }
 
-/** 实施审查提示词：独立只读审查真实差异与验证证据，不接收完整转录。 */
-export function buildImplementationReviewPrompt({
+/**
+ * 跨工作区子任务实施提示词（票 20）：只交付本子任务的批准范围、worktree 与证据引用，
+ * 并说明同批子任务在各自独立 worktree 中并行实施，不共享会话转录。
+ * 权限边界仍由 sandbox 模式（workspace-write）与协调层记录保证，提示词不是权限。
+ */
+export function buildSubtaskImplementationPrompt({
+  description,
+  taskId,
+  subtaskId,
+  workspace,
+  worktree,
+  approval,
+  plan,
+  subtaskAcceptance = [],
+  subtaskModifications = [],
+  siblings = [],
+}) {
+  return [
+    '你是中枢跨工作区总任务的受限实施会话，本子任务处于实施阶段。',
+    `总任务：${taskId}`,
+    `子任务：${subtaskId}`,
+    `本子任务负责的工作区（只读参考，不要在其中修改）：${workspace}`,
+    `本子任务 worktree（唯一允许修改的位置）：${worktree.path}`,
+    `子任务分支：${worktree.branch}`,
+    `基线提交：${worktree.baseCommit}`,
+    `同批子任务（各自独立 worktree 并行实施，不要越界修改）：${
+      siblings.length > 0 ? siblings.join('、') : '（无）'
+    }`,
+    '',
+    '总任务需求：',
+    description,
+    '',
+    `已批准统一方案版本：${approval.planVersion}`,
+    `批准范围摘要：${approval.scopeSummary}`,
+    `批准工作区：${(approval.workspaces ?? []).join(', ')}`,
+    `本子任务允许的修改范围：${subtaskModifications.length > 0 ? subtaskModifications.join('、') : '（统一方案未列明）'}`,
+    `本子任务验收条件：${subtaskAcceptance.length > 0 ? subtaskAcceptance.join('；') : '（统一方案未列明）'}`,
+    '',
+    '统一方案证据引用：',
+    evidenceSection((plan?.evidenceRefs ?? []).filter((ref) => ref.subtaskId === subtaskId)),
+    '',
+    '边界：',
+    '- 只在上述子任务 worktree 内修改本工作区；不得修改原工作区或其他子任务的 worktree。',
+    '- 仅在统一方案与本子任务批准范围内改动；需要扩大范围、新增工作区或外部副作用时停下并报告。',
+    '- 不执行合并、推送、部署；不删除分支或 worktree。',
+    '- 保持改动可审查：说明改了哪些文件、为什么、如何验证。',
+    '- 不输出完整命令日志或长段转录；中枢只接收摘要与证据引用。',
+    '',
+    '完成后输出且仅输出一个 JSON 代码块（可附一句说明），结构：',
+    JSON_FENCE,
+    JSON.stringify(
+      {
+        kind: 'implementation',
+        summary: '不超过 200 字的改动摘要',
+        changes: [{ path: '相对本子任务 worktree 的改动文件路径', note: '改动说明（可选）' }],
+        verification: [{ command: '执行的验证命令', result: '结果摘要', outputRef: '输出引用（可选）' }],
+        unverified: ['你没能验证的项'],
+        evidence: [{ path: '相对本子任务 worktree 的文件路径', lineStart: 1, lineEnd: 10 }],
+      },
+      null,
+      2,
+    ),
+    '```',
+  ].join('\n')
+}
+
+/**
+ * 跨工作区子任务实施审查提示词（票 20）：独立只读审查本子任务真实差异与验证证据。
+ * 审查会话只能读取本子任务 worktree；跨工作区联调由协调层汇总结论后的验证端口完成。
+ */
+export function buildSubtaskReviewPrompt({
+  description,
+  taskId,
+  subtaskId,
+  workspace,
+  worktree,
+  approval,
+  plan,
+  selfReport,
+  objectiveVerification,
+  unverified,
+  round,
+  maxReworks,
+  previousReview,
+}) {
+  const lines = [
+    '你是中枢跨工作区总任务的独立审查会话，独立于实施会话。本轮审查对象是**本子任务的实施结果**。',
+    `总任务：${taskId}`,
+    `子任务：${subtaskId}`,
+    `本子任务工作区（只读参考）：${workspace}`,
+    `本子任务 worktree（实施改动所在，只读审查）：${worktree?.path ?? ''}`,
+    `子任务分支：${worktree?.branch ?? ''}`,
+    `基线提交：${worktree?.baseCommit ?? ''}`,
+    '',
+    '总任务需求：',
+    description,
+    '',
+    `已批准统一方案版本：${approval?.planVersion ?? ''}`,
+    `批准范围摘要：${approval?.scopeSummary ?? ''}`,
+    `批准工作区：${(approval?.workspaces ?? []).join(', ')}`,
+    '',
+    `审查轮次：第 ${round} 轮（原批准范围内最多自动返工 ${maxReworks} 轮后复审）`,
+    '',
+    '统一方案证据引用：',
+    evidenceSection((plan?.evidenceRefs ?? []).filter((ref) => ref.subtaskId === subtaskId)),
+    '',
+    '执行会话自报（只是待核对线索，不是验收证据）：',
+    JSON.stringify(
+      selfReport
+        ? {
+            status: selfReport.status,
+            summary: selfReport.summary,
+            changes: selfReport.changes,
+            verification: selfReport.verification,
+            unverified: selfReport.declaredUnverified,
+          }
+        : null,
+      null,
+      2,
+    ),
+    '',
+    '协调层读取的实际差异（客观验证输入，来自 git 端口）：',
+    JSON.stringify(objectiveVerification, null, 2),
+    '',
+    '协调层记录的未验证项：',
+    evidenceSection(unverified),
+    '',
+  ]
+  if (previousReview) {
+    lines.push(
+      `上一轮审查结论（${previousReview.verdict}）：${previousReview.summary ?? ''}`,
+      '上一轮阻断项：',
+      evidenceSection(previousReview.blocking),
+      '',
+      '本次复审请逐条确认上一轮阻断项是否已被实际差异解决；未被解决仍判 blocked。',
+      '',
+    )
+  }
+  lines.push(
+    '边界：',
+    '- 只读审查：不得修改实现代码或任何文件；不得 git 提交/分支/合并/推送；不得部署等外部副作用。',
+    '- 只审查本子任务 worktree 与统一方案证据；不要越界审查或修改其他子任务工作区。',
+    '- 读取实际差异（git diff / 文件内容）与验证证据逐条核对；不能只依据执行会话自报。',
+    '- 若需要扩大批准范围、新增工作区或外部副作用才能修复，不要自行修改：判定 blocked 并设置 scopeExpansion:true。',
+    '- 若你的报告声称产生了写结果，本次审查判为边界违例，不会解释为通过。',
+    '',
+    '完成后输出且仅输出一个 JSON 代码块，结构：',
+    JSON_FENCE,
+    JSON.stringify(
+      {
+        kind: 'review',
+        verdict: 'passed 或 blocked',
+        summary: '不超过 200 字的审查结论',
+        blocking: [{ issue: '阻断问题', evidence: ['支撑该问题的相对路径'] }],
+        scopeExpansion: false,
+        unverified: ['你没能核实的项'],
+      },
+      null,
+      2,
+    ),
+    '```',
+  )
+  return lines.join('\n')
+}
+
+/** 实施审查提示词：独立只读审查真实差异与验证证据，不接收完整转录。 */export function buildImplementationReviewPrompt({
   description,
   workspace,
   worktree,
