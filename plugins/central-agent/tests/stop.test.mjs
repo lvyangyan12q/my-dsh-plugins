@@ -14,7 +14,9 @@ import { test } from 'node:test'
 import {
   createHarness,
   driveToImplementationStarted,
+  driveToImplemented,
   driveToReviewed,
+  implementationReportText,
   reopenService,
 } from './helpers.mjs'
 
@@ -444,6 +446,32 @@ test('停止结果进入恢复包与待决策项；重启后仍可再次核实�
   const resumed = await reopened.resumeTask(task.id, { by: 'user' })
   assert.equal(resumed.outcome, 'resumed')
   assert.equal(resumed.task.stopEpoch, 1, '重启后恢复仍不推进停止代次')
+})
+
+test('停止后实施回合的迟到报告不触发实施审查，也不改停止状态', async (t) => {
+  const h = createHarness(t)
+  const flow = await driveToImplemented(h)
+  const createsBefore = h.gateway.calls.create.length
+
+  const stopped = await h.service.stopTask(flow.task.id, { reason: '停止实施' })
+  assert.equal(stopped.outcome, 'stopped')
+
+  const late = await h.service.onSessionTurnEnd(flow.implSession, {
+    requestId: flow.implAttempt.requestId,
+    reason: { kind: 'completed' },
+    finalText: implementationReportText(),
+  })
+  assert.equal(late.outcome, 'ignored')
+  assert.equal(late.reason, 'stopped')
+  assert.equal(h.gateway.calls.create.length, createsBefore, '停止后不得派发实施审查会话')
+  const view = await h.service.getTask(flow.task.id)
+  assert.equal(view.status, 'stopped')
+  assert.equal(
+    view.reviews.filter((review) => review.phase === 'implementation').length,
+    0,
+    '停止后不得出现实施审查结论',
+  )
+  assert.ok(view.history.some((entry) => entry.kind === 'late-report-after-stop'))
 })
 
 test('停止落在投递在途时：任务不会被留成运行中，已投递请求必须被取消并标记取代', async (t) => {

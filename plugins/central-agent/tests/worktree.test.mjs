@@ -104,6 +104,43 @@ test('真实 git：创建任务 worktree 与分支，再次调用复用而不是
   assert.equal(reused.branch, branch)
 })
 
+test('真实 git：summarizeChanges 读取实际差异与未跟踪文件，不改动原仓库', async (t) => {
+  if (!gitAvailable()) return t.skip('环境没有 git，跳过真实 worktree 端口测试')
+  const root = makeRepo(t)
+  const container = mkdtempSync(join(tmpdir(), 'ca-diff-container-'))
+  t.after(() => rmSync(container, { recursive: true, force: true }))
+  const port = createGitWorktreePort()
+  const repo = await port.inspect(root)
+  const worktreePath = join(container, 'diff-worktree')
+  await port.ensureWorktree({
+    repoPath: root,
+    worktreePath,
+    branch: 'central-agent/diff-real',
+    baseCommit: repo.headCommit,
+  })
+
+  writeFileSync(join(worktreePath, 'README.md'), '# demo changed\nsecond line\n')
+  writeFileSync(join(worktreePath, 'NEW.md'), 'new file\n')
+  const summary = await port.summarizeChanges({
+    repoPath: root,
+    worktreePath,
+    baseCommit: repo.headCommit,
+  })
+
+  assert.equal(summary.source, 'git-diff')
+  assert.equal(summary.baseCommit, repo.headCommit)
+  assert.deepEqual(
+    summary.files.map((file) => file.path),
+    ['NEW.md', 'README.md'],
+  )
+  const readme = summary.files.find((file) => file.path === 'README.md')
+  assert.equal(readme.status, 'modified')
+  assert.ok(readme.additions >= 1)
+  assert.match(summary.summary, /README\.md/)
+  // 读取差异是只读操作：原仓库工作区仍干净。
+  assert.equal(git(['status', '--porcelain'], root), '')
+})
+
 test('真实 git：worktree 命令失败时不返回 created:true', async (t) => {
   if (!gitAvailable()) return t.skip('环境没有 git，跳过真实 worktree 端口测试')
   const root = makeRepo(t)

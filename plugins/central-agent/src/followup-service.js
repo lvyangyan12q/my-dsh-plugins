@@ -10,6 +10,8 @@
  * - 任务/尝试不存在、已结束或进入不可接收状态时抛出明确错误，不静默丢弃。
  * - 只保存消息元数据与摘要，不保存完整正文或执行日志。
  * - 旧尝试/已取代消息的迟到证据只进历史，不覆盖当前状态。
+ * - 票 17：待投递正文在调用宿主前写入独立 outbox（`delivery-outbox.js`），
+ *   消息记录仍只保存摘要；宿主确认接纳/明确拒绝后删除正文，崩溃后由恢复流程重投。
  */
 import { createHash } from 'node:crypto'
 import { BadRequestError, ConflictError, NotFoundError, ValidationError } from './errors.js'
@@ -118,9 +120,17 @@ function resolveTarget(state, task, { kind, questionId }) {
 }
 
 /**
- * @param {{ store: object, gateway: object, clock: object, ids: object, promptBuilder?: Function }} deps
+ * @param {{ store: object, gateway: object, clock: object, ids: object, promptBuilder?: Function,
+ *   outbox?: { put: Function, remove: Function } | null }} deps
  */
-export function createFollowupService({ store, gateway, clock, ids, promptBuilder = buildFollowupPrompt } = {}) {
+export function createFollowupService({
+  store,
+  gateway,
+  clock,
+  ids,
+  promptBuilder = buildFollowupPrompt,
+  outbox = null,
+} = {}) {
   if (!store) throw new Error('补充通道需要任务存储（store）')
   if (!gateway) throw new Error('补充通道需要会话网关（gateway）')
 
@@ -207,6 +217,7 @@ export function createFollowupService({ store, gateway, clock, ids, promptBuilde
           taskDescription: task.description,
           workspace: task.workspace?.path ?? null,
           question: target.question?.question ?? null,
+          createdAt: existing.createdAt,
           retryOfFailed: existing.status === MESSAGE_STATES.FAILED,
         }
       }
@@ -239,6 +250,7 @@ export function createFollowupService({ store, gateway, clock, ids, promptBuilde
         taskDescription: task.description,
         workspace: task.workspace?.path ?? null,
         question: target.question?.question ?? null,
+        createdAt: record.createdAt,
         retryOfFailed: false,
       }
     })
@@ -257,33 +269,60 @@ export function createFollowupService({ store, gateway, clock, ids, promptBuilde
       }
     }
 
-    // 投递：使用任务绑定的宿主会话身份与稳定 requestId。
+    // 持久化先于投递：待投递正文写入 outbox 后才调用宿主；写不进去就不投递（fail closed）。
     const requestId = `${taskId}:followup:${messageId}`
     let accepted = false
     let promptError = null
-    try {
-      const value = await gateway.prompt({
-        sessionId: claim.sessionId,
-        requestId,
-        mode: 'queue',
-        content: [
-          {
-            type: 'text',
-            text: promptBuilder({
-              taskId,
-              messageId,
-              kind,
-              content,
-              question: claim.question,
-              workspace: claim.workspace,
-              description: claim.taskDescription,
-            }),
-          },
-        ],
-      })
-      accepted = value?.accepted === true
-    } catch (error) {
-      promptError = error
+    let persistenceError = null
+    if (outbox) {
+      try {
+        await outbox.put(messageId, {
+          messageId,
+          taskId,
+          attemptId: claim.attemptId,
+          sessionId: claim.sessionId,
+          requestId,
+          kind: FOLLOWUP_KIND,
+          messageKind: kind,
+          questionId,
+          content,
+          summary,
+          contentLength: content.length,
+          contentHash: hash,
+          taskDescription: claim.taskDescription,
+          workspace: claim.workspace,
+          question: claim.question,
+          createdAt: claim.createdAt ?? null,
+        })
+      } catch (error) {
+        persistenceError = error
+      }
+    }
+    if (!persistenceError) {
+      try {
+        const value = await gateway.prompt({
+          sessionId: claim.sessionId,
+          requestId,
+          mode: 'queue',
+          content: [
+            {
+              type: 'text',
+              text: promptBuilder({
+                taskId,
+                messageId,
+                kind,
+                content,
+                question: claim.question,
+                workspace: claim.workspace,
+                description: claim.taskDescription,
+              }),
+            },
+          ],
+        })
+        accepted = value?.accepted === true
+      } catch (error) {
+        promptError = error
+      }
     }
 
     const at = clock.now()
@@ -293,16 +332,25 @@ export function createFollowupService({ store, gateway, clock, ids, promptBuilde
       record.deliveryClaim = null
       const task = state.tasks[taskId]
       if (!accepted) {
-        record.error = {
-          code: 'prompt-not-accepted',
-          message: String(promptError?.message ?? 'accepted=false'),
-        }
+        record.error = persistenceError
+          ? {
+              code: 'outbox-write-failed',
+              message: `待投递正文未能持久化，未调用宿主：${String(persistenceError?.message ?? persistenceError)}`,
+            }
+          : { code: 'prompt-not-accepted', message: String(promptError?.message ?? 'accepted=false') }
         record.failedAt = at
+        record.lastDelivery = {
+          at,
+          outcome: 'failed',
+          via: 'direct',
+          attempt: record.deliveryAttempts ?? 1,
+          code: record.error.code,
+        }
         if (record.status === MESSAGE_STATES.SAVED || record.status === MESSAGE_STATES.ADMITTED) {
           advanceMessageRecord(record, MESSAGE_STATES.FAILED, {
             at,
             by: 'host',
-            evidence: { kind: 'delivery-failed', code: record.error.code },
+            evidence: { kind: persistenceError ? 'outbox-write-failed' : 'delivery-failed', code: record.error.code },
           })
         }
         appendHistory(
@@ -329,6 +377,12 @@ export function createFollowupService({ store, gateway, clock, ids, promptBuilde
           evidence: { kind: 'prompt-accepted' },
         })
       }
+      record.lastDelivery = {
+        at,
+        outcome: 'admitted',
+        via: 'direct',
+        attempt: record.deliveryAttempts ?? 1,
+      }
       // 宿主在 prompt 返回前已经发出用户消息事件：补记模型可见证据。
       if (record.pendingSeenEvidence && record.status === MESSAGE_STATES.ADMITTED) {
         advanceMessageRecord(record, MESSAGE_STATES.SEEN, {
@@ -354,6 +408,9 @@ export function createFollowupService({ store, gateway, clock, ids, promptBuilde
         task.updatedAt = at
       }
     })
+
+    // 宿主已给出接纳/拒绝结论：待投递正文不再需要（拒绝时用户重试会重新写入）。
+    if (outbox) await outbox.remove(messageId).catch(() => {})
 
     const state = await store.read()
     const record = state.messages[messageId]
@@ -603,6 +660,8 @@ export function followupMessageView(record) {
     summary: record.summary ?? null,
     contentLength: record.contentLength ?? null,
     deliveryAttempts: record.deliveryAttempts ?? 1,
+    lastDelivery: record.lastDelivery ?? null,
+    recovery: record.recovery ?? null,
     error: record.error ?? null,
     createdAt: record.createdAt ?? null,
     admittedAt: record.admittedAt ?? null,

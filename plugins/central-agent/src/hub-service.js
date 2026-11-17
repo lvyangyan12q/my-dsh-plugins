@@ -1,5 +1,6 @@
 /**
- * 中枢任务协调服务（票 09 只读分析 + 票 10 补充要求 + 票 12 方案批准/进入实施）。
+ * 中枢任务协调服务（票 09 只读分析 + 票 10 补充要求 + 票 12 方案批准/进入实施
+ * + 票 14 实施结果独立审查与一轮自动返工）。
  *
  * 对外提供应用边界：`submit()` 接收「工作区 + 任务描述」，`getTask()/listTasks()`
  * 提供任务视图，`onSessionTurnEnd()/onSessionEvent()` 接收执行/审查会话的回合结束与
@@ -7,9 +8,12 @@
  * `approvePlan()/startImplementation()` 完成方案批准与按需进入 worktree 的实施准入。
  * 宿主会话、时钟、标识生成、存储与 git 端口全部通过参数注入，测试用 fake。
  *
- * 实施编排在 implementation-service.js、补充通道在 followup-service.js；
- * 本类只做应用边界与视图组装。停止/集成/清理/知识读取属后续票据，未实现。
+ * 实施编排在 implementation-service.js、实施审查/返工在 review-service.js、
+ * 补充通道在 followup-service.js、知识背景包在 context-pack.js（派发前按索引构建，票 21）；
+ * 投递恢复（票 17）在 delivery-recovery.js，待投递正文的持久化在 delivery-outbox.js。
+ * 本类只做应用边界与视图组装。停止/验收/集成/清理属后续票据，未实现。
  */
+import { join } from 'node:path'
 import { systemClock } from './clock.js'
 import { createIdFactory } from './ids.js'
 import {
@@ -21,6 +25,7 @@ import {
 import { inspectWorkspace, pathKey, samePath } from './workspace.js'
 import { assertActionAllowed } from './read-only-policy.js'
 import { buildAnalysisPrompt, buildReviewPrompt } from './prompts.js'
+import { buildKnowledgeContext } from './context-pack.js'
 import { parseAnalysisReport, parseReviewVerdict } from './report-parser.js'
 import {
   collectTaskFollowups,
@@ -31,6 +36,9 @@ import {
 import { appendHistory, taskHistoryView } from './history.js'
 import { findApproval, recordPlan } from './approval.js'
 import { ImplementationCoordinator } from './implementation-service.js'
+import { ImplementationReviewCoordinator } from './review-service.js'
+import { createDeliveryOutbox } from './delivery-outbox.js'
+import { createDeliveryRecovery } from './delivery-recovery.js'
 import { buildRecoveryPackage } from './recovery.js'
 import { StopCoordinator } from './stop-service.js'
 import {
@@ -53,6 +61,39 @@ const ANALYSIS = 'analysis'
 const READ_ONLY_SANDBOX = 'read-only'
 
 const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
+
+/**
+ * 知识接入配置（票 21）：`source` 是可注入知识源端口；未注入即降级为无知识依据。
+ * `topic` 是可选主题提示，`limits` 覆盖背景包条数/字符上限。
+ * @param {any} knowledge
+ */
+function normalizeKnowledgeConfig(knowledge) {
+  if (!knowledge || typeof knowledge !== 'object') return { source: null, topic: null, limits: null }
+  const directSource = typeof knowledge.readPolicy === 'function' ? knowledge : null
+  return {
+    source: knowledge.source && typeof knowledge.source === 'object' ? knowledge.source : directSource,
+    topic: nonEmptyString(knowledge.topic) ? knowledge.topic.trim() : null,
+    limits: knowledge.limits && typeof knowledge.limits === 'object' ? knowledge.limits : null,
+  }
+}
+
+/**
+ * 由宿主会话 ID 反向定位执行尝试。
+ * 实施返工会复用原实施会话，同一会话可能对应「已结束的实施尝试 + 正在运行的返工尝试」；
+ * 必须优先当前运行中的尝试，否则会误把回合结束事实归给旧尝试。
+ * @param {object} state
+ * @param {string} sessionId
+ */
+export function resolveSessionAttempt(state, sessionId) {
+  if (!nonEmptyString(sessionId)) return null
+  const candidates = Object.values(state.attempts ?? {}).filter((attempt) => attempt.sessionId === sessionId)
+  if (candidates.length === 0) return null
+  if (candidates.length === 1) return candidates[0]
+  const running = candidates.find((attempt) => attempt.status === 'running')
+  if (running) return running
+  const current = candidates.find((attempt) => state.tasks?.[attempt.taskId]?.currentAttemptId === attempt.id)
+  return current ?? candidates.at(-1)
+}
 
 export function taskTitle(description) {
   const firstLine = String(description ?? '')
@@ -101,7 +142,11 @@ export class CentralAgentService {
     userActionResolver = null,
     implementationSandboxMode = null,
     implementationService = null,
+    implementationReviewService = null,
+    deliveryOutbox = null,
+    deliveryRecovery = null,
     notificationMergeWindowMs = DEFAULT_NOTIFICATION_MERGE_WINDOW_MS,
+    knowledge = null,
   } = {}) {
     if (!store) throw new Error('CentralAgentService 需要任务存储（store）')
     if (!gateway) throw new Error('CentralAgentService 需要会话网关（gateway）')
@@ -110,6 +155,8 @@ export class CentralAgentService {
     this.clock = clock
     this.ids = ids
     this.inspector = inspector
+    // 知识接入（票 21）：source 缺省时背景包降级为“无知识依据”，不阻塞任务派发。
+    this.knowledge = normalizeKnowledgeConfig(knowledge)
     // 通知合并窗口：同一任务同一事件类型在窗口内合并，不逐条唤醒中枢。
     this.notificationMergeWindowMs =
       Number.isFinite(notificationMergeWindowMs) && notificationMergeWindowMs >= 0
@@ -117,14 +164,51 @@ export class CentralAgentService {
         : DEFAULT_NOTIFICATION_MERGE_WINDOW_MS
     // 审查调度端口：默认派发独立只读审查会话；宿主/测试可注入替代实现。
     this.reviewScheduler = typeof reviewScheduler === 'function' ? reviewScheduler : null
+    // 待投递正文的持久化 outbox（票 17）：数据目录下的独立子目录，宿主接纳后删除。
+    this.outbox =
+      deliveryOutbox ??
+      (typeof store.dir === 'string' && store.dir.trim() !== ''
+        ? createDeliveryOutbox({ dir: join(store.dir, 'delivery-outbox') })
+        : null)
     // 补充要求通道：消息状态机、去重、问题呈现与回执证据（票 10）。
     this.followup = createFollowupService({
       store: this.store,
       gateway: this.gateway,
       clock: this.clock,
       ids: this.ids,
+      outbox: this.outbox,
     })
+    // 投递恢复（票 17）：重启后对账未完成消息，按证据推进，不重放业务命令。
+    this.recovery =
+      deliveryRecovery ??
+      createDeliveryRecovery({
+        store: this.store,
+        gateway: this.gateway,
+        clock: this.clock,
+        ids: this.ids,
+        outbox: this.outbox,
+        // 需要人工核查的恢复结论进入票 11 的通知分级（同任务同类型窗口内合并）。
+        notify: (state, { taskId, at, attemptId, items }) =>
+          recordNotification(state, {
+            id: typeof this.ids?.notification === 'function' ? this.ids.notification() : undefined,
+            taskId,
+            attemptId,
+            type: 'failure',
+            kind: 'delivery-recovery',
+            title: '输入投递恢复需要人工核查',
+            detail: items
+              .map((item) => `${item.messageId}:${item.code}${item.detail ? `（${item.detail}）` : ''}`)
+              .join('；')
+              .slice(0, 300),
+            at,
+            mergeWindowMs: this.notificationMergeWindowMs,
+          }),
+      })
     // 实施编排：批准校验、基线确认、worktree 生命周期与交接（票 12）。
+    const resolvedImplementationSandbox =
+      typeof implementationSandboxMode === 'string' && implementationSandboxMode.trim() !== ''
+        ? implementationSandboxMode.trim()
+        : undefined
     this.implementation =
       implementationService ??
       new ImplementationCoordinator({
@@ -135,9 +219,18 @@ export class CentralAgentService {
         git,
         worktreeRoot,
         userActionResolver,
-        ...(typeof implementationSandboxMode === 'string' && implementationSandboxMode.trim() !== ''
-          ? { sandboxMode: implementationSandboxMode }
-          : {}),
+        ...(resolvedImplementationSandbox ? { sandboxMode: resolvedImplementationSandbox } : {}),
+      })
+    // 实施结果的独立审查与一轮自动返工（票 14）；关键事件经 #notify 转成票 11 的持久通知。
+    this.implementationReview =
+      implementationReviewService ??
+      new ImplementationReviewCoordinator({
+        store,
+        gateway,
+        clock,
+        ids,
+        git,
+        notify: (draft, event) => this.#notify(draft, event),
       })
     // 停止编排：持久派发栅栏、取消与残留处置、三态核实与恢复（票 13）。
     this.stop = new StopCoordinator({
@@ -234,7 +327,7 @@ export class CentralAgentService {
       })
     }
 
-    return this.#dispatch({ task, description, title: input.title, intent, target })
+    return this.#dispatch({ task, description, title: input.title, intent, target, topic: input.topic })
   }
 
   /** 查询单个任务视图；不存在返回 null。 */
@@ -304,6 +397,12 @@ export class CentralAgentService {
     if (task.status !== 'reviewed') {
       throw new ConflictError('task-not-reviewable', '只有独立审查通过的任务可以验收', {
         details: { taskId, status: task.status },
+      })
+    }
+    // 代码任务的验收之后仍需单独集成批准与集成验证；票 15 实现前不把代码任务标记完成。
+    if (task.worktree || task.implementation) {
+      throw new ConflictError('integration-required', '代码任务审查通过后仍需集成批准与集成验证；当前实现不直接完成', {
+        details: { taskId, status: task.status, worktree: task.worktree?.path ?? null },
       })
     }
     const at = this.clock.now()
@@ -423,6 +522,20 @@ export class CentralAgentService {
   }
 
   /**
+   * 执行一次投递恢复与对账（票 17）：重启后对未完成消息判定「可重投 / 已接纳等待 /
+   * 已消费按证据推进 / 无法判定需人工」。可重复调用；同一实例并发调用合并为一次。
+   * @returns {Promise<object>} 恢复报告（同时持久化为 `state.recovery.latest`）
+   */
+  async recoverDeliveries() {
+    return this.recovery.recover()
+  }
+
+  /** 最近一次投递恢复报告；从未恢复过返回 null。 */
+  async getRecoveryReport() {
+    return this.recovery.getReport()
+  }
+
+  /**
    * 用户批准具体方案版本：任务进入 `approved`，但**不创建 worktree**。
    * 批准来源必须是宿主记录的真实用户动作（由注入端口校验）；模型声称获批无效。
    * @param {string} taskId
@@ -448,12 +561,12 @@ export class CentralAgentService {
     return { ...result, task: this.#taskView(state, result.taskId ?? String(taskId).trim()) }
   }
 
-  /** 校验某个执行尝试上的动作是否被允许（只读尝试拒绝实施类动作）。 */
+  /** 校验某个执行尝试上的动作是否被允许（只读/审查尝试拒绝实施类动作）。 */
   async assertAction(target, action) {
     const state = await this.store.read()
     const attempt =
       (target ? state.attempts[target] : null) ??
-      Object.values(state.attempts).find((item) => item.sessionId === target) ??
+      resolveSessionAttempt(state, target) ??
       null
     if (!attempt) throw new NotFoundError('attempt-not-found', `未知执行尝试：${String(target)}`)
     return assertActionAllowed(attempt, action)
@@ -472,7 +585,7 @@ export class CentralAgentService {
       throw new BadRequestError('session-required', 'onSessionTurnEnd 需要会话 ID', { details: { field: 'sessionId' } })
     }
     const state = await this.store.read()
-    const attempt = Object.values(state.attempts).find((item) => item.sessionId === sessionId) ?? null
+    const attempt = resolveSessionAttempt(state, sessionId)
     if (!attempt) {
       await this.#recordHistory({
         kind: 'unknown-session-report',
@@ -544,6 +657,14 @@ export class CentralAgentService {
       }
       const finalText = typeof payload.finalText === 'string' ? payload.finalText : ''
       if (attempt.kind === 'analysis') return await this.#completeAnalysis(attempt, finalText)
+      if (attempt.kind === 'implementation') {
+        return await this.#withTaskView(await this.implementationReview.onImplementationTurnEnd(attempt, payload))
+      }
+      if (attempt.kind === 'review' && attempt.phase === 'implementation') {
+        return await this.#withTaskView(
+          await this.implementationReview.onImplementationReviewTurnEnd(attempt, payload),
+        )
+      }
       if (attempt.kind === 'review') return await this.#completeReview(attempt, finalText)
       return { outcome: 'ignored', reason: 'unknown-attempt-kind' }
     } catch (error) {
@@ -892,6 +1013,7 @@ export class CentralAgentService {
         taskId: attempt.taskId,
         attemptId: attempt.id,
         sessionId: attempt.sessionId,
+        phase: 'analysis',
         parentAttemptId: attempt.parentAttemptId ?? null,
         verdict: parsed.verdict.verdict,
         summary: parsed.verdict.summary,
@@ -932,6 +1054,7 @@ export class CentralAgentService {
           readOnly: true,
           status: 'clarification_required',
           workspace: null,
+          knowledge: null,
           clarification: null,
           attention: null,
           decision: null,
@@ -955,6 +1078,7 @@ export class CentralAgentService {
       if (isStopFenced(current)) return false
       current.clarification = { reason, message, candidates, askedAt: now }
       if (!keepStatus) current.status = 'clarification_required'
+      current.knowledge ??= null
       current.updatedAt = now
       this.#notify(state, {
         taskId,
@@ -975,14 +1099,22 @@ export class CentralAgentService {
     return { outcome: 'clarification_required', task: this.#taskView(state, taskId) }
   }
 
-  async #dispatch({ task, description, title, intent, target }) {
+  async #dispatch({ task, description, title, intent, target, topic = null }) {
     const startedAt = this.clock.now()
     const taskId = task?.id ?? this.ids.task()
     const attemptId = this.ids.attempt()
     const requestedSessionId = this.ids.session()
     const requestId = `${taskId}:analysis:1`
     const workspace = { path: target.canonical, requestedPath: target.requested, isGit: target.isGit }
-    const prompt = buildAnalysisPrompt({ description, workspace: target.canonical })
+    // 知识背景包（票 21）：政策/索引不可读时降级为“无知识依据”，任务照常派发。
+    const knowledge = await buildKnowledgeContext({
+      source: this.knowledge.source,
+      workspace: target.canonical,
+      topic: nonEmptyString(topic) ? topic.trim() : this.knowledge.topic,
+      limits: this.knowledge.limits,
+      clock: this.clock,
+    })
+    const prompt = buildAnalysisPrompt({ description, workspace: target.canonical, knowledge })
 
     const dispatchEpoch = await this.store.mutate((state) => {
       let current = state.tasks[taskId]
@@ -995,6 +1127,7 @@ export class CentralAgentService {
           readOnly: true,
           status: 'dispatching',
           workspace,
+          knowledge: null,
           clarification: null,
           attention: null,
           decision: null,
@@ -1018,6 +1151,7 @@ export class CentralAgentService {
       if (isStopFenced(current)) return null
       const epoch = currentStopEpoch(current)
       current.workspace = workspace
+      current.knowledge = knowledge
       current.clarification = null
       current.attention = null
       current.status = 'dispatching'
@@ -1221,6 +1355,7 @@ export class CentralAgentService {
       }
       current.status = 'needs_attention'
       current.attention = { code, message, askedAt: at }
+      if (current.implementationReview) current.implementationReview.status = 'needs_attention'
       current.updatedAt = at
       this.#notify(state, {
         taskId,
@@ -1259,6 +1394,14 @@ export class CentralAgentService {
     })
   }
 
+  /** 审查/返工编排返回 taskId 时补上任务视图，保持对外返回形状一致。 */
+  async #withTaskView(result) {
+    if (!result || !nonEmptyString(result.taskId)) return result
+    const state = await this.store.read()
+    const task = this.#taskView(state, result.taskId)
+    return task ? { ...result, task } : result
+  }
+
   /** 迟到/重复报告只保留可解析的结论摘要，不落完整正文或转录。 */
   #reportSummary(attempt, finalText) {
     if (typeof finalText !== 'string' || finalText.trim() === '') return null
@@ -1285,10 +1428,22 @@ export class CentralAgentService {
     const attempts = (task.attemptIds ?? []).map((id) => state.attempts[id]).filter(Boolean)
     const reports = (task.reportIds ?? []).map((id) => state.reports[id]).filter(Boolean).map(reportView)
     const reviews = (task.reviewIds ?? []).map((id) => state.reviews[id]).filter(Boolean)
-    const review = reviews.at(-1) ?? null
+    const reviewViews = reviews.map(reviewView)
     const analysisAttempt = attempts.find((item) => item.kind === ANALYSIS) ?? null
     const followups = collectTaskFollowups(state, task)
     const approval = findApproval(state, task)
+    const implementationReviewFact = task.implementationReview ?? null
+    const implementationRound = implementationReviewFact?.rounds?.at(-1) ?? null
+    const implementationReview = implementationReviewView(implementationReviewFact)
+    // 未验证项与执行自报、客观验证、审查结论分列；审查未完成时显式标注缺口。
+    const unverifiedItems = [...(implementationRound?.unverified ?? [])]
+    if (implementationReviewFact && ['review_pending', 'review_running'].includes(implementationReviewFact.status)) {
+      unverifiedItems.push({
+        code: 'review-pending',
+        message: '独立审查尚未完成，当前还没有验收级结论',
+        source: 'coordination',
+      })
+    }
     return {
       id: task.id,
       title: task.title,
@@ -1297,7 +1452,9 @@ export class CentralAgentService {
       readOnly: task.readOnly,
       status: task.status,
       workspace: task.workspace,
+      knowledge: task.knowledge ?? null,
       plan: task.plan ?? null,
+      currentAttemptId: task.currentAttemptId ?? null,
       approval: approval ? approvalView(approval) : null,
       activeApprovalId: task.activeApprovalId ?? null,
       baseline: task.baseline ?? null,
@@ -1319,17 +1476,14 @@ export class CentralAgentService {
           }
         : null,
       reports,
-      review: review
-        ? {
-            id: review.id,
-            attemptId: review.attemptId,
-            sessionId: review.sessionId,
-            verdict: review.verdict,
-            summary: review.summary,
-            blocking: review.blocking ?? [],
-            reviewedAt: review.reviewedAt,
-          }
-        : null,
+      reviews: reviewViews,
+      review: reviewViews.at(-1) ?? null,
+      // 票 14：分别展示执行自报、客观验证、独立审查结论与未验证项。
+      selfReport: implementationRound?.selfReport ?? null,
+      objectiveVerification: implementationRound?.objectiveVerification ?? null,
+      unverifiedItems,
+      implementationReview,
+      rework: implementationReview?.rework ?? null,
       decision: task.decision ?? null,
       attention: task.attention ?? null,
       // 票 13：停止代次、栅栏与三态核实结果（不自动回滚；影响只报告）。
@@ -1339,6 +1493,8 @@ export class CentralAgentService {
       followups: followups.messages,
       questions: followups.questions,
       pendingQuestions: followups.pendingQuestions,
+      // 票 17：最近一次恢复对未完成消息的判定（等待/需人工/已重投/已按证据推进）。
+      deliveryRecovery: deliveryRecoveryView(followups.messages, state.recovery?.latest ?? null),
       history: taskHistoryView(state, taskId),
     }
   }
@@ -1346,6 +1502,7 @@ export class CentralAgentService {
   #summaryView(task, state = null) {
     // 摘要视图只用任务上记录的最终结论，不复制报告正文或转录。
     const questionIds = Array.isArray(task.questionIds) ? task.questionIds : []
+    const messageIds = Array.isArray(task.messageIds) ? task.messageIds : []
     return {
       id: task.id,
       title: task.title,
@@ -1353,6 +1510,8 @@ export class CentralAgentService {
       intent: task.intent,
       workspacePath: task.workspace?.path ?? null,
       isGit: task.workspace?.isGit ?? null,
+      knowledgeStatus: task.knowledge?.status ?? null,
+      knowledgeGapCodes: (task.knowledge?.gaps ?? []).map((gap) => gap.code),
       planVersion: task.plan?.version ?? null,
       worktreePath: task.worktree?.path ?? null,
       worktreeBranch: task.worktree?.branch ?? null,
@@ -1362,8 +1521,19 @@ export class CentralAgentService {
       stopStatus: stopRecord(task)?.status ?? null,
       stopEpoch: currentStopEpoch(task),
       reviewVerdict: task.reviewVerdict ?? null,
+      reviewPhase: task.implementationReview ? 'implementation' : null,
+      reviewRound: task.implementationReview?.round ?? null,
+      implementationReviewStatus: task.implementationReview?.status ?? null,
+      reworkRound: task.implementationReview?.rework?.round ?? null,
       pendingQuestionCount: state
         ? questionIds.filter((id) => state.questions?.[id]?.status === 'pending').length
+        : 0,
+      // 票 17：恢复后仍等待或需人工的投递消息数量（侧栏提示用，不含正文）。
+      deliveryAttentionCount: state
+        ? messageIds.filter((id) => {
+            const outcome = state.messages?.[id]?.recovery?.outcome
+            return outcome === 'needs_attention' || outcome === 'waiting'
+          }).length
         : 0,
       updatedAt: task.updatedAt,
       createdAt: task.createdAt,
@@ -1371,10 +1541,35 @@ export class CentralAgentService {
   }
 }
 
+/**
+ * 任务视图里的投递恢复摘要：只列消息 id、判定与缺口说明，不含正文。
+ * @param {object[]} messages 任务补充消息视图（含 recovery 标注）
+ * @param {object | null} latestRun 最近一次恢复报告
+ */
+function deliveryRecoveryView(messages, latestRun) {
+  const needsAttention = messages
+    .filter((message) => message.recovery?.outcome === 'needs_attention')
+    .map((message) => ({ messageId: message.id, code: message.recovery.code, detail: message.recovery.detail }))
+  const waiting = messages
+    .filter((message) => message.recovery?.outcome === 'waiting')
+    .map((message) => ({ messageId: message.id, code: message.recovery.code, status: message.status }))
+  return {
+    lastRunId: latestRun?.id ?? null,
+    lastRunAt: latestRun?.finishedAt ?? null,
+    needsAttention,
+    waiting,
+  }
+}
+
 function attemptView(attempt) {
   return {
     id: attempt.id,
     kind: attempt.kind,
+    phase: attempt.phase ?? null,
+    reviewRound: attempt.reviewRound ?? null,
+    reworkRound: attempt.reworkRound ?? null,
+    forAttemptId: attempt.forAttemptId ?? null,
+    parentAttemptId: attempt.parentAttemptId ?? null,
     status: attempt.status,
     sessionId: attempt.sessionId,
     requestedSessionId: attempt.requestedSessionId,
@@ -1424,6 +1619,48 @@ function stopView(stop) {
   }
 }
 
+/** 实施审查/返工轮次视图：只暴露结论、轮次与引用，不复制完整报告正文。 */
+function implementationReviewView(fact) {
+  if (!fact) return null
+  return {
+    phase: fact.phase ?? 'implementation',
+    round: fact.round ?? 0,
+    maxReworks: fact.maxReworks ?? 1,
+    status: fact.status ?? null,
+    rework: fact.rework
+      ? {
+          round: fact.rework.round ?? null,
+          attemptId: fact.rework.attemptId ?? null,
+          sessionId: fact.rework.sessionId ?? null,
+          reviewId: fact.rework.reviewId ?? null,
+          maxRounds: fact.rework.maxRounds ?? 1,
+          issues: (fact.rework.issues ?? []).map((item) => ({ ...item })),
+          createdAt: fact.rework.createdAt ?? null,
+          dispatchedAt: fact.rework.dispatchedAt ?? null,
+        }
+      : null,
+    rounds: (fact.rounds ?? []).map((round) => ({
+      round: round.round,
+      executionAttemptId: round.executionAttemptId ?? null,
+      sessionId: round.sessionId ?? null,
+      reportedAt: round.reportedAt ?? null,
+      selfReportStatus: round.selfReport?.status ?? null,
+      selfReportSummary: round.selfReport?.summary ?? null,
+      changeCount: (round.selfReport?.changes ?? []).length,
+      objectiveStatus: round.objectiveVerification?.status ?? null,
+      diffFileCount: (round.objectiveVerification?.files ?? []).length,
+      unverifiedCount: (round.unverified ?? []).length,
+      reviewAttemptId: round.reviewAttemptId ?? null,
+      reviewId: round.reviewId ?? null,
+      verdict: round.verdict ?? null,
+      reviewSummary: round.reviewSummary ?? null,
+      blocking: (round.blocking ?? []).map((item) => ({ ...item })),
+      scopeExpansion: round.scopeExpansion === true,
+      reviewedAt: round.reviewedAt ?? null,
+    })),
+  }
+}
+
 function reportView(report) {
   return {
     id: report.id,
@@ -1432,6 +1669,23 @@ function reportView(report) {
     findings: report.findings ?? [],
     evidence: report.evidence ?? [],
     createdAt: report.createdAt,
+  }
+}
+
+function reviewView(review) {
+  return {
+    id: review.id,
+    phase: review.phase ?? 'analysis',
+    round: review.round ?? null,
+    forAttemptId: review.forAttemptId ?? null,
+    attemptId: review.attemptId,
+    sessionId: review.sessionId,
+    verdict: review.verdict,
+    summary: review.summary,
+    blocking: review.blocking ?? [],
+    scopeExpansion: review.scopeExpansion === true,
+    unverified: review.unverified ?? [],
+    reviewedAt: review.reviewedAt,
   }
 }
 

@@ -263,6 +263,7 @@ export function createHarness(
     git = null,
     worktreeRoot = null,
     userActionResolver = null,
+    knowledge = null,
   } = {},
 ) {
   const workspace = mkdtempSync(join(tmpdir(), `ca-${workspaceName}-`))
@@ -283,6 +284,7 @@ export function createHarness(
     worktreeRoot: worktreeRootDir,
     userActionResolver: userActionResolver ?? createUserActionResolver(),
     implementationSandboxMode: 'workspace-write',
+    knowledge,
   }
   const service = new CentralAgentService(deps)
   return {
@@ -291,11 +293,12 @@ export function createHarness(
     worktreeRoot: worktreeRootDir,
     ...deps,
     service,
-    makeService({ gateway: nextGateway = null, ids = null } = {}) {
+    makeService({ gateway: nextGateway = null, ids = null, knowledge: nextKnowledge = undefined } = {}) {
       return new CentralAgentService({
         ...deps,
         gateway: nextGateway ?? deps.gateway,
         ...(ids ? { ids } : {}),
+        ...(nextKnowledge !== undefined ? { knowledge: nextKnowledge } : {}),
       })
     },
   }
@@ -351,6 +354,34 @@ export function reviewVerdictText(overrides = {}) {
     ...overrides,
   }
   return ['审查完成。', '```json', JSON.stringify(verdict), '```'].join('\n')
+}
+
+/** 实施会话应输出的结构化实施报告（执行自报，不是验收证据）。 */
+export function implementationReportText(overrides = {}) {
+  const report = {
+    kind: 'implementation',
+    summary: '调整了入口装配并补充配置校验。',
+    changes: [{ path: 'src/index.js', note: '调整入口装配' }],
+    verification: [{ command: 'node --test tests/index.test.mjs', result: 'passed' }],
+    unverified: ['未在真实宿主环境验证'],
+    ...overrides,
+  }
+  return ['实施完成。', '```json', JSON.stringify(report), '```', '以上是实施结果。'].join('\n')
+}
+
+/**
+ * 把任务推进到 `implementing`（审查通过 → 批准 → 显式开始修改）。
+ * 返回 { h, task, implAttempt, implSession }。
+ */
+export async function driveToImplemented(h, { actionId = 'impl-action-1', planVersion = 'plan-1', scopeSummary = '只调整 src/index.js 的入口装配' } = {}) {
+  const reviewed = await driveToReviewed(h)
+  h.userActionResolver.register(actionId, { taskId: reviewed.id })
+  const approved = await h.service.approvePlan(reviewed.id, { planVersion, scopeSummary, actionId })
+  if (approved.outcome !== 'approved') throw new Error(`批准失败：${approved.outcome}`)
+  const started = await h.service.startImplementation(reviewed.id, { planVersion })
+  if (started.outcome !== 'implementation_started') throw new Error(`进入实施失败：${started.outcome}`)
+  const implAttempt = started.task.attempts.find((attempt) => attempt.kind === 'implementation')
+  return { h, task: started.task, implAttempt, implSession: started.task.implementation.sessionId }
 }
 
 /**

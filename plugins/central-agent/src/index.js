@@ -7,9 +7,11 @@
  *
  * 本包已实现「指定工作区 → 只读分析 → 独立只读审查 → 用户接受」、「向原任务可靠补充
  * 要求/回答问题」、「方案批准 → 显式开始修改 → 确认基线、创建/复用 worktree → 受限实施
- * 会话」、「换中枢会话 → 恢复包 + 通知分级」与「停止任务 → 禁止新派发 → 取消/处置残留 →
- * 三态核实 → 显式恢复」五个切片。独立审查返工（14）、验收/集成（15）、清理（16）、
- * 投递恢复（17）、崩溃对账（18）、跨工作区（19/20）属后续票据，未实现。
+ * 会话 → 实施结果独立只读审查 → 原批准范围内自动返工一轮并复审」、「换中枢会话 →
+ * 恢复包 + 通知分级」、「输入投递中断后的恢复对账（重启时自动跑一次）」、
+ * 「按 Wiki 索引提供最小背景包」与「停止任务 → 禁止新派发 → 取消/处置残留 → 三态核实 →
+ * 显式恢复」八个切片。验收/集成（15）、清理（16）、崩溃对账（18）、跨工作区（19/20）
+ * 属后续票据，未实现。
  */
 import { join } from 'node:path'
 import { createTaskStore } from './task-store.js'
@@ -18,6 +20,8 @@ import { systemClock } from './clock.js'
 import { createIdFactory } from './ids.js'
 import { registerRoutes } from './routes.js'
 import { createGitWorktreePort } from './worktree.js'
+import { createFileKnowledgeSource } from './knowledge-source.js'
+import { buildKnowledgeContext, DEFAULT_KNOWLEDGE_LIMITS } from './context-pack.js'
 import {
   createHostGateway,
   missingHostServices,
@@ -31,6 +35,8 @@ export { CentralAgentService }
 export { createTaskStore }
 export { registerRoutes }
 export { createGitWorktreePort }
+export { createFileKnowledgeSource }
+export { buildKnowledgeContext, DEFAULT_KNOWLEDGE_LIMITS }
 export { buildRecoveryPackage, RECOVERY_VERSION } from './recovery.js'
 export { StopCoordinator } from './stop-service.js'
 export {
@@ -61,6 +67,29 @@ const DEFAULT_UNAVAILABLE = '中枢服务未配置（缺少任务存储或会话
 const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
 /**
+ * 解析知识接入配置（票 21）：`config.knowledge` 可直接给 `source`，
+ * 也可给 `root` 由本函数创建只读文件知识源。未配置/无根时返回 null（服务降级）。
+ * @param {object} config
+ */
+export function resolveKnowledgeConfig(config = {}) {
+  const raw = config.knowledge
+  if (!raw || typeof raw !== 'object') return null
+  if (raw.source && typeof raw.source === 'object') {
+    return { source: raw.source, topic: raw.topic ?? null, limits: raw.limits ?? null }
+  }
+  if (!nonEmptyString(raw.root)) return null
+  const source = createFileKnowledgeSource({
+    root: raw.root.trim(),
+    ...(raw.policyPaths !== undefined ? { policyPaths: raw.policyPaths } : {}),
+    ...(raw.masterIndexPath !== undefined ? { masterIndexPath: raw.masterIndexPath } : {}),
+    ...(raw.topicIndexPattern !== undefined ? { topicIndexPattern: raw.topicIndexPattern } : {}),
+    ...(raw.articleRoot !== undefined ? { articleRoot: raw.articleRoot } : {}),
+    ...(raw.clock !== undefined ? { clock: raw.clock } : {}),
+  })
+  return { source, topic: raw.topic ?? null, limits: raw.limits ?? null }
+}
+
+/**
  * 用显式注入的依赖组装服务（测试/宿主显式注入）。
  * 缺少 gateway 或 store 时返回 null（路由返回 503）。
  * @param {object} config
@@ -74,7 +103,7 @@ export function createService(config = {}) {
     config.store ??
     (nonEmptyString(config.dataDir) ? createTaskStore({ dir: config.dataDir }) : null)
   if (!gateway || !store) return null
-  return new CentralAgentService({
+  const service = new CentralAgentService({
     store,
     gateway,
     clock: deps.clock ?? config.clock ?? systemClock,
@@ -85,7 +114,11 @@ export function createService(config = {}) {
     userActionResolver: deps.userActionResolver ?? config.userActionResolver ?? null,
     implementationSandboxMode: deps.implementationSandboxMode ?? config.implementationSandboxMode ?? null,
     notificationMergeWindowMs: deps.notificationMergeWindowMs ?? config.notificationMergeWindowMs ?? undefined,
+    knowledge: deps.knowledge ?? resolveKnowledgeConfig(config),
   })
+  // 票 17：启动后异步执行一次投递恢复；失败不阻塞插件加载，也不影响对外可用。
+  void service.recoverDeliveries().catch(() => {})
+  return service
 }
 
 /**
@@ -132,7 +165,11 @@ export function createHostService(host, config = {}) {
       userActionResolver: config.userActionResolver ?? null,
       implementationSandboxMode: config.implementationSandboxMode ?? null,
       notificationMergeWindowMs: config.notificationMergeWindowMs ?? undefined,
+      knowledge: resolveKnowledgeConfig(config),
     })
+    // 票 17：用真实 Host 服务组装后先做一次投递恢复（与创建会话等动作不并发冲突：
+    // 恢复完成前不会自动开启新的派发，新派发由调用方显式触发）。
+    void service.recoverDeliveries().catch(() => {})
     return { gateway, service, dataDir }
   } catch (error) {
     gateway.dispose()

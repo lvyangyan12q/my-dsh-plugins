@@ -21,9 +21,23 @@ export const ROUTES = [
   { name: 'stop', method: 'POST', path: '/api/central-agent/stop' },
   { name: 'stop-verify', method: 'POST', path: '/api/central-agent/stop-verify' },
   { name: 'resume', method: 'POST', path: '/api/central-agent/resume' },
+  // 票 17：投递恢复报告与显式恢复（重启后由插件自动跑一次，这里也可手动触发）。
+  // 注意与票 11 的换会话恢复包（`/recovery`）区分：这里是消息投递对账。
+  { name: 'delivery-recovery', method: 'GET', path: '/api/central-agent/delivery-recovery' },
+  { name: 'delivery-recover', method: 'POST', path: '/api/central-agent/delivery-recover' },
 ]
 
-const POST_ROUTES = new Set(['submit', 'accept', 'follow-up', 'approve', 'implement', 'stop', 'stop-verify', 'resume'])
+const POST_ROUTES = new Set([
+  'submit',
+  'accept',
+  'follow-up',
+  'approve',
+  'implement',
+  'stop',
+  'stop-verify',
+  'resume',
+  'delivery-recover',
+])
 const DEFAULT_UNAVAILABLE = '中枢服务未配置（缺少任务存储或会话网关）'
 
 const json = (status, body) => Response.json(body, { status })
@@ -80,10 +94,12 @@ export async function handleRoute(name, service, request, unavailableReason = nu
   if (!service) return serviceUnavailable(unavailableReason)
   try {
     if (POST_ROUTES.has(name)) {
-      if (!isJsonRequest(request)) {
+      // `delivery-recover` 是无需参数的动作端点：允许空 body；其余 POST 必须 JSON。
+      const bodyOptional = name === 'delivery-recover'
+      if (!isJsonRequest(request) && !bodyOptional) {
         return json(415, { code: 'unsupported-media-type', message: '只接受 application/json' })
       }
-      const body = await readJson(request)
+      const body = isJsonRequest(request) ? await readJson(request) : {}
       switch (name) {
         case 'submit': {
           const result = await service.submit({
@@ -93,6 +109,7 @@ export async function handleRoute(name, service, request, unavailableReason = nu
             title: body.title,
             taskId: body.taskId,
             intent: body.intent,
+            topic: body.topic,
           })
           return json(200, result)
         }
@@ -144,6 +161,9 @@ export async function handleRoute(name, service, request, unavailableReason = nu
           const result = await service.resumeTask(requireTaskId(body), { by: body.by, note: body.note })
           return json(200, result)
         }
+        case 'delivery-recover': {
+          return json(200, { report: await service.recoverDeliveries() })
+        }
         default:
           return json(404, { code: 'unknown-route' })
       }
@@ -178,6 +198,8 @@ export async function handleRoute(name, service, request, unavailableReason = nu
         }
         return json(200, await service.getFollowups(taskId.trim()))
       }
+      case 'delivery-recovery':
+        return json(200, { report: await service.getRecoveryReport() })
       default:
         return json(404, { code: 'unknown-route' })
     }

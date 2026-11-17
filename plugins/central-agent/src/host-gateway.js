@@ -188,9 +188,76 @@ export class HostSessionGateway {
     }
   }
 
+  /**
+   * 只读核查一条投递在宿主会话日志中的证据（票 17 恢复用）。
+   *
+   * 只读取权威持久化记录，不调用模型、不重放命令：
+   * - `sessionAlive`：宿主是否仍有该会话；
+   * - `requestPresent` / `userMessageSeen`：会话日志里是否有该 `requestId` 的 user/message；
+   * - `turnCompleted`：该请求之后是否有 turn/end；
+   * - `assistantText`：最后一条 assistant 文本（恢复流程据此解析 `followup-ack`）。
+   *
+   * 返回 `null` 表示无法核查（缺少持久化服务、读取接口不可用）；调用方必须按
+   * 「无法判定」处理，不得据此重投。
+   * @param {{ sessionId: string, requestId: string }} request
+   * @returns {Promise<object | null>}
+   */
+  async inspectDelivery({ sessionId, requestId } = {}) {
+    this.#assertAlive()
+    if (!nonEmptyString(sessionId) || !nonEmptyString(requestId)) return null
+    const persistence = this.sessionPersistence
+    if (!persistence || typeof persistence.stat !== 'function') return null
+    // 没有只读会话日志能力时不能把「读不到」当成「没投递」，必须返回无法核查。
+    if (typeof persistence.open !== 'function') return null
+    let stored
+    try {
+      stored = await persistence.stat(sessionId)
+    } catch {
+      return null
+    }
+    if (!stored) {
+      return {
+        sessionAlive: false,
+        requestPresent: false,
+        userMessageSeen: false,
+        turnCompleted: false,
+        assistantText: '',
+        basis: { source: 'session-log', reason: 'session-missing' },
+      }
+    }
+    let events
+    try {
+      if (typeof persistence.flush === 'function') await persistence.flush()
+      events = await this.#readEvents(sessionId)
+    } catch {
+      return null
+    }
+    let requestIndex = -1
+    for (let index = 0; index < events.length; index += 1) {
+      const event = events[index]
+      if (event?.type === 'user/message' && event.data?.source?.rpcId === requestId) requestIndex = index
+    }
+    let turnCompleted = false
+    if (requestIndex >= 0) {
+      for (let index = requestIndex + 1; index < events.length; index += 1) {
+        if (events[index]?.type === 'turn/end') {
+          turnCompleted = true
+          break
+        }
+      }
+    }
+    return {
+      sessionAlive: true,
+      requestPresent: requestIndex >= 0,
+      userMessageSeen: requestIndex >= 0,
+      turnCompleted,
+      assistantText: lastAssistantText(events),
+      basis: { source: 'session-log', events: events.length, requestIndex },
+    }
+  }
+
   /** 等待所有在途的回合结束处理（测试用；正常路径由事件驱动）。 */
-  async whenIdle() {
-    while (this.inflight.size > 0) {
+  async whenIdle() {    while (this.inflight.size > 0) {
       await Promise.allSettled([...this.inflight])
     }
   }
