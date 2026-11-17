@@ -80,6 +80,7 @@ export class ImplementationReviewCoordinator {
    * @param {object | null} [options.git] git 端口；有 `summarizeChanges` 时读取实际差异
    * @param {string} [options.reviewSandboxMode] 审查会话 sandbox（固定 read-only）
    * @param {number} [options.maxReworks] 原批准范围内自动返工轮数上限（首版 1）
+   * @param {Function | null} [options.notify] 关键事件通知端口（票 11）：(stateDraft, event) => void
    */
   constructor({
     store,
@@ -89,6 +90,7 @@ export class ImplementationReviewCoordinator {
     git = null,
     reviewSandboxMode = IMPLEMENTATION_REVIEW_SANDBOX_MODE,
     maxReworks = MAX_AUTOMATIC_REWORKS,
+    notify = null,
   } = {}) {
     if (!store) throw new Error('ImplementationReviewCoordinator 需要任务存储（store）')
     if (!gateway) throw new Error('ImplementationReviewCoordinator 需要会话网关（gateway）')
@@ -97,6 +99,7 @@ export class ImplementationReviewCoordinator {
     this.clock = clock
     this.ids = ids
     this.git = git
+    this.notify = typeof notify === 'function' ? notify : null
     this.reviewSandboxMode = nonEmptyString(reviewSandboxMode) ? reviewSandboxMode.trim() : READ_ONLY
     const parsedMax = Number(maxReworks)
     this.maxReworks = Number.isInteger(parsedMax) && parsedMax >= 0 ? parsedMax : MAX_AUTOMATIC_REWORKS
@@ -277,7 +280,6 @@ export class ImplementationReviewCoordinator {
         message: parsed.message,
       })
     }
-
     const verdict = parsed.verdict
     const round = roundRecord.round
     const decision = decideImplementationReviewOutcome({ verdict, round, maxReworks: this.maxReworks })
@@ -324,6 +326,15 @@ export class ImplementationReviewCoordinator {
       if (decision.action === 'passed') {
         target.status = 'reviewed'
         current.status = 'reviewed'
+        this.#notifyEvent(draft, {
+          taskId: attempt.taskId,
+          attemptId: attempt.id,
+          type: 'delivery',
+          kind: 'implementation-review-passed',
+          title: target.title,
+          detail: verdict.summary,
+          at,
+        })
         return
       }
       if (decision.action === 'rework') {
@@ -340,6 +351,15 @@ export class ImplementationReviewCoordinator {
         details: { reviewId, round, blocking: verdict.blocking },
       }
       current.status = 'needs_attention'
+      this.#notifyEvent(draft, {
+        taskId: attempt.taskId,
+        attemptId: attempt.id,
+        type: 'decision',
+        kind: attention.code,
+        title: target.title,
+        detail: attention.message,
+        at,
+      })
     })
 
     if (decision.action === 'needs_attention') {
@@ -720,8 +740,27 @@ export class ImplementationReviewCoordinator {
       task.attention = { code, message, askedAt: at }
       if (task.implementationReview) task.implementationReview.status = 'needs_attention'
       task.updatedAt = at
+      this.#notifyEvent(draft, {
+        taskId,
+        attemptId,
+        type: 'failure',
+        kind: code,
+        title: task.title,
+        detail: message,
+        at,
+      })
     })
     return { outcome: 'attention_required', taskId, error: { code, message } }
+  }
+
+  /** 关键事件写入持久通知（票 11）；端口未注入时静默跳过，不影响本票行为。 */
+  #notifyEvent(draft, event) {
+    if (!this.notify) return
+    try {
+      this.notify(draft, event)
+    } catch {
+      // 通知是旁路事实：失败不回滚审查/返工业务状态。
+    }
   }
 
   async #markAttempt(attemptId, status, at = null) {

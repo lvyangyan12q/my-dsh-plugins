@@ -11,6 +11,8 @@ export const ROUTES = [
   { name: 'submit', method: 'POST', path: '/api/central-agent/tasks' },
   { name: 'tasks', method: 'GET', path: '/api/central-agent/tasks' },
   { name: 'task', method: 'GET', path: '/api/central-agent/task' },
+  { name: 'recovery', method: 'GET', path: '/api/central-agent/recovery' },
+  { name: 'notifications', method: 'GET', path: '/api/central-agent/notifications' },
   { name: 'accept', method: 'POST', path: '/api/central-agent/accept' },
   { name: 'follow-up', method: 'POST', path: '/api/central-agent/follow-up' },
   { name: 'follow-ups', method: 'GET', path: '/api/central-agent/follow-ups' },
@@ -140,6 +142,15 @@ export async function handleRoute(name, service, request, unavailableReason = nu
         const task = await service.getTask(taskId.trim())
         if (!task) throw new NotFoundError('task-not-found', `未知任务：${taskId.trim()}`)
         return json(200, { task })
+      }
+      case 'recovery':
+        return json(200, { recovery: await service.recoveryPackage() })
+      case 'notifications': {
+        const filter = {}
+        if (params.has('taskId')) filter.taskId = params.get('taskId')
+        if (params.has('type')) filter.type = params.get('type')
+        if (params.has('status')) filter.status = params.get('status')
+        return json(200, { notifications: await service.listNotifications(filter) })
       }
       case 'follow-ups': {
         const taskId = params.get('taskId')

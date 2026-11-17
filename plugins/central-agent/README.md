@@ -1,17 +1,20 @@
 # 中枢 Agent v0.1（Host 侧协调层）
 
-`dsh-central-agent` 是中枢 Agent v0.1 的 Host 侧协调层。已实现四个垂直切片：
+`dsh-central-agent` 是中枢 Agent v0.1 的 Host 侧协调层。已实现五个垂直切片：
 
 - **票 09（只读分析）**：用户提交「工作区 + 分析需求」→ 中枢创建独立执行会话（显式 read-only）→ 执行只读分析 → 回报结构化摘要与证据引用 → 派发**执行会话之外的独立只读审查会话** → 记录审查结论 `passed` / `blocked` → 用户接受后任务完成。
 - **票 10（向原任务可靠补充要求）**：执行过程中用户可以对**原任务**补充约束、纠正方向或回答执行会话提出的问题。补充投递到原任务绑定的执行会话（不新建任务、不换工作区），消息状态按证据分级显示 `saved → admitted → seen → processed`；同一 `messageId` 重复提交不产生第二条业务命令；旧尝试/重复报告只进历史，不覆盖当前状态。
 - **票 12（批准方案 → 按需进入 worktree）**：用户对具体方案版本批准后任务进入 `approved`（**此阶段不创建 worktree**）；只有显式「开始修改」动作才确认仓库身份/分支/基线提交/未提交修改处理方式，创建或复用任务 worktree 与分支，并切换到受限实施会话（`workspace-write`）；脏基线不自动 stash/提交/复制，非 Git 工作区拒绝进入实施。
 - **票 14（实施结果独立审查 + 一轮自动返工）**：实施尝试结束后，中枢记录**执行自报**、由协调层读取**实际差异**与未验证项，派发执行会话之外的**只读审查会话**；审查 `passed` 才进入 `reviewed`，`blocked` 且在原批准范围内自动把问题交回**原实施会话**返工一轮并复审；第二轮仍阻断或审查要求扩大范围 → `needs_attention`，等待用户决定。审查尝试上的写/提交动作被拒绝，审查报告声称有写入即判边界违例。
+- **票 11（换会话恢复）**：新中枢会话可请求**恢复包**（活跃任务索引、每任务阶段与工作区、待决策项、批准引用、未交付结果摘要、最近失败/停止状态、待处理通知、记录缺口），只来自持久任务记录，不复制聊天/日志/报告正文；关键事件（待决策 / 失败 / 停止 / 交付）生成可恢复、可去重的通知记录，普通进度只落任务记录。
 
 本包是纯 ESM JavaScript，**无构建步骤**，测试只依赖 Node 内置 `node --test`，不需要 `pnpm install`。
 
 ## 当前边界（重要）
 
-- 实现「分析闭环 + 补充要求通道 + 方案批准/进入实施 + 实施结果独立审查/一轮返工」。**不实现停止（13）、验收/串行集成（15）、worktree 清理（16）、投递崩溃恢复（17）、实施恢复（18）、跨工作区（19/20）**。
+- 实现「分析闭环 + 补充要求通道 + 方案批准/进入实施 + 实施结果独立审查/一轮返工 + 换会话恢复」。**不实现停止（13）、验收/串行集成（15）、worktree 清理（16）、投递崩溃恢复（17）、崩溃对账与副作用核查（18）、跨工作区（19/20）**。
+- 换会话恢复只给**索引与摘要**，不做崩溃后的对账与副作用核查（票 18）：`capabilities.crashReconciliation=false`。记录缺失/不一致只写进恢复包 `gaps`，不由模型猜测补齐；`state.json` 版本不符时恢复请求显式失败（500 `store/bad-version`），不返回空包。
+- 通知只生成**持久化记录**，尚未实现通知投递/确认（ack）与真实唤醒宿主模型；待处理通知会保留到后续票据处理，不能把“有通知记录”当成“用户已收到”。
 - 代码任务审查通过后**不能直接验收完成**：`acceptResult` 对存在 worktree 的任务返回 409 `integration-required`，验收后续的集成批准与集成验证属票 15。
 - 原批准范围内自动返工**只有一轮**（`maxReworks=1`）；第二轮仍 blocked 或审查声明需要扩大范围/新增工作区时只转 `needs_attention`，不自动继续派发。
 - 批准后**不会**自动创建 worktree；worktree 只在 `startImplementation` 通过全部校验后创建或复用。失败时不会把未确认的 worktree 写成「已创建」。
@@ -42,8 +45,9 @@
    - 真实 DSH 服务：`sessionController` + `workspaceRegistry` + `sessionPersistence` 组成 `HostSessionGateway`。
 3. 实施相关依赖：`git`（缺省 `createGitWorktreePort()`，真实 `git worktree add`；票 14 另用其只读 `summarizeChanges` 读取实际差异）、`worktreeRoot`（缺省 `<dataDir>/worktrees`）、`userActionResolver`（**无默认值；未注入则批准一律 403**）、`implementationSandboxMode`（缺省 `workspace-write`）。
 4. 补充通道事件：`HostSessionGateway` 订阅宿主 `session/event`，把 `user/message`（带 `source.rpcId`）上报给服务层的 `onSessionEvent`，用作消息 `seen` 证据；测试可直接调用该方法注入事件。
-5. 数据目录：`config.dataDir` > `<profileContext.dir>/central-agent`；不写被分析工作区。
-6. 缺少宿主服务时插件仍加载，路由返回 503 并说明缺哪些服务。
+5. 通知合并窗口：`notificationMergeWindowMs`（缺省 15 分钟，见 `src/notifications.js`）。
+6. 数据目录：`config.dataDir` > `<profileContext.dir>/central-agent`；不写被分析工作区。
+7. 缺少宿主服务时插件仍加载，路由返回 503 并说明缺哪些服务。
 
 ## 对外 API
 
@@ -54,6 +58,7 @@ new CentralAgentService({
   store, gateway, clock, ids, inspector, reviewScheduler, // 票 09
   git, worktreeRoot, userActionResolver, implementationSandboxMode, implementationService, // 票 12
   implementationReviewService, // 票 14（可注入替代实现）
+  notificationMergeWindowMs, // 票 11（缺省 15 分钟）
 })
 ```
 
@@ -72,6 +77,8 @@ new CentralAgentService({
 | `approvePlan(taskId, { planVersion, scopeSummary, workspaces?, actionId })` | 记录方案批准：绑定任务、计划版本、工作区集合、范围摘要与可信用户动作来源；任务进入 `approved`，**不创建 worktree**。 |
 | `startImplementation(taskId, { planVersion?, workspace?, scopeSummary?, baselinePolicy?, handoffReason? })` | 显式「开始修改」：校验批准 → 确认基线 → 创建/复用 worktree → 切到受限实施会话并记录交接。`baselinePolicy` 为 `head-only`（保留原工作区未提交修改、以 HEAD 为基线）或 `cancel`。`outcome` 可为 `implementation_started` / `baseline_confirmation_required` / `implementation_cancelled` / `attention_required`。 |
 | `assertAction(attemptIdOrSessionId, action)` | 动作边界校验：只读尝试上的实施类动作抛 403 `read-only-violation`；实施尝试（`workspace-write`）允许写入。 |
+| `recoveryPackage()` | 换会话恢复包：只从持久记录生成活跃任务索引、阶段/工作区、待决策项、批准引用、未交付结果摘要、最近失败/停止状态、待处理通知与缺口；不复制聊天/日志/报告正文。见下文「换会话恢复与通知」。 |
+| `listNotifications({ taskId?, type?, status? })` | 读取通知记录；默认 `status:'pending'`，`type` 为 `decision`/`failure`/`delivery`/`stop`，`status` 支持 `pending`/`acknowledged`/`all`。 |
 
 ### HTTP 路由（`src/routes.js`）
 
@@ -82,6 +89,8 @@ new CentralAgentService({
 | `POST /api/central-agent/tasks` | 提交指令，body：`workspace` / `workspaces` / `description` / `taskId`；返回 `{ outcome, task }`。歧义时 `outcome=clarification_required`。 |
 | `GET /api/central-agent/tasks` | 任务侧栏摘要 `{ tasks: [...] }`。 |
 | `GET /api/central-agent/task?taskId=...` | 任务详情 `{ task }`；未知 404。 |
+| `GET /api/central-agent/recovery` | 换会话恢复包 `{ recovery }`（见下文）；存储版本不符时 500 `store/bad-version`。 |
+| `GET /api/central-agent/notifications?taskId=&type=&status=` | 通知记录 `{ notifications }`；默认 `status=pending`；`type` 非法 400 `notification-type-invalid`。 |
 | `POST /api/central-agent/accept` | 验收，body：`{ taskId, by?, note? }`；未审查通过 409。 |
 | `POST /api/central-agent/follow-up` | 补充要求/回答，body：`{ taskId, content, messageId?, kind?, questionId? }`；返回 `{ outcome, message, task }`。 |
 | `GET /api/central-agent/follow-ups?taskId=...` | 补充消息与问题 `{ messages, questions, pendingQuestions }`；未知任务 404。 |
@@ -94,7 +103,7 @@ new CentralAgentService({
 
 ## 任务事实与状态
 
-数据落盘为 `<dataDir>/state.json`（版本化单文件，tmp + rename 原子替换，写入串行化），逻辑表：`tasks` / `attempts` / `messages` / `reports` / `reviews` / `questions` / `history` / `approvals`。
+数据落盘为 `<dataDir>/state.json`（版本化单文件，tmp + rename 原子替换，写入串行化），逻辑表：`tasks` / `attempts` / `messages` / `reports` / `reviews` / `questions` / `history` / `approvals` / `notifications`。新增 `notifications` 表对旧 `state.json` 向后兼容（缺表按空表加载，`STORE_VERSION` 不变）。
 
 兼容性：`STORE_VERSION` 仍为 1；`questions` / `history` / `approvals` 都是**追加表**，读取旧 `state.json` 时缺表即补空表，不需要迁移，旧实现也不会因多出的表报错。补充消息记录另带 `version` 字段（`MESSAGE_RECORD_VERSION = 1`），只有带该版本号的记录参与补充通道状态机；票 09 的旧出站消息（`status:'accepted'`）不受影响。
 
@@ -284,6 +293,7 @@ saved（已持久化）──宿主接纳──▶ admitted（已投递/入队�
 - 第二轮仍 `blocked`、或首轮审查即要求 `scopeExpansion`：任务转 `needs_attention`，`attention.code` 为 `rework-exhausted` / `review-scope-expansion-required`，不再自动派发，等待用户决定。
 - 完整转录不进入中枢：自报只保存摘要、改动路径、验证引用与声明；实际差异只保存文件清单与摘要；审查只保存结论、阻断项与证据引用。
 - 并发/重复的审查结论只处理一次（原子认领）；旧尝试的迟到审查结论只入 `history`，不改变当前状态。
+- 关键事件接入票 11 通知：实施审查通过 → `delivery`（`implementation-review-passed`）；返工用尽/需扩权 → `decision`（`rework-exhausted` / `review-scope-expansion-required`）；审查写入违例与派发失败 → `failure`；同任务同类型在合并窗口内合并。
 
 ### 审查不得修改实现代码
 
@@ -316,6 +326,57 @@ saved（已持久化）──宿主接纳──▶ admitted（已投递/入队�
 7. **批准来源**：批准只认宿主记录的用户动作（注入 `userActionResolver`）；提示词、聊天摘要与模型输出不是许可。
 8. **提示词**：只说明任务、批准范围与输出格式，不作为权限边界。
 
+## 换会话恢复与通知（票 11）
+
+### 恢复包（`recoveryPackage()` / `GET /api/central-agent/recovery`）
+
+恢复包只从持久任务记录（`state.json`）生成，不读取也不依赖旧会话聊天摘要。返回 `{ recovery }`：
+
+| 字段 | 内容 |
+| --- | --- |
+| `kind` / `version` / `generatedAt` | `hub-recovery` / `1` / 生成时间 |
+| `capabilities` | `{ stop:false, crashReconciliation:false, knowledgeContext:false }`：未实现能力如实标注 |
+| `tasks[]` | 活跃任务索引（状态非 `completed`），按 `updatedAt` 倒序，默认最多 50 条。每项：`taskId`、`title`、`status`、`phase`（`clarification`/`analysis`/`review`/`decision`/`approved`/`implementation`/`attention`/`unknown`；`question_pending` 归入 `analysis`）、`workspacePath`、`planVersion`、`activeApprovalId`、`currentAttempt`（`attemptId`/`kind`/`status`/`sessionId` 绑定）、`worktree`、`latestResult`（`reportId`/`summary`/计数/审查结论）、`attentionCode`、`integrity` |
+| `pendingDecisions[]` | 待用户决策项：`kind` 为 `clarification` / `acceptance`（若存在方案，`kinds` 同时含 `plan-approval`）/ `question-answer`（含 `questions[]`：问题 ID、文本、选项）/ `implementation-start` / `review-rework` / `needs-attention`；含 `actions`、`ask`、`askedAt`、`attempt.available` |
+| `approvals[]` | 批准引用：`approvalId`、`planVersion`、`workspaces`、`scopeSummary`、`grantedAt`、`grantedBy`、`status`（`active`/`expired`/`missing`） |
+| `undeliveredResults[]` | 未交付结果摘要：`reportId`、`summary`（≤280 字）、`findingsCount`/`evidenceCount`、`planVersion`、`reviewVerdict`；不含 findings/evidence 正文 |
+| `recentFailures[]` | 最近失败（≤5）：`attemptId`、`attemptKind`、`status`、`code`、`message`（≤240 字）、`at` |
+| `recentStops[]` | 最近停止状态：读取 `task.stop`（停止属票 13，未实现，**当前恒为空**） |
+| `notifications[]` | 待处理关键事件通知（≤20）：`id`、`dedupeKey`、`type`、`kind`、`count`、`detail`、`attemptAvailable` |
+| `gaps[]` | 记录缺口（见下表）；不猜测补齐、不静默丢弃 |
+| `summary` | 各列表计数，含 `omittedTaskCount` / `omittedNotifications` |
+
+**不包含**：完整对话、工具日志、报告正文（findings/evidence）、任务描述正文、知识正文。单任务详情仍通过既有查询接口按需展开（`getTask` / `GET /task?taskId=` 返回描述、报告、审查与尝试细节）。
+
+缺口 `code`：
+
+| code | 触发 | 行为 |
+| --- | --- | --- |
+| `task-status-unknown` | 任务状态不在已实现状态机内 | 保留索引，`phase=unknown`，不猜阶段 |
+| `current-attempt-missing` | `currentAttemptId` 指向不存在的尝试 | `currentAttempt=null`，不伪造会话绑定 |
+| `attempt-missing` | 任务引用的尝试记录缺失（含通知中的尝试） | 在 `attemptAvailable`/`gaps` 标出 |
+| `report-missing` / `plan-report-missing` | 任务/方案引用的报告缺失 | 不给结果摘要，不推测 |
+| `review-missing` | 任务引用的审查记录缺失 | 不推断审查结论 |
+| `question-missing` | 任务引用的执行会话问题记录缺失 | 不猜测问题内容；待决策项提示记录缺失 |
+| `approval-missing` / `approval-plan-version-mismatch` | 生效批准记录缺失 / 版本与当前方案不一致 | 标 `missing` / `expired`，需重新批准 |
+| `workspace-missing` | 非澄清任务缺少工作区记录 | 不猜测目标路径 |
+| `orphan-notification` / `orphan-approval` / `orphan-report` / `orphan-attempt` / `orphan-review` / `orphan-question` | 记录引用的任务已被删除 | 记录保留并在 `gaps` 列出，不当作可操作任务 |
+
+`state.json` 版本不符时无法加载：恢复路由返回 500 `store/bad-version`，不返回空恢复包。
+
+### 通知规则
+
+- **关键事件才生成通知记录**：`type` 为 `decision`（需要用户决策：`clarification-required`、`review-blocked`、`question-asked`）、`failure`（执行/实施准入/补充投递失败，`kind`=错误码，如 `execution-not-completed`、`worktree-create-failed`、`followup-delivery-failed`）、`delivery`（`report-recorded`、`review-passed`、`result-accepted`）、`stop`（停止结果，票 13 未实现，当前无生产者）。
+- **普通进度只落记录**：`dispatching`、`analysis_running`、`question_pending`（提问本身产生 `decision` 通知，但普通回合不产生）、`review_pending/review_running`、`implementing` 不产生通知，也不唤醒中枢。
+- **去重键** `taskId:type`：同一任务同一事件类型在合并窗口（默认 **15 分钟**，`notificationMergeWindowMs` 可配置）内合并为一条，计数累加并保留最新 `kind`/`detail`/`lastAt`；超出窗口新建记录。重复/高频事件不会逐条唤醒中枢模型。
+- 通知持久化在 `state.notifications`，重启后仍可 `listNotifications()` / `GET /notifications` 读取（默认 `pending`）。
+
+### 恢复后继续操作
+
+- 恢复包只给 `taskId` 作为续作入口：补充澄清信息（带 `taskId` 重新 `submit`）、补充要求/回答问题（`addFollowup`）、批准方案、开始实施、验收、查询都作用于**原任务**。
+- 分析 → 审查 → 实施尝试全部挂在原任务的 `attemptIds` 上；`startImplementation` 的 `handoff.from.attemptId` 仍是原分析尝试，**不产生影子任务**。
+- 待回答的执行会话问题带 `questionId`；换会话后用 `addFollowup({ kind:'answer', questionId, content })` 回复原尝试绑定会话。`recovery.test.mjs` 验证问题记录、决策通知与恢复后回答。
+
 ## 如何测试
 
 ```powershell
@@ -326,7 +387,8 @@ node --test "tests/*.test.mjs"
 - 只依赖 Node 内置测试运行器（在 Node v24.22.1 上通过），无任何第三方依赖，无需 `pnpm install`。
 - 测试使用临时目录与 fake 网关/Host/git/用户动作来源，不接触真实 profile、会话存储或工作区之外的数据。
 - `worktree.test.mjs` 在**临时 git 仓库**上验证真实 `git worktree add` / 复用 / 脏文件识别 / `summarizeChanges` 实际差异读取；环境没有 git 时该文件整体 skip。**不会操作本仓库或其他真实 worktree。**
-- 覆盖接缝：`CentralAgentService`（提交/补充/回报/审查/验收/批准/进入实施/实施审查与返工）、批准校验纯函数、HTTP 路由映射、`HostSessionGateway` 端口映射与 `turn/end`/`user/message` 回报、真实 git worktree 端口、插件包形态。
+- 覆盖接缝：`CentralAgentService`（提交/补充/回报/审查/验收/批准/进入实施/实施审查与返工/恢复包/通知）、批准校验纯函数、HTTP 路由映射、`HostSessionGateway` 端口映射与 `turn/end`/`user/message` 回报、真实 git worktree 端口、插件包形态。
+- `recovery.test.mjs` 覆盖票 11：恢复包内容与字段、重启后恢复、缺口/孤儿记录与存储版本显式报错、通知分级（含提问与补充投递失败）与窗口去重、恢复后续作（批准/开始实施/澄清补充/补充要求/回答问题）与原尝试绑定、恢复/通知路由、旧 `state.json` 兼容。
 
 ## 票 14 验收项对应
 
@@ -338,6 +400,16 @@ node --test "tests/*.test.mjs"
 | 原批准范围内允许返工一轮并复审；仍阻断或需扩大范围时通知用户，不无限循环 | `decideImplementationReviewOutcome` + `review-outcome.js`；返工复用原实施会话；第二轮 blocked / `scopeExpansion` → `needs_attention` | `implementation-review.test.mjs` |
 | 任务视图分别展示执行自报、客观验证、独立审查结论与未验证项 | `task.selfReport` / `objectiveVerification` / `review` / `unverifiedItems` 独立字段 | `implementation-review.test.mjs` |
 | 重复/迟到审查结果只处理一次，旧尝试结果只入历史 | 原子认领 + `history`；返工会话与实施会话共用 sessionId 时按当前运行尝试归属 | `implementation-review.test.mjs` |
+
+## 票 11 验收项对应
+
+| 验收项 | 落点 | 测试 |
+| --- | --- | --- |
+| 新会话恢复活跃任务索引、待决策项、批准引用与未交付结果，不复制聊天/日志 | `recoveryPackage()` / `buildRecoveryPackage`：索引只含摘要与引用，不含描述/报告正文 | `recovery.test.mjs` |
+| 恢复以持久任务记录为准，不依赖旧聊天摘要 | 重启后恢复；缺口写 `gaps`；`state.json` 版本不符显式失败 | `recovery.test.mjs` |
+| 普通进度只落记录，关键事件主动通知；证据按需展开 | `notifications.js` + 服务关键事件钩子；`listNotifications`；详情走 `getTask` | `recovery.test.mjs` |
+| 恢复后的任务操作作用于原任务与原执行会话绑定，不产生影子任务 | 原任务 `attemptIds` / `handoff.from.attemptId` 绑定；`state.tasks` 数量不变 | `recovery.test.mjs` |
+| 任务/尝试不可用（缺失、版本不符）如实标注 | `current-attempt-missing`、`orphan-*`、`store/bad-version` | `recovery.test.mjs` |
 
 ## 票 12 验收项对应
 
@@ -375,7 +447,11 @@ node --test "tests/*.test.mjs"
 
 ## 明确未实现 / 降级
 
-- **客户端面板与批准 UI**：无对话主区、侧栏、证据抽屉、批准按钮；批准/开始实施/补充只有服务函数与 HTTP 路由。路由层没有鉴权与 Origin 校验（由宿主连接层负责）。
+- **客户端面板与批准 UI**：无对话主区、侧栏、证据抽屉、批准按钮；批准/开始实施/补充/恢复只有服务函数与 HTTP 路由。路由层没有鉴权与 Origin 校验（由宿主连接层负责）。
+- **通知投递与确认**：只生成持久化通知记录并支持读取，**未实现投递状态流转（ack）、按通知唤醒宿主模型或面板角标**。待处理通知会一直保留；后续票需要定义“已投递/已确认”并清理，避免把记录当已通知。
+- **停止（13）**：未实现；`recentStops` 当前恒为空、`capabilities.stop=false`，`notifications` 尚无 `stop` 生产者。
+- **崩溃对账与副作用核查（18）**：未实现；恢复包只给记录视图，不判定 in-flight 尝试存活、不核查提交/合并等副作用，`capabilities.crashReconciliation=false`。旧尝试迟到结果处理仍依赖既有 `requestId`/`running` 校验与历史表。
+- **恢复包上限**：任务 50 条、通知 20 条、失败 5 条为 v0.1 默认；任务/通知省略数量在 `summary.omittedTaskCount` / `summary.omittedNotifications` 报告，最近失败只保留最近 5 条。
 - **真实用户动作注册表**：`userActionResolver` 端口已定义并 fail closed，但**真实 DSH 侧尚未接入**。未注入时批准一律 403；接入后应把宿主记录的按钮/菜单动作 ID 绑定到 `{ taskId, kind: 'plan-approval' }`。
 - **验收与集成（15）**：代码任务审查通过后停在 `reviewed`，`acceptResult` 返回 409 `integration-required`；不实现集成批准、串行合并与集成验证。**不将代码任务标记完成**是刻意选择，避免跳过集成验证。
 - **审查验证命令通道**：契约 §8 允许审查运行已批准验证；本实现只依赖只读 sandbox 与提示词允许只读验证，**没有受限命令执行/输出捕获通道**，因此测试结果只能来自执行者自报的引用，并明确列入未验证项；不声称「审查已独立复跑测试」。
@@ -408,4 +484,8 @@ node --test "tests/*.test.mjs"
 13. **实施会话 prompt**：只传递任务描述、批准范围、计划版本与证据引用，不含分析完整转录；票 14 起要求输出结构化实施报告，返工使用独立的返工提示词。提示词格式仍可能随客户端/审查票调整。
 14. **报告格式**：当前 JSON 契约（含 `followup-ack` / `question` / `implementation` / `review.scopeExpansion`）由本实现定义，客户端适配未做，可能随 UI 票调整。
 15. **事件关联**：`turn/end` 依赖 `user/message.source.rpcId` + turn 号关联；实施返工与原实施尝试**共用同一会话 ID**，因此 sessionId → attempt 的归属按「当前运行中的尝试」解析，迟到的旧请求回报只进历史。真实宿主的 `rpcId`/turn 语义与本适配器假设一致与否未在运行环境验证。
-16. **存储版本**：`state.json` 顶层版本保持 1，通过追加表与记录级 `version` 兼容旧数据；`implementationReview` 与 `selfReport`/`objectiveVerification` 都是任务上的追加字段，旧数据缺失即视为未审查。正式的 schema 迁移策略仍未定（票 11 恢复需要载入这些事实）。
+16. **通知合并窗口**：契约 §9 只要求“窗口内合并”，未给具体时长。本实现默认 **15 分钟**（`notificationMergeWindowMs` 可配置）作为 v0.1 工程选择，需要产品确认或后续票统一。
+17. **通知投递状态**：契约 §10 的 `notifications` 含“已投递状态”；本实现只记录 `pending`，没有 ack/投递状态流转与唤醒机制。属后续票（与票 17 的消息消费证据相邻）。
+18. **恢复包范围与上限**：契约只列恢复内容，未规定条数/排序。本实现按 `updatedAt` 倒序、任务 50 / 通知 20 / 最近失败 5，省略数量在 `summary` 报告；已完成任务不进入活跃索引，用查询接口读取详情。
+19. **恢复包不等价于对账**：契约 §6 的恢复顺序包含 in-flight 核查与副作用核查；票 11 只做“记录视图 + 缺口报告”，票 18 才做对账。`capabilities` 明确标注，避免把“能恢复任务索引”当成“已确认执行结果”。
+20. **存储版本**：`state.json` 顶层版本保持 1，通过追加表与记录级 `version` 兼容旧数据；`implementationReview` 与 `selfReport`/`objectiveVerification` 都是任务上的追加字段，旧数据缺失即视为未审查。正式的 schema 迁移策略仍未定（票 11 恢复需要载入这些事实）。

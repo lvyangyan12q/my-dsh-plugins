@@ -14,6 +14,7 @@ import { ConflictError, HubError, NotFoundError, ValidationError } from './error
 import { pathKey } from './workspace.js'
 import { buildImplementationPrompt } from './prompts.js'
 import { planTaskWorktree } from './worktree.js'
+import { recordNotification } from './notifications.js'
 import {
   BASELINE_POLICIES,
   assertApprovalUsable,
@@ -482,6 +483,17 @@ export class ImplementationCoordinator {
       task.status = 'needs_attention'
       task.attention = { code, message, askedAt: at, ...(details ? { details } : {}) }
       task.updatedAt = at
+      // 实施准入失败是关键事件：进入通知表，换会话后可恢复；合并窗口内同任务同类型只留一条。
+      recordNotification(current, {
+        id: typeof this.ids.notification === 'function' ? this.ids.notification() : undefined,
+        taskId,
+        attemptId,
+        type: 'failure',
+        kind: code,
+        title: task.title,
+        detail: message,
+        at,
+      })
     })
     return { outcome: 'attention_required', taskId, error: { code, message } }
   }

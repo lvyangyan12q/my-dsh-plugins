@@ -155,6 +155,12 @@ test('审查通过：任务进入 reviewed，四类事实（自报/客观验证/
     assert.equal(error.status, 409)
     return true
   })
+  // 票 11 通知：审查通过属于交付类关键事件，且不逐条刷屏（同任务同类型合并）。
+  const notifications = await h.service.listNotifications({ taskId: task.id })
+  assert.ok(
+    notifications.some((item) => item.type === 'delivery' && item.kind === 'implementation-review-passed'),
+    '审查通过应记录 delivery 通知',
+  )
 })
 
 test('审查结论声称发生写入：判边界违例，不进入复审通过，也不自动返工', async (t) => {
@@ -177,6 +183,11 @@ test('审查结论声称发生写入：判边界违例，不进入复审通过�
   assert.equal(result.task.reviews.filter((review) => review.phase === 'implementation').length, 0)
   assert.equal(result.task.implementationReview.rounds[0].verdict, null, '违例报告不得成为审查通过结论')
   assert.equal(h.gateway.calls.prompt.length, promptCallsBefore, '不得派发返工')
+  const notifications = await h.service.listNotifications({ taskId: task.id })
+  assert.ok(
+    notifications.some((item) => item.type === 'failure' && item.kind === 'review-write-violation'),
+    '审查写入违例应记录 failure 通知',
+  )
 })
 
 test('审查尝试上的写/提交动作被实现层拒绝，实施尝试仍允许写入', async (t) => {
@@ -309,6 +320,9 @@ test('第二轮仍 blocked：转 needs_attention，不无限自动返工', async
     assert.equal(error.code, 'task-not-reviewable')
     return true
   })
+  // 票 11 通知：自动返工用尽、需要用户决定，应生成 decision 通知。
+  const notifications = await h.service.listNotifications({ taskId: task.id })
+  assert.ok(notifications.some((item) => item.type === 'decision' && item.kind === 'rework-exhausted'))
 })
 
 test('审查 blocked 且要求扩大范围：不自动返工，直接交回用户决定', async (t) => {
