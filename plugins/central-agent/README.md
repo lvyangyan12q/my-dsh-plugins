@@ -7,6 +7,7 @@
 - **票 12（批准方案 → 按需进入 worktree）**：用户对具体方案版本批准后任务进入 `approved`（**此阶段不创建 worktree**）；只有显式「开始修改」动作才确认仓库身份/分支/基线提交/未提交修改处理方式，创建或复用任务 worktree 与分支，并切换到受限实施会话（`workspace-write`）；脏基线不自动 stash/提交/复制，非 Git 工作区拒绝进入实施。
 - **票 14（实施结果独立审查 + 一轮自动返工）**：实施尝试结束后，中枢记录**执行自报**、由协调层读取**实际差异**与未验证项，派发执行会话之外的**只读审查会话**；审查 `passed` 才进入 `reviewed`，`blocked` 且在原批准范围内自动把问题交回**原实施会话**返工一轮并复审；第二轮仍阻断或审查要求扩大范围 → `needs_attention`，等待用户决定。审查尝试上的写/提交动作被拒绝，审查报告声称有写入即判边界违例。
 - **票 11（换会话恢复）**：新中枢会话可请求**恢复包**（活跃任务索引、每任务阶段与工作区、待决策项、批准引用、未交付结果摘要、最近失败/停止状态、待处理通知、记录缺口），只来自持久任务记录，不复制聊天/日志/报告正文；关键事件（待决策 / 失败 / 停止 / 交付）生成可恢复、可去重的通知记录，普通进度只落任务记录。
+- **票 13（停止任务并核实）**：用户要求停止时先**持久推进 `stopEpoch` 并把任务标记 `stopping`**（此后该任务禁止任何新派发），再尽力取消当前活动尝试、移除/取代残留输入、处置后台任务与子会话；只有拿到宿主停止证据才进入 `stopped`，否则保持 `stopping`（仍在收敛）或 `stop_failed`（无法确认）。停止不自动回滚，只报告已产生的 worktree/实施会话/基线等影响；`stopped` / `stop_failed` 产生 `stop` 类关键事件通知；用户可显式恢复（停止代次不变、批准与证据不变）。
 - **票 17（输入投递中断后恢复）**：待投递正文先写入数据目录下的投递 outbox，消息记录以 `saved` 落盘后才调用宿主；重启时对未完成消息做一次对账：确认未投递才用同一 `messageId`/`requestId` 重投，已接纳/已消费的只按宿主证据推进、绝不重放业务命令，无法核实的进入 `needs_attention` 并说明缺口。每次恢复产出可查询的报告。
 - **票 22（独立复盘 + 用户确认）**：任务审查通过（实施审查）或纯分析任务验收后，只在任务记录里**登记**复盘待派发（同步、不建会话、不阻塞结果回传）；后台运行器单并发派发独立于执行者/审查者的只读复盘会话，依据不可变报告事件与审查结论生成草稿，区分「可确认结果 / 原因假设 / 可复用候选」；知识政策不可读时暂停知识提炼并标注「无知识依据，不可作为知识候选」；用户确认/纠正只追加任务记录中的确认状态（谁、何时、内容哈希），**不写 Vault/Wiki/索引/报告目录，不触发知识维护**。
 
@@ -54,7 +55,8 @@
 6. 数据目录：`config.dataDir` > `<profileContext.dir>/central-agent`；不写被分析工作区。待投递正文写在 `<dataDir>/delivery-outbox/`，宿主给出接纳/拒绝结论后删除。
 7. 恢复核查能力：`HostSessionGateway.inspectDelivery({ sessionId, requestId })` 只读会话持久化日志，返回该请求是否到达/可见、回合是否结束与最后 assistant 文本。适配器不支持或读取失败时恢复流程按「无法判定」处理，不重投。
 8. 启动恢复：`createService` / `createHostService` 组装服务后异步执行一次 `recoverDeliveries()`；失败不阻止插件加载，报告可通过 `GET /api/central-agent/delivery-recovery` 查询，也可用 `POST /api/central-agent/delivery-recover` 手动触发。
-9. 缺少宿主服务时插件仍加载，路由返回 503 并说明缺哪些服务。
+9. 停止端口使用宿主 `sessionController.cancel/state/updateQueue/wait` 与可选服务 `jobs`、`subagents`：未挂载后两者时后台任务/子会话核查能力如实标为不可用，停止不会凭“没看到”宣称完成。
+10. 缺少宿主服务时插件仍加载，路由返回 503 并说明缺哪些服务。
 
 ## 对外 API
 
@@ -86,7 +88,10 @@ new CentralAgentService({
 | `getRecoveryReport()` | 最近一次恢复报告；从未恢复过返回 `null`。 |
 | `acceptResult(taskId, { by, note })` | 用户验收。只有 `reviewed` 状态可验收；纯分析任务验收即 `completed`；代码任务（存在 worktree）返回 409 `integration-required`（集成属票 15）。 |
 | `approvePlan(taskId, { planVersion, scopeSummary, workspaces?, actionId })` | 记录方案批准：绑定任务、计划版本、工作区集合、范围摘要与可信用户动作来源；任务进入 `approved`，**不创建 worktree**。 |
-| `startImplementation(taskId, { planVersion?, workspace?, scopeSummary?, baselinePolicy?, handoffReason? })` | 显式「开始修改」：校验批准 → 确认基线 → 创建/复用 worktree → 切到受限实施会话并记录交接。`baselinePolicy` 为 `head-only`（保留原工作区未提交修改、以 HEAD 为基线）或 `cancel`。`outcome` 可为 `implementation_started` / `baseline_confirmation_required` / `implementation_cancelled` / `attention_required`。 |
+| `startImplementation(taskId, { planVersion?, workspace?, scopeSummary?, baselinePolicy?, handoffReason? })` | 显式「开始修改」：校验批准 → 确认基线 → 创建/复用 worktree → 切到受限实施会话并记录交接。`baselinePolicy` 为 `head-only`（保留原工作区未提交修改、以 HEAD 为基线）或 `cancel`。`outcome` 可为 `implementation_started` / `baseline_confirmation_required` / `implementation_cancelled` / `dispatch_blocked_by_stop` / `attention_required`。 |
+| `stopTask(taskId, { reason?, by?, waitTimeoutMs? })` | 停止任务：先持久推进 `stopEpoch`、标记 `stopping` 并禁止后续派发，再取消活动会话、处置残留输入/后台任务/子会话，按证据返回 `stopped` / `stopping` / `stop_failed`。已 `stopped` 时幂等（不推进代次）；已完成任务 409 `task-not-stoppable`。 |
+| `verifyStop(taskId, { waitTimeoutMs? })` | 再次核实停止：把 `stopping` 推进到 `stopped` / `stop_failed`；`stop_failed` 在宿主恢复后可重试核实；`stopped` 幂等返回。不推进停止代次。 |
+| `resumeTask(taskId, { by?, note? })` | 显式恢复：只解除停止栅栏，**不推进 `stopEpoch`、不改已有批准与证据**。仍在 `stopping` 时恢复停止前状态；已确认停止时任务进入 `needs_attention`（原执行尝试不复活，`attention.code=resume-after-stopped-attempt`）。 |
 | `assertAction(attemptIdOrSessionId, action)` | 动作边界校验：只读尝试上的实施类动作抛 403 `read-only-violation`；实施尝试（`workspace-write`）允许写入。 |
 | `recoveryPackage()` | 换会话恢复包：只从持久记录生成活跃任务索引、阶段/工作区、待决策项、批准引用、未交付结果摘要、最近失败/停止状态、待处理通知与缺口；不复制聊天/日志/报告正文。见下文「换会话恢复与通知」。 |
 | `listNotifications({ taskId?, type?, status? })` | 读取通知记录；默认 `status:'pending'`，`type` 为 `decision`/`failure`/`delivery`/`stop`，`status` 支持 `pending`/`acknowledged`/`all`。 |
@@ -111,6 +116,9 @@ new CentralAgentService({
 | `GET /api/central-agent/follow-ups?taskId=...` | 补充消息与问题 `{ messages, questions, pendingQuestions }`；未知任务 404。 |
 | `POST /api/central-agent/approve` | 方案批准，body：`{ taskId, planVersion, scopeSummary, actionId, workspaces? }`；`actionId` 是宿主记录的用户动作引用。返回 `{ outcome, task }`；来源不可信 403、版本不符 409。 |
 | `POST /api/central-agent/implement` | 显式开始修改，body：`{ taskId, planVersion?, workspace?, scopeSummary?, baselinePolicy?, handoffReason? }`。返回 `{ outcome, task }`；缺失批准 409、越界批准 403、非 Git 422、脏基线未决时 `outcome=baseline_confirmation_required`（200）。 |
+| `POST /api/central-agent/stop` | 停止任务，body：`{ taskId, reason?, by?, waitTimeoutMs? }`。返回 `{ outcome, task, stop }`；`outcome` 为 `stopped` / `stopping` / `stop_failed`。未知任务 404、已完成任务 409 `task-not-stoppable`。 |
+| `POST /api/central-agent/stop-verify` | 再次核实停止，body：`{ taskId, waitTimeoutMs? }`。返回 `{ outcome, task, stop }`；无停止记录 409 `task-not-stopping`。 |
+| `POST /api/central-agent/resume` | 显式恢复，body：`{ taskId, by?, note? }`。返回 `{ outcome: 'resumed', restoredStatus, task, stop }`；不在停止栅栏 409 `task-not-stopped`。 |
 | `GET /api/central-agent/delivery-recovery` | 最近一次投递恢复报告 `{ report }`；从未恢复过为 `{ report: null }`。 |
 | `POST /api/central-agent/delivery-recover` | 手动触发一次投递恢复（可空 body）。返回 `{ report }`。 |
 | `GET /api/central-agent/retrospective?taskId=...` | 任务复盘草稿与确认状态 `{ retrospective }`（票 22）；未知任务 404，没有复盘为 `null`。 |
@@ -183,9 +191,10 @@ implementing ──实施会话回合结束──▶ review_pending ──▶ re
 - `task.worktree` 记录 `path` / `branch` / `baseCommit` / `repoPath` / `repoBranch` / `created` / `reused` / `dirtyAtStart` / `baselinePolicy` / `approvalId` / `planVersion`。
 - `task.handoffs` 记录分析会话 → 实施会话的交接：`from` / `to`（kind、attemptId、sessionId）、`reason`、`approvalId`、`planVersion`。
 - `task.implementation` 只在实施会话创建成功且请求被宿主接纳后写入；失败尝试只留在 `attempts` 里（不会伪造「已进入实施」）。
+- `task.stopEpoch` 是单调递增的停止代次；`task.stop` 记录停止栅栏、三种结果状态、取消/残留/核实证据与影响报告；`attempt.stopEpoch` 是派发时的停止代次——代次推进后旧尝试的迟到报告只进历史。
+- 补充消息状态机新增停止取代边 `saved / admitted / seen / failed → superseded`：停止后未处理的消息不再被当作可执行输入。
 - `task.implementationReview` 记录实施审查事实：`phase` / `round` / `maxReworks` / `status` / `rounds[]` / `rework`。每个 `round` 独立保存 `selfReport`（执行自报）、`objectiveVerification`（协调层读取的实际差异）、`unverified`（未验证项）与审查结论；**这四类事实互不替代**。
 - `task.retrospectiveId` 指向 `retrospectives` 表中的复盘记录；`retrospectives` 保存 `status`（`queued`/`dispatching`/`running`/`draft_ready`/`failed`/`confirmed`/`corrected`）、`factRefs`（复盘依据的不可变事实引用）、`knowledge`（政策读取状态与缺口）、`sections`（三段式草稿）、`contentHash`、`pausedExtraction`、`error` 与 `confirmations[]`（谁/何时/内容哈希/纠正内容）。**复盘状态与任务业务状态分开记录**，复盘失败不写任务 `needs_attention`。
-
 
 ### 补充要求通道（票 10）
 
@@ -337,6 +346,70 @@ saved（已持久化）──宿主接纳──▶ admitted（已投递/入队�
 
 失败诚实性：`worktree-add` 失败只写 `worktree-create-failed` 到尝试与 `needs_attention`，不写「已创建」；worktree 已真实创建但会话创建失败时，如实保留 worktree 事实，但不写 `implementation` 与 handoff。
 
+## 停止任务并核实（票 13）
+
+停止不是「请求一发出就完成」，而是三步固定顺序：
+
+```
+用户 stop
+  │
+  ├─1─ 原子写事务：stopEpoch += 1；task.status = stopping；task.stop = {status:'stopping', fence:true}
+  │     活动尝试标记 stopping；此后任何分析/补充/实施/审查派发 → 409（栅栏错误码）
+  │
+  ├─2─ 取消与处置：cancel 活动会话（accepted 只记“取消已请求”）
+  │     ├─ 宿主队列 pending 输入：能移除的 remove，移除不了的消息标 superseded
+  │     ├─ 待处理宿主请求（approval/question）：如实记为待收敛问题
+  │     └─ 后台任务/子会话：kill 该会话拥有的运行中 job、interrupt 运行中子会话，再复检
+  │
+  └─3─ 核实后落结果（每次都重复 2 并重新核查）：
+        stopped      有停止证据（会话不在运行、队列空、后台/子会话无运行项）
+        stopping     仍在收敛（宿主仍 running / 残留输入 / 后台未收敛 / 宿主能力不可核查）
+        stop_failed  无法确认（取消被拒、状态读取失败、核实能力缺失）
+```
+
+三种结果都是**派发栅栏**；`stopping` 用 `verifyStop(taskId)` 再次核实，`stop_failed` 也允许重试核实或重新 stop（都不得继续派发同一任务）。`stopped` 幂等。任何情况下停止不会把任务显示为 `completed`。
+
+### 派发栅栏错误码
+
+| 任务停止状态 | 拒绝新派发时的错误码 | HTTP |
+| --- | --- | --- |
+| `stopping` | `task-stopping` | 409 |
+| `stopped` | `task-stopped` | 409 |
+| `stop_failed` | `task-stop-failed` | 409 |
+
+错误体带 `details: { taskId, status, stopStatus, stopEpoch, action }`。`action` 区分 `analysis` / `followup` / `approve-plan` / `start-implementation` 等。栅栏同时覆盖：`submit({taskId})`、`addFollowup`、`approvePlan`、`startImplementation`、实施审查与自动返工派发（票 14）、投递恢复重投（票 17 把停止任务列入 `gaps` 不重投）；停止后落地的迟到回合报告只进 `history`（`late-report-after-stop`），不写报告、不派发审查；派发在途时落到停止后的请求会被取消并把尝试标为 `stopped`（历史 `dispatch-aborted-by-stop`）。
+
+### 停止结果与证据
+
+- `task.stop` 记录：`stopEpoch`、`status`、`fence`、`previousStatus`、`attemptId`、`reason`、`requestedBy`、`requestedAt`、`cancel[]`、`residual`、`verification`、`effects`、`notifiedAt`、`resume*`。
+- `cancel[]` 每项：`attemptId`、`sessionId`、`kind`、`requested`、`accepted`、`code`、`message`、`at`。`accepted:true` 只表示取消已请求。
+- `residual.inputs[]`：宿主队列项的处置（`removed` / `superseded` + 原因），以及 `supersededMessageIds`。
+- `residual.background`：本次核查到的 `jobs` / `subagents` 终态、`killed` / `interrupted`、宿主能力 `unsupported` 标记。
+- `verification.evidence.sessions[]`：每个会话的 `running`、`queueRemaining`、`pendingInput`、是否 `cold`；`verification.issues[]` 带 `code` 与 `severity`（`fatal` → `stop_failed`，`residual` → `stopping`）。
+- `stop_failed` 时任务还会进入 `needs_attention`，`attention.code='stop-failed'`，附带原因摘要。
+
+### 不自动回滚与影响报告
+
+停止**不调用 git、不 stash/commit/revert、不删 worktree**，`task.stop.effects.rollback='not-performed'`。`effects` 只报告停止时已由中枢记录的事实：`worktree`（路径/分支/基线/是否新建）、`implementation`（attempt/session/沙箱/状态）、`baseline`（是否脏、变更数、处理策略）、`implementationReview`（票 14 已记录的执行自报改动路径、客观差异文件数与未验证项计数）、handoff 次数与消息投递计数。执行会话内部的文件改动与外部副作用不在本票核查范围（票 18），`effects.externalEffects.unverified=true` 并说明原因。
+
+### 恢复（resume）
+
+- 恢复只清除停止栅栏：`task.stop.status='resumed'`、`fence=false`；**`stopEpoch` 不变**，已有批准、方案、报告与证据不变。
+- 仍在 `stopping`（执行未被终止）：任务/尝试恢复到停止前状态，可继续原尝试。
+- 已确认 `stopped` / `stop_failed`：原执行尝试已终止，不复活；任务进入 `needs_attention`（`resume-after-stopped-attempt`），等待用户决定后续动作（同一任务重新派发能力属后续票据）。
+- 恢复后旧代次的迟到报告仍不会改任务状态（尝试 `stopEpoch` 与任务代次的比较）。
+
+### 宿主停止端口（`src/host-gateway.js`）
+
+| 网关方法 | 宿主映射 | 语义 |
+| --- | --- | --- |
+| `cancelSession({sessionId})` | `sessionController.cancel` | `accepted` 只表示取消已请求；`session/not-found`=无活动 Agent；`session/agent-busy`=子 agent ownership 拒绝 |
+| `inspectSession({sessionId})` | `sessionController.state` | `active/running/queue[{itemId,rpcId,placement}]/pendingInput`；`active:false` 冷会话如实返回 |
+| `removePendingInput({sessionId,itemId})` | `sessionController.updateQueue(action:remove)` | 只能移除仍 pending 的项；已消费返回 `session/queue-item-not-found` |
+| `waitForSessionIdle({sessionId,timeoutMs})` | `sessionController.wait` | 可选加速收敛；超时不是停止证据 |
+| `inspectBackground({sessionId})` | `ctx.jobs.list(owner)` + `ctx.subagents.listDescendants(root)` | 只报告该会话拥有的运行中后台任务与运行中子会话；缺服务时 `supported=false` |
+| `cancelBackground({sessionId})` | `ctx.jobs.kill` + `ctx.subagents.interrupt` | 只处置核查到的运行项，失败项如实返回 |
+
 ## 实施结果的独立审查与自动返工（票 14）
 
 ### 触发与输入
@@ -379,7 +452,7 @@ saved（已持久化）──宿主接纳──▶ admitted（已投递/入队�
 
 错误码：403 `read-only-violation`；409 `integration-required`（代码任务不能直接验收完成）；`attention.code` 见 `rework-exhausted` / `review-scope-expansion-required` / `review-write-violation` / `review-unstructured` / `change-inspector-missing` 等。
 
-
+## 只读边界（分层）
 
 1. **意图**：`submit` 只接受 `intent: 'analysis'`；实施类意图在协调层被 422 `implementation-not-supported` 拒绝（实施只能走「分析 → 审查 → 批准 → startImplementation」，不能通过提交描述直接开工）。
 2. **宿主模式**：创建执行/审查会话时都显式传 `sandboxMode: 'read-only'`；实施会话显式传 `workspace-write` 且 cwd 必须是任务 worktree。真实适配器写入 `sandbox/mode` 并核对回读值。
@@ -524,13 +597,13 @@ config.knowledge = {
 | 字段 | 内容 |
 | --- | --- |
 | `kind` / `version` / `generatedAt` | `hub-recovery` / `1` / 生成时间 |
-| `capabilities` | `{ stop:false, crashReconciliation:false, knowledgeContext:false }`：未实现能力如实标注；`knowledgeContext:false` 指恢复包不含知识背景（背景包在派发时生成，见票 21） |
-| `tasks[]` | 活跃任务索引（状态非 `completed`），按 `updatedAt` 倒序，默认最多 50 条。每项：`taskId`、`title`、`status`、`phase`（`clarification`/`analysis`/`review`/`decision`/`approved`/`implementation`/`attention`/`unknown`；`question_pending` 归入 `analysis`）、`workspacePath`、`planVersion`、`activeApprovalId`、`currentAttempt`（`attemptId`/`kind`/`status`/`sessionId` 绑定）、`worktree`、`latestResult`（`reportId`/`summary`/计数/审查结论）、`attentionCode`、`integrity` |
-| `pendingDecisions[]` | 待用户决策项：`kind` 为 `clarification` / `acceptance`（若存在方案，`kinds` 同时含 `plan-approval`）/ `question-answer`（含 `questions[]`：问题 ID、文本、选项）/ `implementation-start` / `review-rework` / `needs-attention`；含 `actions`、`ask`、`askedAt`、`attempt.available` |
+| `capabilities` | `{ stop:true, crashReconciliation:false, knowledgeContext:false }`：停止核实已实现；崩溃对账仍未实现；`knowledgeContext:false` 指恢复包不含知识背景（背景包在派发时生成，见票 21） |
+| `tasks[]` | 活跃任务索引（状态非 `completed`），按 `updatedAt` 倒序，默认最多 50 条。每项：`taskId`、`title`、`status`、`phase`（`clarification`/`analysis`/`review`/`decision`/`approved`/`implementation`/`attention`/`stop`/`unknown`；`question_pending` 归入 `analysis`，`stopping`/`stopped` 归入 `stop`）、`workspacePath`、`planVersion`、`activeApprovalId`、`currentAttempt`（`attemptId`/`kind`/`status`/`sessionId` 绑定）、`worktree`、`stop`（停止状态/代次/栅栏/问题数）、`latestResult`（`reportId`/`summary`/计数/审查结论）、`attentionCode`、`integrity` |
+| `pendingDecisions[]` | 待用户决策项：`kind` 为 `clarification` / `acceptance`（若存在方案，`kinds` 同时含 `plan-approval`）/ `question-answer`（含 `questions[]`：问题 ID、文本、选项）/ `implementation-start` / `review-rework` / `needs-attention` / `stop-verification`（`actions:['verify-stop']`）/ `stopped`（`actions:['resume-task']`）/ `stop-failed`（`actions:['retry-stop','resume-task']`）；含 `actions`、`ask`、`askedAt`、`attempt.available` |
 | `approvals[]` | 批准引用：`approvalId`、`planVersion`、`workspaces`、`scopeSummary`、`grantedAt`、`grantedBy`、`status`（`active`/`expired`/`missing`） |
 | `undeliveredResults[]` | 未交付结果摘要：`reportId`、`summary`（≤280 字）、`findingsCount`/`evidenceCount`、`planVersion`、`reviewVerdict`；不含 findings/evidence 正文 |
 | `recentFailures[]` | 最近失败（≤5）：`attemptId`、`attemptKind`、`status`、`code`、`message`（≤240 字）、`at` |
-| `recentStops[]` | 最近停止状态：读取 `task.stop`（停止属票 13，未实现，**当前恒为空**） |
+| `recentStops[]` | 最近停止状态：`taskId`、`status`（`stopping`/`stopped`/`stop_failed`/`resumed`）、`stopEpoch`、`fence`、`attemptId`、`issueCount`、`updatedAt`；重启后仍可据此再次核实或恢复 |
 | `notifications[]` | 待处理关键事件通知（≤20）：`id`、`dedupeKey`、`type`、`kind`、`count`、`detail`、`attemptAvailable` |
 | `gaps[]` | 记录缺口（见下表）；不猜测补齐、不静默丢弃 |
 | `summary` | 各列表计数，含 `omittedTaskCount` / `omittedNotifications` |
@@ -555,7 +628,7 @@ config.knowledge = {
 
 ### 通知规则
 
-- **关键事件才生成通知记录**：`type` 为 `decision`（需要用户决策：`clarification-required`、`review-blocked`、`question-asked`）、`failure`（执行/实施准入/补充投递失败，`kind`=错误码，如 `execution-not-completed`、`worktree-create-failed`、`followup-delivery-failed`）、`delivery`（`report-recorded`、`review-passed`、`result-accepted`）、`stop`（停止结果，票 13 未实现，当前无生产者）。
+- **关键事件才生成通知记录**：`type` 为 `decision`（需要用户决策：`clarification-required`、`review-blocked`、`question-asked`）、`failure`（执行/实施准入/补充投递失败，`kind`=错误码，如 `execution-not-completed`、`worktree-create-failed`、`followup-delivery-failed`）、`delivery`（`report-recorded`、`review-passed`、`result-accepted`）、`stop`（停止结果：`kind` 为 `stopped` / `stop_failed`，`stopping` 不产生通知；停止后迟到到达的失败事实不发通知）。
 - **普通进度只落记录**：`dispatching`、`analysis_running`、`question_pending`（提问本身产生 `decision` 通知，但普通回合不产生）、`review_pending/review_running`、`implementing` 不产生通知，也不唤醒中枢。
 - **去重键** `taskId:type`：同一任务同一事件类型在合并窗口（默认 **15 分钟**，`notificationMergeWindowMs` 可配置）内合并为一条，计数累加并保留最新 `kind`/`detail`/`lastAt`；超出窗口新建记录。重复/高频事件不会逐条唤醒中枢模型。
 - 通知持久化在 `state.notifications`，重启后仍可 `listNotifications()` / `GET /notifications` 读取（默认 `pending`）。
@@ -565,6 +638,7 @@ config.knowledge = {
 - 恢复包只给 `taskId` 作为续作入口：补充澄清信息（带 `taskId` 重新 `submit`）、补充要求/回答问题（`addFollowup`）、批准方案、开始实施、验收、查询都作用于**原任务**。
 - 分析 → 审查 → 实施尝试全部挂在原任务的 `attemptIds` 上；`startImplementation` 的 `handoff.from.attemptId` 仍是原分析尝试，**不产生影子任务**。
 - 待回答的执行会话问题带 `questionId`；换会话后用 `addFollowup({ kind:'answer', questionId, content })` 回复原尝试绑定会话。`recovery.test.mjs` 验证问题记录、决策通知与恢复后回答。
+- 停止中的任务用 `verifyStop(taskId)` 继续核实；已停止/无法停止的任务用 `resumeTask(taskId)` 显式解除栅栏（不推进 `stopEpoch`、不改批准与证据），再用任务查询/后续派发接口继续。`stop.test.mjs` 验证重启后再次核实与恢复。
 
 ## 如何测试
 
@@ -576,7 +650,7 @@ node --test "tests/*.test.mjs"
 - 只依赖 Node 内置测试运行器（在 Node v24.22.1 上通过），无任何第三方依赖，无需 `pnpm install`。
 - 测试使用临时目录与 fake 网关/Host/git/用户动作来源，不接触真实 profile、会话存储或工作区之外的数据。
 - `worktree.test.mjs` 在**临时 git 仓库**上验证真实 `git worktree add` / 复用 / 脏文件识别 / `summarizeChanges` 实际差异读取；环境没有 git 时该文件整体 skip。**不会操作本仓库或其他真实 worktree。**
-- 覆盖接缝：`CentralAgentService`（提交/补充/回报/审查/验收/批准/进入实施/实施审查与返工/恢复包/通知/投递恢复）、批准校验纯函数、HTTP 路由映射、`HostSessionGateway` 端口映射与 `turn/end`/`user/message` 回报、`inspectDelivery` 会话日志核查、真实 git worktree 端口、插件包形态。
+- 覆盖接缝：`CentralAgentService`（提交/补充/回报/审查/验收/批准/进入实施/实施审查与返工/停止/核实/恢复/恢复包/通知/投递恢复）、批准校验纯函数、HTTP 路由映射、`HostSessionGateway` 端口映射（含取消/状态/队列移除/后台与子会话核查、`turn/end`/`user/message` 回报、`inspectDelivery` 会话日志核查）、真实 git worktree 端口、插件包形态。
 - 崩溃/重启模拟：`delivery-recovery.test.mjs` 让宿主 `prompt` 悬挂制造「已 saved、正文已在 outbox、宿主未返回」的真实持久状态，然后用**同一数据目录重建服务实例**模拟重启；用可控的 `inspectDelivery` 证据表达「宿主收到/未收到/已回执/无法核查」。不伪造内部状态。
 - `recovery.test.mjs` 覆盖票 11：恢复包内容与字段、重启后恢复、缺口/孤儿记录与存储版本显式报错、通知分级（含提问与补充投递失败）与窗口去重、恢复后续作（批准/开始实施/澄清补充/补充要求/回答问题）与原尝试绑定、恢复/通知路由、旧 `state.json` 兼容。
 - `retrospective.test.mjs` 覆盖票 22：审查通过/验收后的复盘登记与独立只读会话派发、三段式草稿与内容哈希、幂等与迟到结果、单并发、开关关闭、失败可查且不改变业务结果、政策缺失/读取异常降级、确认只追加任务记录（Vault/工作区/数据目录快照不变）、确认边界与路由。
@@ -625,18 +699,6 @@ node --test "tests/*.test.mjs"
 | 恢复报告可查询 | `state.recovery.latest` + `getRecoveryReport()` + `GET /api/central-agent/delivery-recovery` + `POST /api/central-agent/delivery-recover` | `delivery-recovery.test.mjs` |
 | 真实宿主可提供核查证据 | `HostSessionGateway.inspectDelivery`（只读会话持久化日志，不调用模型） | `host-gateway.test.mjs` |
 
-## 票 17 验收项对应
-
-| 验收项 | 落点 | 测试 |
-| --- | --- | --- |
-| 在保存后未投递、已投递未消费、已消费未回报等时点中断并重启，恢复后消息状态与证据一致 | `delivery-outbox` + `delivery-recovery.js`：`saved` 有认领时按宿主日志判定；`admitted`/`seen` 只按证据推进 | `delivery-recovery.test.mjs` |
-| 已保存未投递的输入可继续投递；已消费输入不重复派发为新业务命令 | `redeliverSaved` 用同一 `messageId`/`requestId` 重投；`admitted`/`seen` 永不重投（`restarted.calls.prompt` 断言为 0） | `delivery-recovery.test.mjs` |
-| 无法确认结果时进入等待核查并向用户说明，不承诺外部副作用恰好执行一次 | `needs_attention`（`cannot-confirm-delivery` / `session-ended` / `invalid-target` 等；核查失败原因写在 `detail`/`basis`）+ 恢复报告 + 任务视图 `deliveryRecovery.needsAttention` + 票 11 待处理通知 | `delivery-recovery.test.mjs` |
-| 恢复过程中不创建重复任务、不覆盖其他任务状态 | 恢复只读旧事实 + 守卫式写入（状态/认领未变才应用）；不调用 `createSession`；另一任务事实逐字段不变 | `delivery-recovery.test.mjs` |
-| 任务/尝试/会话失效时如实标注、不静默丢弃 | `invalid-target` / `attempt-ended` / `task-missing` / `session-missing` / `session-ended`，消息记录保留 | `delivery-recovery.test.mjs` |
-| 恢复报告可查询 | `state.recovery.latest` + `getRecoveryReport()` + `GET /api/central-agent/delivery-recovery` + `POST /api/central-agent/delivery-recover` | `delivery-recovery.test.mjs` |
-| 真实宿主可提供核查证据 | `HostSessionGateway.inspectDelivery`（只读会话持久化日志，不调用模型） | `host-gateway.test.mjs` |
-
 ## 票 11 验收项对应
 
 | 验收项 | 落点 | 测试 |
@@ -646,6 +708,18 @@ node --test "tests/*.test.mjs"
 | 普通进度只落记录，关键事件主动通知；证据按需展开 | `notifications.js` + 服务关键事件钩子；`listNotifications`；详情走 `getTask` | `recovery.test.mjs` |
 | 恢复后的任务操作作用于原任务与原执行会话绑定，不产生影子任务 | 原任务 `attemptIds` / `handoff.from.attemptId` 绑定；`state.tasks` 数量不变 | `recovery.test.mjs` |
 | 任务/尝试不可用（缺失、版本不符）如实标注 | `current-attempt-missing`、`orphan-*`、`store/bad-version` | `recovery.test.mjs` |
+
+## 票 13 验收项对应
+
+| 验收项 | 落点 | 测试 |
+| --- | --- | --- |
+| 停止先持久阻止该任务的后续派发，再对活动执行发起取消 | `requestStop` 原子写 `stopEpoch`/`stopping` 后才调用 `cancelSession`；栅栏错误码覆盖分析/补充/批准/实施/审查 | `stop.test.mjs`（取消回调中核对落盘状态）、`stop-routes.test.mjs` |
+| 处置残留待处理输入、后台操作与迟到唤醒；未取得停止证据时状态保持核实中 | 队列项 `updateQueue(remove)`/消息 `superseded`；`jobs.kill`/`subagents.interrupt`；`verifyStop` 与 `verification.issues`；迟到报告只进历史 | `stop.test.mjs`、`stop-host-gateway.test.mjs` |
+| 不自动回滚已有改动，报告停止时已产生的文件与外部影响 | `effects.rollback='not-performed'`；报告 worktree/实施会话/基线/消息计数；不调用 git 端口 | `stop.test.mjs` |
+| 停止结果分为已确认停止、仍在取消、无法停止，并说明原因 | `stopped` / `stopping` / `stop_failed` + `verification.issues`（fatal/residual）+ `attention.code`；`stopped`/`stop_failed` 产生 `stop` 通知 | `stop.test.mjs`、`stop-routes.test.mjs` |
+| 单个任务停止不影响其他已获准任务的正常执行 | 停止只作用于该任务的尝试与栅栏；其他任务照常补充/分析/审查 | `stop.test.mjs` |
+| 再次核实与停止后显式恢复 | `verifyStop`（stopping/stop_failed → stopped 幂等）；`resumeTask` 解除栅栏且代次/批准/证据不变 | `stop.test.mjs`、`stop-routes.test.mjs` |
+| 停止结果进入恢复包，换中枢会话后可继续核实/恢复 | `capabilities.stop=true`、`phase='stop'`、`recentStops`、`pendingDecisions` 的 `verify-stop`/`resume-task` | `stop.test.mjs` |
 
 ## 票 12 验收项对应
 
@@ -693,7 +767,12 @@ node --test "tests/*.test.mjs"
 - **知识背景包上限与展示**：默认上限是工程选择（可配置）；无客户端知识面板/证据抽屉，只通过任务视图与提示词暴露。
 - **客户端面板与批准 UI**：无对话主区、侧栏、证据抽屉、批准按钮；批准/开始实施/补充/恢复只有服务函数与 HTTP 路由。路由层没有鉴权与 Origin 校验（由宿主连接层负责）。
 - **通知投递与确认**：只生成持久化通知记录并支持读取，**未实现投递状态流转（ack）、按通知唤醒宿主模型或面板角标**。待处理通知会一直保留；后续票需要定义“已投递/已确认”并清理，避免把记录当已通知。
-- **停止（13）**：未实现；`recentStops` 当前恒为空、`capabilities.stop=false`，`notifications` 尚无 `stop` 生产者。
+- **停止（13）已实现，但有明确降级**：
+  - 取消是**尽力**语义：宿主 `cancel` 只保证取消已请求；没有后续宿主状态证据时任务停在 `stopping`，需要 `verifyStop` 反复核实，不会自动宣称已停止。
+  - 宿主未挂载 `jobs` / `subagents` 服务时后台操作不可核查，停止保持 `stopping`（`background-unverifiable`），需用户再次核实或显式恢复/放弃。
+  - 停止确认后恢复只解除栅栏，**不复活已终止的执行尝试**（任务进入 `needs_attention`）；同一任务重新派发属后续票据。
+  - 停止不核查执行会话内部的文件改动与外部副作用（票 18），只报告中枢已有事实，`effects.externalEffects.unverified=true`。
+  - 后台任务/子会话的处置依赖宿主 `ctx.jobs.kill` / `ctx.subagents.interrupt` 的可用性与权限，失败项如实进 `verification.issues`，不宣称已停止。
 - **崩溃对账与副作用核查（18）**：未实现；恢复包只给记录视图，不判定 in-flight 尝试存活、不核查提交/合并等副作用，`capabilities.crashReconciliation=false`。旧尝试迟到结果处理仍依赖既有 `requestId`/`running` 校验与历史表。
 - **恢复包上限**：任务 50 条、通知 20 条、失败 5 条为 v0.1 默认；任务/通知省略数量在 `summary.omittedTaskCount` / `summary.omittedNotifications` 报告，最近失败只保留最近 5 条。
 - **真实用户动作注册表**：`userActionResolver` 端口已定义并 fail closed，但**真实 DSH 侧尚未接入**。未注入时批准一律 403；接入后应把宿主记录的按钮/菜单动作 ID 绑定到 `{ taskId, kind: 'plan-approval' }`。
@@ -710,16 +789,6 @@ node --test "tests/*.test.mjs"
 - **单文件存储**：未做迁移框架、并发多进程写入、审计导出；追加表对旧 state.json 向后兼容（`STORE_VERSION` 未变），`history` 最多保留 500 条（超出丢最旧），`recovery.runs` 最多保留 20 次摘要、报告最多列出 500 条消息判定。
 - **工作区仓库根校验**：进入实施要求已批准工作区就是 Git 仓库根；仓库子目录暂不支持（避免 worktree 覆盖批准范围外文件）。
 - **授权来源（验收）**：`accept` 的 `by` 由调用方传入，不代表宿主真实用户事件鉴权；契约 §3「批准只来自宿主记录的用户动作」在批准端口层已 fail closed，但验收动作尚未接入真实用户事件。
-
-## 知识背景包（票 21）
-
-- 端口：`knowledgeSource`（`readPolicy / readMasterIndex / readTopicIndex / readArticle / listDirectory`），可经 `config.knowledge.source` 或 `config.deps.knowledge` 注入；文件实现只读打开、路径限制在给定根内。
-- 读取顺序强制 `policy → master-index → topic-index → article`，`trace[]` 记录实际路径、读取时间与结果；政策不可读时**不读索引**。
-- 最小背景包：默认主题 3 / 条目 8 / 摘要总字符 2000 / 单条 240，可配置；超限标 `truncated` 与 `omitted[].reason`，不整库加载。
-- 项目隔离：`## 全局` 与 `## 项目：<key>` 分范围；无关项目条目进 `omitted(project-mismatch)`，范围未知一律隔离。
-- 缺口：`missingPolicy / missingIndex / missingArticle / parseError`；政策或索引不可读 → `status=degraded` 且标注「无知识依据」，任务仍派发，不编造、不自行修复索引。
-- 派发时只把引用与摘要写入 `task.knowledge` 与提示词，文章正文不进任务记录、提示词与 `state.json`。
-- **当前真实 Vault 未接入**：政策、主索引、主题索引与整理 Skill 入口缺失（见 `research/vault-readiness.md`），默认部署必然降级为 `missingPolicy`；索引 Markdown 解析格式为可测试的临时约定，真实格式就绪后需替换解析器。
 
 ## 与执行契约的差异 / 待裁决
 
@@ -742,7 +811,7 @@ node --test "tests/*.test.mjs"
 17. **通知投递状态**：契约 §10 的 `notifications` 含“已投递状态”；本实现只记录 `pending`，没有 ack/投递状态流转与唤醒机制。属后续票（与票 17 的消息消费证据相邻）。
 18. **恢复包范围与上限**：契约只列恢复内容，未规定条数/排序。本实现按 `updatedAt` 倒序、任务 50 / 通知 20 / 最近失败 5，省略数量在 `summary` 报告；已完成任务不进入活跃索引，用查询接口读取详情。
 19. **恢复包不等价于对账**：契约 §6 的恢复顺序包含 in-flight 核查与副作用核查；票 11 只做“记录视图 + 缺口报告”，票 18 才做对账。`capabilities` 明确标注，避免把“能恢复任务索引”当成“已确认执行结果”。
-20. **存储版本**：`state.json` 顶层版本保持 1，通过追加表与记录级 `version` 兼容旧数据；`implementationReview` 与 `selfReport`/`objectiveVerification` 都是任务上的追加字段，旧数据缺失即视为未审查。正式的 schema 迁移策略仍未定（票 11 恢复需要载入这些事实）。
+20. **存储版本**：`state.json` 顶层版本保持 1，通过追加表与记录级 `version` 兼容旧数据；`implementationReview`、`selfReport`/`objectiveVerification` 与停止字段都是追加字段，旧数据缺失即视为未审查/未停止。正式的 schema 迁移策略仍未定（票 11 恢复需要载入这些事实）。
 21. **背景包上限**：契约要求上限按模型上下文窗口确定、不凭空固定。本实现给工程默认值（主题 3 / 条目 8 / 摘要总字符 2000 / 单条摘要 240）并允许配置，但具体数值仍需模型侧确认。
 22. **索引格式**：`parseMarkdownIndex` 的链接条目与 `## 全局` / `## 项目：<key>` 范围约定是临时约定，不是真实政策；真实入口就绪后必须替换解析器并回归，否则只能维持降级。
 23. **项目归属匹配**：当前按工作区目录名或路径后缀（忽略大小写）匹配 `项目：<key>`；多项目别名、同一仓库子目录、多工作区总任务的项目归属尚无契约，需后续确认。

@@ -24,6 +24,7 @@ import {
 import { appendHistory } from './history.js'
 import { parseExecutionQuestion, parseFollowupAck } from './followup-parser.js'
 import { buildFollowupPrompt } from './prompts.js'
+import { assertDispatchAllowed } from './stop-epoch.js'
 
 export const FOLLOWUP_KINDS = Object.freeze(['supplement', 'correction', 'answer'])
 
@@ -55,6 +56,8 @@ function payloadMatches(record, { taskId, kind, hash, questionId }) {
 }
 
 function resolveTarget(state, task, { kind, questionId }) {
+  // 停止栅栏优先：停止后补充通道一律拒绝（票 13）。
+  assertDispatchAllowed(task, { action: 'followup' })
   if (!nonEmptyString(task.currentAttemptId)) {
     throw new ConflictError('task-has-no-attempt', '该任务还没有绑定的执行尝试；先派发任务再补充要求', {
       details: { taskId: task.id, status: task.status },

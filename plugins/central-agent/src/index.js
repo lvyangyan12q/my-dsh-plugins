@@ -9,10 +9,10 @@
  * 要求/回答问题」、「方案批准 → 显式开始修改 → 确认基线、创建/复用 worktree → 受限实施
  * 会话 → 实施结果独立只读审查 → 原批准范围内自动返工一轮并复审」、「换中枢会话 →
  * 恢复包 + 通知分级」、「输入投递中断后的恢复对账（重启时自动跑一次）」、
- * 「按 Wiki 索引提供最小背景包」与「审查通过/验收后的独立复盘草稿 + 用户确认只写任务记录」
- * 七个切片。
- * 停止（13）、验收/集成（15）、清理（16）、崩溃对账（18）、跨工作区（19/20）、
- * 知识维护（23）与知识复用验证（24）属后续票据，未实现。
+ * 「按 Wiki 索引提供最小背景包」、「审查通过/验收后的独立复盘草稿 + 用户确认只写任务记录」
+ * 与「停止任务 → 禁止新派发 → 取消/处置残留 → 三态核实 → 显式恢复」八个切片。
+ * 验收/集成（15）、清理（16）、崩溃对账（18）、跨工作区（19/20）、知识维护（23）与
+ * 知识复用验证（24）属后续票据，未实现。
  */
 import { join } from 'node:path'
 import { createTaskStore } from './task-store.js'
@@ -47,6 +47,18 @@ export {
   retrospectiveView,
 } from './retrospective-draft.js'
 export { buildRecoveryPackage, RECOVERY_VERSION } from './recovery.js'
+export { StopCoordinator } from './stop-service.js'
+export {
+  STOP_STATUSES,
+  STOP_FENCE_STATUSES,
+  STOP_DISPATCH_ERROR_CODES,
+  assertDispatchAllowed,
+  currentStopEpoch,
+  isAttemptEpochCurrent,
+  isStopFenced,
+  stopFenceCode,
+  stopRecord,
+} from './stop-epoch.js'
 export {
   recordNotification,
   listNotifications,

@@ -20,6 +20,7 @@ import { MESSAGE_STATES, advanceMessageRecord, isGradedMessage } from './message
 import { appendHistory } from './history.js'
 import { buildFollowupPrompt } from './prompts.js'
 import { parseFollowupAck } from './followup-parser.js'
+import { isStopFenced } from './stop-epoch.js'
 
 export const DELIVERY_RECOVERY_VERSION = 1
 
@@ -79,6 +80,12 @@ function resolveTarget(state, record) {
   const gaps = []
   if (!task) {
     gaps.push({ code: 'task-missing', detail: `任务 ${record.taskId} 不存在；消息保留，等待人工决定` })
+  } else if (isStopFenced(task)) {
+    // 票 13：停止栅栏生效后，恢复流程不得把消息重投成新的业务命令。
+    gaps.push({
+      code: 'task-stopped',
+      detail: `任务 ${record.taskId} 处于停止状态（${task.stop?.status ?? task.status}）；不恢复投递，等待用户恢复或放弃`,
+    })
   }
   if (!attempt) {
     gaps.push({ code: 'attempt-missing', detail: `执行尝试 ${record.attemptId} 不存在；消息保留，等待人工决定` })

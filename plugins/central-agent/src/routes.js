@@ -18,6 +18,9 @@ export const ROUTES = [
   { name: 'follow-ups', method: 'GET', path: '/api/central-agent/follow-ups' },
   { name: 'approve', method: 'POST', path: '/api/central-agent/approve' },
   { name: 'implement', method: 'POST', path: '/api/central-agent/implement' },
+  { name: 'stop', method: 'POST', path: '/api/central-agent/stop' },
+  { name: 'stop-verify', method: 'POST', path: '/api/central-agent/stop-verify' },
+  { name: 'resume', method: 'POST', path: '/api/central-agent/resume' },
   // 票 17：投递恢复报告与显式恢复（重启后由插件自动跑一次，这里也可手动触发）。
   // 注意与票 11 的换会话恢复包（`/recovery`）区分：这里是消息投递对账。
   { name: 'delivery-recovery', method: 'GET', path: '/api/central-agent/delivery-recovery' },
@@ -37,6 +40,9 @@ const POST_ROUTES = new Set([
   'delivery-recover',
   'retrospective-confirm',
   'retrospective-run',
+  'stop',
+  'stop-verify',
+  'resume',
 ])
 // 无需参数的动作端点：允许空 body。
 const OPTIONAL_BODY_ROUTES = new Set(['delivery-recover', 'retrospective-run'])
@@ -145,6 +151,22 @@ export async function handleRoute(name, service, request, unavailableReason = nu
             baselinePolicy: body.baselinePolicy,
             handoffReason: body.handoffReason,
           })
+          return json(200, result)
+        }
+        case 'stop': {
+          const result = await service.stopTask(requireTaskId(body), {
+            reason: body.reason,
+            by: body.by,
+            waitTimeoutMs: body.waitTimeoutMs,
+          })
+          return json(200, result)
+        }
+        case 'stop-verify': {
+          const result = await service.verifyStop(requireTaskId(body), { waitTimeoutMs: body.waitTimeoutMs })
+          return json(200, result)
+        }
+        case 'resume': {
+          const result = await service.resumeTask(requireTaskId(body), { by: body.by, note: body.note })
           return json(200, result)
         }
         case 'delivery-recover': {

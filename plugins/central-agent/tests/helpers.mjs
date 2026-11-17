@@ -51,9 +51,26 @@ export function createFakeIds(start = 0) {
  * - `behavior.actualSessionId` 模拟宿主返回与请求不同的会话身份。
  * - `behavior.readOnlyEnforced=false` 模拟宿主无法确认 read-only 生效（服务必须 fail closed）。
  * - `behavior.createThrows/promptThrows` 模拟派发失败。
+ *
+ * 停止端口（票 13）：
+ * - `calls.cancel / calls.inspect / calls.removePending / calls.inspectBackground / calls.cancelBackground`
+ *   记录服务层实际调用的停止动作；`onCancel` 钩子用于断言“先持久推进 stopEpoch/stopping，再取消”。
+ * - `setSessionState(sessionId, patch)` 配置宿主侧状态（active/running/queue/pendingInput）；
+ *   `cancelResult` 为 `accepted`（默认）/ `not-found` / `subagent-owned` / `throws`。
+ * - `setBackground(sessionId, { jobs, subagents, supported? })` 模拟后台任务与子会话。
+ * - `inspectUnsupported / removeUnsupported / backgroundUnsupported` 模拟宿主缺少对应能力。
  */
 export function createFakeGateway({ actualSessionId = (request) => `host-${request.sessionId}` } = {}) {
-  const calls = { create: [], prompt: [] }
+  const calls = {
+    create: [],
+    prompt: [],
+    cancel: [],
+    inspect: [],
+    removePending: [],
+    inspectBackground: [],
+    cancelBackground: [],
+    waitIdle: [],
+  }
   const behavior = {
     actualSessionId,
     readOnlyEnforced: true,
@@ -61,10 +78,55 @@ export function createFakeGateway({ actualSessionId = (request) => `host-${reque
     createThrows: null,
     promptThrows: null,
     promptAccepted: true,
+    onCancel: null,
+    cancelResult: 'accepted',
+    cancelLeavesRunning: false,
+    inspectUnsupported: false,
+    inspectErrors: new Map(),
+    removeUnsupported: false,
+    removeResult: 'accepted',
+    backgroundUnsupported: false,
   }
+  /** @type {Map<string, { active: boolean, running: boolean, queue: object[], pendingInput: string[] }>} */
+  const sessionStates = new Map()
+  /** @type {Map<string, { supported: object, jobs: object[], subagents: object[], errors: object[] }>} */
+  const backgrounds = new Map()
+
+  const newState = () => ({ active: true, running: false, queue: [], pendingInput: [] })
+  const stateOf = (sessionId) => {
+    if (!sessionStates.has(sessionId)) sessionStates.set(sessionId, newState())
+    return sessionStates.get(sessionId)
+  }
+  const backgroundOf = (sessionId) => {
+    if (!backgrounds.has(sessionId)) {
+      backgrounds.set(sessionId, { supported: { jobs: true, subagents: true }, jobs: [], subagents: [], errors: [] })
+    }
+    return backgrounds.get(sessionId)
+  }
+  const queueView = (state) =>
+    Array.isArray(state.queue)
+      ? state.queue.map((item) => ({
+          itemId: item.itemId ?? item.id,
+          rpcId: item.rpcId ?? null,
+          placement: item.placement ?? 'queued',
+        }))
+      : null
+
   return {
     calls,
     behavior,
+    setSessionState(sessionId, patch = {}) {
+      Object.assign(stateOf(sessionId), clone(patch))
+      return stateOf(sessionId)
+    },
+    sessionState(sessionId) {
+      return clone(stateOf(sessionId))
+    },
+    setBackground(sessionId, config = {}) {
+      const current = backgroundOf(sessionId)
+      Object.assign(current, clone(config))
+      return current
+    },
     async createSession(request) {
       calls.create.push(clone(request))
       if (behavior.createThrows) throw behavior.createThrows
@@ -72,8 +134,10 @@ export function createFakeGateway({ actualSessionId = (request) => `host-${reque
         typeof behavior.actualSessionId === 'function'
           ? behavior.actualSessionId(request, calls.create.length - 1)
           : behavior.actualSessionId
+      const sessionId = actual ?? request.sessionId
+      sessionStates.set(sessionId, newState())
       return {
-        sessionId: actual ?? request.sessionId,
+        sessionId,
         workspaceId: behavior.workspaceId,
         sandboxMode: request.sandboxMode,
         readOnlyEnforced: behavior.readOnlyEnforced,
@@ -82,7 +146,103 @@ export function createFakeGateway({ actualSessionId = (request) => `host-${reque
     async prompt(request) {
       calls.prompt.push(clone(request))
       if (behavior.promptThrows) throw behavior.promptThrows
+      // 宿主接纳提示即进入回合：停止核查默认应看到 running（取消后才收敛）。
+      stateOf(request.sessionId).running = true
       return { accepted: behavior.promptAccepted }
+    },
+    // ------------------------------------------------------------ 停止端口
+    async cancelSession({ sessionId } = {}) {
+      calls.cancel.push({ sessionId })
+      if (behavior.onCancel) await behavior.onCancel({ sessionId })
+      const result = behavior.cancelResult
+      if (result === 'not-found') return { accepted: false, code: 'session/not-found' }
+      if (result === 'subagent-owned') {
+        return { accepted: false, code: 'session/agent-busy', message: 'session is owned by subagent routing' }
+      }
+      if (result === 'throws') throw new Error('cancel transport failed')
+      const state = stateOf(sessionId)
+      if (!behavior.cancelLeavesRunning) state.running = false
+      return { accepted: true }
+    },
+    async inspectSession({ sessionId } = {}) {
+      calls.inspect.push({ sessionId })
+      if (behavior.inspectUnsupported) return { supported: false }
+      const injected = behavior.inspectErrors.get(sessionId)
+      if (injected) return { supported: true, error: clone(injected) }
+      const state = sessionStates.get(sessionId)
+      if (!state) {
+        return { supported: true, available: false, cold: true, active: false, running: false, queue: null, pendingInput: [] }
+      }
+      return {
+        supported: true,
+        available: true,
+        active: state.active !== false,
+        running: state.running === true,
+        queue: queueView(state),
+        pendingInput: [...(state.pendingInput ?? [])],
+      }
+    },
+    async removePendingInput({ sessionId, itemId } = {}) {
+      calls.removePending.push({ sessionId, itemId })
+      if (behavior.removeUnsupported) return { accepted: false, code: 'host-queue-removal-unavailable' }
+      if (behavior.removeResult === 'not-found') {
+        return { accepted: false, code: 'session/queue-item-not-found' }
+      }
+      if (behavior.removeResult === 'throws') throw new Error('queue removal failed')
+      const state = stateOf(sessionId)
+      const before = Array.isArray(state.queue) ? state.queue.length : 0
+      state.queue = (state.queue ?? []).filter((item) => (item.itemId ?? item.id) !== itemId)
+      return { accepted: state.queue.length < before || before === 0 }
+    },
+    async waitForSessionIdle({ sessionId, timeoutMs = 0 } = {}) {
+      calls.waitIdle.push({ sessionId, timeoutMs })
+      const state = sessionStates.get(sessionId)
+      if (!state) {
+        return { supported: true, reason: 'idle', state: { active: false, running: false, queue: null, pendingInput: [] } }
+      }
+      return {
+        supported: true,
+        reason: state.running ? 'timeout' : 'idle',
+        state: {
+          active: state.active !== false,
+          running: state.running === true,
+          queue: queueView(state),
+          pendingInput: [...(state.pendingInput ?? [])],
+        },
+      }
+    },
+    async inspectBackground({ sessionId } = {}) {
+      calls.inspectBackground.push({ sessionId })
+      if (behavior.backgroundUnsupported) {
+        return { supported: { jobs: false, subagents: false }, jobs: [], subagents: [], errors: [] }
+      }
+      const current = backgroundOf(sessionId)
+      return clone({
+        supported: current.supported ?? { jobs: true, subagents: true },
+        jobs: current.jobs ?? [],
+        subagents: current.subagents ?? [],
+        errors: current.errors ?? [],
+      })
+    },
+    async cancelBackground({ sessionId } = {}) {
+      calls.cancelBackground.push({ sessionId })
+      const current = backgroundOf(sessionId)
+      const killed = []
+      const interrupted = []
+      current.jobs = (current.jobs ?? []).map((job) => {
+        if (job.status !== 'running' && job.status !== 'stopping') return job
+        killed.push(job.id)
+        return { ...job, status: 'killed' }
+      })
+      current.subagents = (current.subagents ?? []).map((child) => {
+        if (child.activity !== 'running') return child
+        interrupted.push(child.sessionId)
+        return { ...child, activity: 'inactive' }
+      })
+      return {
+        jobs: { killed, failed: [] },
+        subagents: { interrupted, failed: [] },
+      }
     },
   }
 }
@@ -222,6 +382,30 @@ export async function driveToImplemented(h, { actionId = 'impl-action-1', planVe
   if (started.outcome !== 'implementation_started') throw new Error(`进入实施失败：${started.outcome}`)
   const implAttempt = started.task.attempts.find((attempt) => attempt.kind === 'implementation')
   return { h, task: started.task, implAttempt, implSession: started.task.implementation.sessionId }
+}
+
+/**
+ * 把任务推进到 `implementing`：分析 → 审查 → 批准 → 开始修改（worktree + 实施会话）。
+ * 返回任务视图（含 worktree / implementation）。用于停止测试核查“已产生的影响”。
+ */
+export async function driveToImplementationStarted(
+  h,
+  { actionId = 'user-action-stop', scopeSummary = '只调整入口装配', handoffReason = '转入实施' } = {},
+) {
+  const reviewed = await driveToReviewed(h)
+  h.userActionResolver.register(actionId, { taskId: reviewed.id })
+  const approved = await h.service.approvePlan(reviewed.id, {
+    planVersion: reviewed.plan.version,
+    scopeSummary,
+    actionId,
+  })
+  if (approved.outcome !== 'approved') throw new Error(`批准未生效：${approved.outcome}`)
+  const started = await h.service.startImplementation(reviewed.id, {
+    planVersion: reviewed.plan.version,
+    handoffReason,
+  })
+  if (started.outcome !== 'implementation_started') throw new Error(`实施未开始：${started.outcome}`)
+  return started.task
 }
 
 /**
