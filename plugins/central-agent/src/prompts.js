@@ -39,8 +39,7 @@ export function buildAnalysisPrompt({ description, workspace }) {
   ].join('\n')
 }
 
-export function buildReviewPrompt({ description, workspace, report }) {
-  return [
+export function buildReviewPrompt({ description, workspace, report }) {  return [
     '你是中枢任务的独立只读审查会话，独立于执行会话。',
     `工作区：${workspace}`,
     '',
@@ -71,5 +70,36 @@ export function buildReviewPrompt({ description, workspace, report }) {
       2,
     ),
     '```',
+  ].join('\n')
+}
+
+/**
+ * 实施会话提示词：只交付已批准的范围、版本与证据引用，并把修改限制在任务 worktree。
+ * 权限边界仍由 sandbox 模式（workspace-write）与协调层记录保证，提示词不是权限。
+ */
+export function buildImplementationPrompt({ description, workspace, worktree, approval, plan }) {
+  return [
+    '你是中枢任务的受限实施会话。方案已获用户批准，现在开始修改代码。',
+    `原工作区（只读参考，不要在其中修改）：${workspace}`,
+    `任务 worktree（唯一允许修改的位置）：${worktree.path}`,
+    `任务分支：${worktree.branch}`,
+    `基线提交：${worktree.baseCommit}`,
+    '',
+    '任务需求：',
+    description,
+    '',
+    `已批准方案版本：${approval.planVersion}`,
+    `批准范围摘要：${approval.scopeSummary}`,
+    `批准工作区：${(approval.workspaces ?? []).join(', ')}`,
+    '',
+    '方案证据引用：',
+    evidenceSection(plan?.evidence),
+    '',
+    '边界：',
+    '- 只在上述任务 worktree 内修改；不得修改原工作区，不得创建额外 worktree。',
+    '- 仅在已批准的范围摘要内改动；需要扩大范围、新增工作区或外部副作用时停下并报告。',
+    '- 不执行合并、推送、部署；不删除分支或 worktree。',
+    '- 保持改动可审查：说明改了哪些文件、为什么、如何验证。',
+    '- 不输出完整命令日志或长段转录；中枢只接收摘要与证据引用。',
   ].join('\n')
 }
