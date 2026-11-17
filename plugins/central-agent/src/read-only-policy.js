@@ -62,8 +62,9 @@ export function isImplementationAction(action) {
 
 /**
  * 在某个执行尝试上校验动作是否允许。
- * 只读尝试上出现实施类动作时抛出 403 read-only-violation（协调层拒绝，无副作用）。
- * @param {{ id?: string, sandboxMode?: string } | null | undefined} attempt
+ * 只读尝试（sandbox=read-only 或实施审查尝试）上出现实施类动作时抛出
+ * 403 read-only-violation（协调层拒绝，无副作用）。
+ * @param {{ id?: string, sandboxMode?: string, phase?: string } | null | undefined} attempt
  * @param {string} action
  * @returns {{ allowed: true, action: string }}
  */
@@ -72,9 +73,16 @@ export function assertActionAllowed(attempt, action) {
   if (!attempt) {
     throw new BadRequestError('invalid-attempt', '没有可用的执行尝试', { details: { field: 'attempt' } })
   }
-  if (attempt.sandboxMode === READ_ONLY && IMPLEMENTATION_SET.has(normalized)) {
+  // 审查尝试按一次性只读上下文处理：即使宿主 sandbox 记录异常，也不允许实施类动作。
+  const readOnlyAttempt = attempt.sandboxMode === READ_ONLY || attempt.phase === 'implementation'
+  if (readOnlyAttempt && IMPLEMENTATION_SET.has(normalized)) {
     throw new ReadOnlyViolationError(`只读尝试拒绝实施类动作：${normalized}`, {
-      details: { attemptId: attempt.id ?? null, action: normalized, sandboxMode: attempt.sandboxMode },
+      details: {
+        attemptId: attempt.id ?? null,
+        action: normalized,
+        sandboxMode: attempt.sandboxMode ?? null,
+        phase: attempt.phase ?? null,
+      },
     })
   }
   return { allowed: true, action: normalized }

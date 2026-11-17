@@ -116,6 +116,7 @@ export function buildReviewPrompt({ description, workspace, report }) {
 /**
  * 实施会话提示词：只交付已批准的范围、版本与证据引用，并把修改限制在任务 worktree。
  * 权限边界仍由 sandbox 模式（workspace-write）与协调层记录保证，提示词不是权限。
+ * 输出必须包含结构化实施报告：它是执行自报，后续由独立审查读取实际差异核对。
  */
 export function buildImplementationPrompt({ description, workspace, worktree, approval, plan }) {
   return [
@@ -141,5 +142,152 @@ export function buildImplementationPrompt({ description, workspace, worktree, ap
     '- 不执行合并、推送、部署；不删除分支或 worktree。',
     '- 保持改动可审查：说明改了哪些文件、为什么、如何验证。',
     '- 不输出完整命令日志或长段转录；中枢只接收摘要与证据引用。',
+    '',
+    '完成后输出且仅输出一个 JSON 代码块（可附一句说明），结构：',
+    JSON_FENCE,
+    JSON.stringify(
+      {
+        kind: 'implementation',
+        summary: '不超过 200 字的改动摘要',
+        changes: [{ path: '相对任务工作区的改动文件路径', note: '改动说明（可选）' }],
+        verification: [{ command: '执行的验证命令', result: '结果摘要', outputRef: '输出引用（可选）' }],
+        unverified: ['你没能验证的项'],
+        evidence: [{ path: '相对工作区的文件路径', lineStart: 1, lineEnd: 10 }],
+      },
+      null,
+      2,
+    ),
+    '```',
+  ].join('\n')
+}
+
+/** 实施审查提示词：独立只读审查真实差异与验证证据，不接收完整转录。 */
+export function buildImplementationReviewPrompt({
+  description,
+  workspace,
+  worktree,
+  approval,
+  selfReport,
+  objectiveVerification,
+  unverified,
+  round,
+  maxReworks,
+  previousReview,
+}) {
+  const lines = [
+    '你是中枢任务的独立审查会话，独立于实施会话。本轮审查对象是**实施结果**，不是执行者总结。',
+    `原工作区（只读参考）：${workspace}`,
+    `任务 worktree（实施改动所在，只读审查）：${worktree?.path ?? ''}`,
+    `任务分支：${worktree?.branch ?? ''}`,
+    `基线提交：${worktree?.baseCommit ?? ''}`,
+    '',
+    '被审查任务需求：',
+    description,
+    '',
+    `已批准方案版本：${approval?.planVersion ?? ''}`,
+    `批准范围摘要：${approval?.scopeSummary ?? ''}`,
+    `批准工作区：${(approval?.workspaces ?? []).join(', ')}`,
+    '',
+    `审查轮次：第 ${round} 轮（原批准范围内最多自动返工 ${maxReworks} 轮后复审）`,
+    '',
+    '执行会话自报（只是待核对线索，不是验收证据）：',
+    JSON.stringify(
+      selfReport
+        ? {
+            status: selfReport.status,
+            summary: selfReport.summary,
+            changes: selfReport.changes,
+            verification: selfReport.verification,
+            unverified: selfReport.declaredUnverified,
+          }
+        : null,
+      null,
+      2,
+    ),
+    '',
+    '协调层读取的实际差异（客观验证输入，来自 git 端口）：',
+    JSON.stringify(objectiveVerification, null, 2),
+    '',
+    '协调层记录的未验证项：',
+    evidenceSection(unverified),
+    '',
+  ]
+  if (previousReview) {
+    lines.push(
+      `上一轮审查结论（${previousReview.verdict}）：${previousReview.summary ?? ''}`,
+      '上一轮阻断项：',
+      evidenceSection(previousReview.blocking),
+      '',
+      '本次复审请逐条确认上一轮阻断项是否已被实际差异解决；未被解决仍判 blocked。',
+      '',
+    )
+  }
+  lines.push(
+    '边界：',
+    '- 只读审查：不得修改实现代码或任何文件；不得 git 提交/分支/合并/推送；不得部署、数据库写入等外部副作用。',
+    '- 读取实际差异（git diff / 文件内容）与验证证据逐条核对；不能只依据执行会话自报。',
+    '- 如宿主允许，可运行已批准的只读验证命令并只保留限定输出；任何写入都属边界违例。',
+    '- 若需要扩大批准范围、新增工作区或外部副作用才能修复，不要自行修改：判定 blocked 并设置 scopeExpansion:true。',
+    '- 若你的报告声称产生了写结果，本次审查判为边界违例，不会解释为通过。',
+    '',
+    '完成后输出且仅输出一个 JSON 代码块，结构：',
+    JSON_FENCE,
+    JSON.stringify(
+      {
+        kind: 'review',
+        verdict: 'passed 或 blocked',
+        summary: '不超过 200 字的审查结论',
+        blocking: [{ issue: '阻断问题', evidence: ['支撑该问题的相对路径'] }],
+        scopeExpansion: false,
+        unverified: ['你没能核实的项'],
+      },
+      null,
+      2,
+    ),
+    '```',
+  )
+  return lines.join('\n')
+}
+
+/** 自动返工提示词：把审查阻断项交回**原实施会话**，仍限制在同一 worktree 与批准范围。 */
+export function buildReworkPrompt({ description, worktree, approval, issues, round, maxReworks }) {
+  return [
+    '你是中枢任务的受限实施会话。独立审查在原批准范围内发现阻断问题，需要你在同一任务 worktree 内修复。',
+    `任务 worktree（唯一允许修改的位置）：${worktree?.path ?? ''}`,
+    `任务分支：${worktree?.branch ?? ''}`,
+    `基线提交：${worktree?.baseCommit ?? ''}`,
+    '',
+    '任务需求：',
+    description,
+    '',
+    `已批准方案版本：${approval?.planVersion ?? ''}`,
+    `批准范围摘要：${approval?.scopeSummary ?? ''}`,
+    `批准工作区：${(approval?.workspaces ?? []).join(', ')}`,
+    '',
+    `自动返工轮次：第 ${round} 轮（最多 ${maxReworks} 轮；本轮修复后会再次独立复审）`,
+    '',
+    '独立审查阻断项（必须逐条处理）：',
+    evidenceSection(issues),
+    '',
+    '边界：',
+    '- 只在原批准范围与同一任务 worktree 内修复；不得扩大范围、新增工作区或产生外部副作用。',
+    '- 不执行合并、推送、部署；不删除分支或 worktree；不新建会话。',
+    '- 若问题无法在批准范围内修复，输出 kind:"question" 的 JSON 说明需要用户决定，不要自行扩大范围。',
+    '- 修复后再次输出结构化实施报告（执行自报，供下一轮独立审查核对）。',
+    '',
+    '完成后输出且仅输出一个 JSON 代码块，结构：',
+    JSON_FENCE,
+    JSON.stringify(
+      {
+        kind: 'implementation',
+        summary: '不超过 200 字的修复摘要',
+        changes: [{ path: '相对任务工作区的改动文件路径', note: '改动说明（可选）' }],
+        verification: [{ command: '执行的验证命令', result: '结果摘要', outputRef: '输出引用（可选）' }],
+        unverified: ['你没能验证的项'],
+      },
+      null,
+      2,
+    ),
+    '```',
   ].join('\n')
 }
