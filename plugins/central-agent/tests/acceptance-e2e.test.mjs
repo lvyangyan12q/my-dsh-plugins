@@ -530,14 +530,10 @@ test('E2E 跨工作区：统一方案→逐子任务 worktree 实施→独立审
   const started = await h.service.startImplementation(taskId, { baselinePolicy: 'head-only' })
   assert.equal(started.outcome, 'implementation_started')
   view = started.task
-  const repoByWorkspace = new Map([
-    [repoA, repoA],
-    [repoB, repoB],
-  ])
   for (const subtask of view.subtasks) {
     const worktree = subtask.worktree
     assert.ok(worktree, `子任务 ${subtask.id} 应有 worktree`)
-    const repoPath = repoByWorkspace.get(subtask.workspace.path)
+    const repoPath = [repoA, repoB].find((candidate) => samePath(candidate, subtask.workspace.path))
     assert.ok(repoPath, '子任务工作区应为验收用临时仓库')
     assert.ok(samePath(worktree.repoPath, repoPath), 'worktree 绑定子任务自己的仓库')
     assert.ok(worktreeRegistered(repoPath, worktree.path))
