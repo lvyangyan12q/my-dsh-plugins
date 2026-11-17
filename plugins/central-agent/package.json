@@ -1,7 +1,7 @@
 {
   "name": "dsh-central-agent",
   "version": "0.1.0",
-  "description": "中枢 Agent v0.1 Host 协调层：指定工作区的只读分析、证据引用、独立只读审查、向原任务可靠补充要求、批准后 worktree 实施，以及实施结果的独立审查与一轮自动返工",
+  "description": "中枢 Agent v0.1 Host 协调层：指定工作区的只读分析、证据引用、独立只读审查、向原任务可靠补充要求、批准后 worktree 实施、实施结果的独立审查与一轮自动返工，以及用户验收后的单独集成批准与按目标串行合并/验证",
   "type": "module",
   "main": "src/index.js",
   "exports": {

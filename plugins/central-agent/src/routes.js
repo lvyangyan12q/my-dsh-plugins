@@ -18,9 +18,10 @@ export const ROUTES = [
   { name: 'follow-ups', method: 'GET', path: '/api/central-agent/follow-ups' },
   { name: 'approve', method: 'POST', path: '/api/central-agent/approve' },
   { name: 'implement', method: 'POST', path: '/api/central-agent/implement' },
+  { name: 'integrate', method: 'POST', path: '/api/central-agent/integrate' },
 ]
 
-const POST_ROUTES = new Set(['submit', 'accept', 'follow-up', 'approve', 'implement'])
+const POST_ROUTES = new Set(['submit', 'accept', 'follow-up', 'approve', 'implement', 'integrate'])
 const DEFAULT_UNAVAILABLE = '中枢服务未配置（缺少任务存储或会话网关）'
 
 const json = (status, body) => Response.json(body, { status })
@@ -122,6 +123,21 @@ export async function handleRoute(name, service, request, unavailableReason = nu
             scopeSummary: body.scopeSummary,
             baselinePolicy: body.baselinePolicy,
             handoffReason: body.handoffReason,
+          })
+          return json(200, result)
+        }
+        case 'integrate': {
+          const result = await service.approveIntegration(requireTaskId(body), {
+            targetBranch: body.targetBranch,
+            targetCommit: body.targetCommit,
+            actionId: body.actionId ?? body.grantedBy?.actionId,
+            note: body.note,
+            // 越界动作由服务层显式拒绝（400 integration-action-out-of-scope），不静默忽略。
+            push: body.push,
+            deploy: body.deploy,
+            deleteRemoteBranch: body.deleteRemoteBranch,
+            force: body.force,
+            remote: body.remote,
           })
           return json(200, result)
         }

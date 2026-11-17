@@ -1,16 +1,17 @@
 /**
  * 中枢任务协调服务（票 09 只读分析 + 票 10 补充要求 + 票 12 方案批准/进入实施
- * + 票 14 实施结果独立审查与一轮自动返工）。
+ * + 票 14 实施结果独立审查与一轮自动返工 + 票 15 验收与串行集成）。
  *
  * 对外提供应用边界：`submit()` 接收「工作区 + 任务描述」，`getTask()/listTasks()`
  * 提供任务视图，`onSessionTurnEnd()/onSessionEvent()` 接收执行/审查会话的回合结束与
  * 事件事实，`addFollowup()/getFollowups()` 处理对原任务的补充要求与执行会话提问，
- * `approvePlan()/startImplementation()` 完成方案批准与按需进入 worktree 的实施准入。
- * 宿主会话、时钟、标识生成、存储与 git 端口全部通过参数注入，测试用 fake。
+ * `approvePlan()/startImplementation()` 完成方案批准与按需进入 worktree 的实施准入，
+ * `acceptResult()/approveIntegration()` 完成用户验收与单独的集成批准/串行合并/合并后验证。
+ * 宿主会话、时钟、标识生成、存储与 git/验证端口全部通过参数注入，测试用 fake。
  *
  * 实施编排在 implementation-service.js、实施审查/返工在 review-service.js、
- * 补充通道在 followup-service.js；本类只做应用边界与视图组装。
- * 停止/验收/集成/清理/知识读取属后续票据，未实现。
+ * 补充通道在 followup-service.js、验收与集成在 integration-service.js；本类只做应用边界与视图组装。
+ * 停止/清理/投递恢复/崩溃对账/跨工作区属后续票据，未实现。
  */
 import { systemClock } from './clock.js'
 import { createIdFactory } from './ids.js'
@@ -34,6 +35,8 @@ import { appendHistory, taskHistoryView } from './history.js'
 import { findApproval, recordPlan } from './approval.js'
 import { ImplementationCoordinator } from './implementation-service.js'
 import { ImplementationReviewCoordinator } from './review-service.js'
+import { IntegrationCoordinator } from './integration-service.js'
+import { acceptanceView } from './acceptance.js'
 import { buildRecoveryPackage } from './recovery.js'
 import {
   DEFAULT_NOTIFICATION_MERGE_WINDOW_MS,
@@ -115,6 +118,9 @@ export class CentralAgentService {
     implementationSandboxMode = null,
     implementationService = null,
     implementationReviewService = null,
+    integrationService = null,
+    integrationVerification = null,
+    integrationQueue = null,
     notificationMergeWindowMs = DEFAULT_NOTIFICATION_MERGE_WINDOW_MS,
   } = {}) {
     if (!store) throw new Error('CentralAgentService 需要任务存储（store）')
@@ -164,6 +170,19 @@ export class CentralAgentService {
         clock,
         ids,
         git,
+        notify: (draft, event) => this.#notify(draft, event),
+      })
+    // 验收与串行集成（票 15）；合并/验证端口由宿主注入，缺失时集成批准 fail closed。
+    this.integration =
+      integrationService ??
+      new IntegrationCoordinator({
+        store,
+        clock,
+        ids,
+        git,
+        verification: integrationVerification,
+        userActionResolver,
+        queue: integrationQueue,
         notify: (draft, event) => this.#notify(draft, event),
       })
   }
@@ -306,52 +325,31 @@ export class CentralAgentService {
   }
 
   /**
-   * 用户验收：只有独立只读审查通过的分析任务可以验收；纯分析任务验收即完成。
-   * 验收不包含集成许可、推送或部署（本票不涉及）。
+   * 用户验收（票 15）：只有独立审查通过的任务可以验收。
+   * - 纯分析任务：验收即 `completed`；
+   * - 代码任务：验收记录绑定任务/尝试/审查轮次并进入 `accepted`，**仍需单独集成批准**
+   *   与集成验证后才能完成；重复验收幂等，不改写首次验收记录。
    * @param {string} taskId
    * @param {{ by?: string, note?: string }} [options]
    */
   async acceptResult(taskId, { by = 'user', note = null } = {}) {
-    if (!nonEmptyString(taskId)) {
-      throw new BadRequestError('task-id-required', '验收需要 taskId', { details: { field: 'taskId' } })
-    }
+    const result = await this.integration.acceptResult(taskId, { by, note })
     const state = await this.store.read()
-    const task = state.tasks[taskId]
-    if (!task) throw new NotFoundError('task-not-found', `未知任务：${taskId}`)
-    if (task.status !== 'reviewed') {
-      throw new ConflictError('task-not-reviewable', '只有独立审查通过的任务可以验收', {
-        details: { taskId, status: task.status },
-      })
-    }
-    // 代码任务的验收之后仍需单独集成批准与集成验证；票 15 实现前不把代码任务标记完成。
-    if (task.worktree || task.implementation) {
-      throw new ConflictError('integration-required', '代码任务审查通过后仍需集成批准与集成验证；当前实现不直接完成', {
-        details: { taskId, status: task.status, worktree: task.worktree?.path ?? null },
-      })
-    }
-    const at = this.clock.now()
-    await this.store.mutate((current) => {
-      const target = current.tasks[taskId]
-      target.status = 'completed'
-      target.completedAt = at
-      target.decision = {
-        kind: 'accepted',
-        by: nonEmptyString(by) ? by.trim() : 'user',
-        note: typeof note === 'string' && note.trim() !== '' ? note.trim().slice(0, 1000) : null,
-        at,
-      }
-      target.updatedAt = at
-      this.#notify(current, {
-        taskId,
-        type: 'delivery',
-        kind: 'result-accepted',
-        title: target.title,
-        detail: target.decision.note,
-        at,
-      })
-    })
-    const next = await this.store.read()
-    return this.#taskView(next, taskId)
+    return this.#taskView(state, result.taskId)
+  }
+
+  /**
+   * 单独批准集成（票 15）：绑定任务验收、目标分支/提交范围与可信用户动作；
+   * 批准后按集成目标串行排队合并，合并后重新验证，通过才完成。
+   * 参数：`targetBranch`（必填）、`targetCommit?`、`actionId`（宿主记录的用户动作）、`note?`。
+   * 明确拒绝 `push` / `deploy` / `deleteRemoteBranch` 等越界动作。
+   * @param {string} taskId
+   * @param {object} [input]
+   */
+  async approveIntegration(taskId, input = {}) {
+    const result = await this.integration.approveIntegration(taskId, input)
+    const state = await this.store.read()
+    return { ...result, task: this.#taskView(state, result.taskId ?? String(taskId).trim()) }
   }
 
   /**
@@ -1132,6 +1130,7 @@ export class CentralAgentService {
       handoffs: (task.handoffs ?? []).map(handoffView),
       createdAt: task.createdAt,
       updatedAt: task.updatedAt,
+      completedAt: task.completedAt ?? null,
       clarification: task.clarification ?? null,
       attempts: attempts.map(attemptView),
       analysis: analysisAttempt
@@ -1154,6 +1153,10 @@ export class CentralAgentService {
       implementationReview,
       rework: implementationReview?.rework ?? null,
       decision: task.decision ?? null,
+      // 票 15：验收与集成批准分开记录；未批准不合并、验证通过才完成。
+      acceptance: acceptanceView(task.acceptance),
+      integrationApproval: integrationApprovalView(state, task),
+      integration: integrationView(task),
       attention: task.attention ?? null,
       // 票 10：补充消息状态、执行会话问题与迟到/重复报告历史。
       followups: followups.messages,
@@ -1184,6 +1187,9 @@ export class CentralAgentService {
       reviewRound: task.implementationReview?.round ?? null,
       implementationReviewStatus: task.implementationReview?.status ?? null,
       reworkRound: task.implementationReview?.rework?.round ?? null,
+      acceptedAt: task.acceptance?.acceptedAt ?? null,
+      integrationStatus: task.integration?.status ?? null,
+      integrationTargetBranch: task.integration?.target?.branch ?? null,
       pendingQuestionCount: state
         ? questionIds.filter((id) => state.questions?.[id]?.status === 'pending').length
         : 0,
@@ -1254,6 +1260,61 @@ function implementationReviewView(fact) {
       scopeExpansion: round.scopeExpansion === true,
       reviewedAt: round.reviewedAt ?? null,
     })),
+  }
+}
+
+/** 集成批准视图：绑定目标分支/提交范围、来源分支与可信用户动作；明确不含推送/部署。 */
+function integrationApprovalView(state, task) {
+  const approvalId = task?.activeIntegrationApprovalId ?? null
+  if (!approvalId) return null
+  const approval = state?.approvals?.[approvalId] ?? null
+  if (!approval) {
+    return { id: approvalId, status: 'missing', taskId: task?.id ?? null }
+  }
+  return {
+    id: approval.id,
+    kind: approval.kind ?? null,
+    status: 'active',
+    taskId: approval.taskId ?? null,
+    acceptanceId: approval.acceptanceId ?? null,
+    planVersion: approval.planVersion ?? null,
+    workspaces: [...(approval.workspaces ?? [])],
+    target: approval.target ? { ...approval.target } : null,
+    source: approval.source ? { ...approval.source } : null,
+    scopeSummary: approval.scopeSummary ?? null,
+    limits: { ...(approval.limits ?? {}) },
+    grantedBy: approval.grantedBy ? { ...approval.grantedBy } : null,
+    note: approval.note ?? null,
+    grantedAt: approval.grantedAt ?? null,
+    expiresWhen: { ...(approval.expiresWhen ?? {}) },
+  }
+}
+
+/** 集成执行视图：状态、绑定、逐次运行事实与失败证据（不含无关正文）。 */
+function integrationView(task) {
+  const fact = task?.integration ?? null
+  if (!fact) return null
+  return {
+    status: fact.status ?? null,
+    approvalId: fact.approvalId ?? null,
+    target: fact.target ? { ...fact.target } : null,
+    source: fact.source ? { ...fact.source } : null,
+    runs: (fact.runs ?? []).map((run) => ({
+      approvalId: run.approvalId ?? null,
+      status: run.status ?? null,
+      requestedAt: run.requestedAt ?? null,
+      startedAt: run.startedAt ?? null,
+      endedAt: run.endedAt ?? null,
+      merge: run.merge ? structuredClone(run.merge) : null,
+      verification: run.verification ? structuredClone(run.verification) : null,
+      error: run.error ? { ...run.error } : null,
+    })),
+    merge: fact.merge ? structuredClone(fact.merge) : null,
+    verification: fact.verification ? structuredClone(fact.verification) : null,
+    evidence: fact.evidence ? structuredClone(fact.evidence) : null,
+    createdAt: fact.createdAt ?? null,
+    updatedAt: fact.updatedAt ?? null,
+    completedAt: fact.completedAt ?? null,
   }
 }
 
