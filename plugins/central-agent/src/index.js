@@ -11,10 +11,10 @@
  * 恢复包 + 通知分级」、「输入投递中断后的恢复对账（重启时自动跑一次）」、
  * 「按 Wiki 索引提供最小背景包」、「审查通过/验收后的独立复盘草稿 + 用户确认只写任务记录」、
  * 「停止任务 → 禁止新派发 → 取消/处置残留 → 三态核实 → 显式恢复」、「用户验收 → 单独批准集成
- * → 按目标串行合并 → 合并后重新验证 → 完成」与「明确维护请求后的受控知识维护（政策前置、
- * 范围受限、并发检测、一致性校验与回滚）」十个切片。
- * 清理（16）、崩溃对账（18）、跨工作区（19/20）与知识复用验证（24）
- * 属后续票据，未实现。
+ * → 按目标串行合并 → 合并后重新验证 → 完成」、「明确维护请求后的受控知识维护（政策前置、
+ * 范围受限、并发检测、一致性校验与回滚）」与「派发知识使用记录 → 后续任务复用验证 →
+ * 效果标注（票 24）」十三个切片。
+ * 清理（16）、崩溃对账（18）与跨工作区实施/联调/验收（20）属后续票据，未实现。
  */
 import { join } from 'node:path'
 import { createTaskStore } from './task-store.js'
@@ -53,6 +53,29 @@ export {
   knowledgeMaintenanceView,
 } from './knowledge-maintenance.js'
 export { buildKnowledgeContext, DEFAULT_KNOWLEDGE_LIMITS }
+export {
+  buildKnowledgeUsage,
+  knowledgeUsageView,
+  KNOWLEDGE_USAGE_VERSION,
+  KNOWLEDGE_USAGE_STATUS,
+} from './knowledge-usage.js'
+export {
+  buildReuseVerification,
+  collectKnowledgeUsageFacts,
+  matchesMaintainedFile,
+  normalizeReusePath,
+  pickMaintenanceRecord,
+  REUSE_VERIFICATION_VERSION,
+  REUSE_CLAIM_REASONS,
+} from './reuse-verification.js'
+export {
+  collectTaskKnowledgeEffects,
+  knowledgeEffectView,
+  normalizeKnowledgeEffect,
+  KNOWLEDGE_EFFECT_VERSION,
+  KNOWLEDGE_EFFECT_OUTCOMES,
+  KNOWLEDGE_EFFECT_SOURCES,
+} from './knowledge-effect.js'
 export { RetrospectiveCoordinator } from './retrospective-service.js'
 export {
   buildRetrospectiveFacts,

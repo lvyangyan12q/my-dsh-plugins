@@ -22,5 +22,7 @@ export function createIdFactory() {
     notification: () => `notification-${token()}`,
     // 票 23：知识维护请求记录（与任务/尝试身份分开）。
     knowledgeMaintenance: () => `maintenance-${token()}`,
+    // 票 24：知识复用效果标注记录。
+    knowledgeEffect: () => `knowledge-effect-${token()}`,
   }
 }

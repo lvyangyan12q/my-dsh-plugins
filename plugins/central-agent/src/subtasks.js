@@ -9,6 +9,7 @@
  * 证据引用）在 `plan-aggregation.js`。跨工作区实施、联调与验收属票 20，未实现。
  */
 import { buildKnowledgeContext } from './context-pack.js'
+import { buildKnowledgeUsage, knowledgeUsageView } from './knowledge-usage.js'
 import { buildSubtaskAnalysisPrompt } from './prompts.js'
 import { DEFAULT_NOTIFICATION_MERGE_WINDOW_MS, recordNotification } from './notifications.js'
 import { appendHistory } from './history.js'
@@ -153,6 +154,9 @@ export function subtaskView(state, subtask) {
     modifications: [...(subtask.modifications ?? [])],
     acceptance: [...(subtask.acceptance ?? [])],
     knowledgeStatus: subtask.knowledge?.status ?? null,
+    // 票 24：子任务自己的知识使用事实（referenced / no-knowledge）。
+    knowledgeUsage: knowledgeUsageView(subtask.knowledgeUsage),
+    knowledgeUsageStatus: subtask.knowledgeUsage?.status ?? null,
     failure: subtask.failure ? { ...subtask.failure } : null,
     startedAt: attempt?.startedAt ?? null,
     updatedAt: subtask.updatedAt ?? null,
@@ -190,6 +194,7 @@ export function createCrossWorkspaceTask({ id, title, description, intent, works
     workspace: null,
     workspaces: workspaces.map((workspace) => ({ ...workspace })),
     knowledge: null,
+    knowledgeEffectIds: [],
     clarification: null,
     attention: null,
     decision: null,
@@ -227,6 +232,8 @@ export function createSubtaskRecord({ id, taskId, workspace, at }) {
     modifications: [],
     acceptance: [],
     knowledge: null,
+    knowledgeUsage: null,
+    knowledgeEffectIds: [],
     failure: null,
     createdAt: at,
     updatedAt: at,
@@ -455,12 +462,21 @@ export class SubtaskCoordinator {
 
     const dispatchedAt = this.clock.now()
     const messageId = this.ids.message()
+    // 票 24：子任务派发被接纳后才记录知识使用事实（失败不伪造引用）。
+    const knowledgeUsage = buildKnowledgeUsage({
+      pack: knowledge,
+      taskId,
+      attemptId,
+      subtaskId,
+      recordedAt: dispatchedAt,
+    })
     await this.store.mutate((state) => {
       const attempt = state.attempts[attemptId]
       attempt.status = 'running'
       attempt.dispatchedAt = dispatchedAt
       const subtask = state.subtasks[subtaskId]
       subtask.status = SUBTASK_STATUS.RUNNING
+      subtask.knowledgeUsage = knowledgeUsage
       subtask.updatedAt = dispatchedAt
       state.messages[messageId] = {
         id: messageId,
