@@ -5,10 +5,10 @@
  * 任务存储、时钟与标识生成按 `config` / `config.deps` 注入，缺省时用真实 DSH 服务。
  * 缺少宿主服务或数据目录时插件仍加载，路由返回 503 并给出原因，而不是 404 或崩溃。
  *
- * 本包已实现「指定工作区 → 只读分析 → 独立只读审查 → 用户接受」与
- * 「方案批准 → 显式开始修改 → 确认基线、创建/复用 worktree → 受限实施会话」两个切片。
- * 停止（13）、独立审查返工（14）、验收/集成（15）、清理（16）、恢复（18）、
- * 跨工作区（19/20）属后续票据，未实现。
+ * 本包已实现「指定工作区 → 只读分析 → 独立只读审查 → 用户接受」、「向原任务可靠补充
+ * 要求/回答问题」与「方案批准 → 显式开始修改 → 确认基线、创建/复用 worktree → 受限实施
+ * 会话」三个切片。停止（13）、独立审查返工（14）、验收/集成（15）、清理（16）、
+ * 投递恢复（17）、实施恢复（18）、跨工作区（19/20）属后续票据，未实现。
  */
 import { join } from 'node:path'
 import { createTaskStore } from './task-store.js'
@@ -93,6 +93,7 @@ export function createHostService(host, config = {}) {
   const gateway = createHostGateway(host, {
     config,
     onTurnEnd: (sessionId, payload) => service?.onSessionTurnEnd(sessionId, payload),
+    onSessionEvent: (sessionId, event) => service?.onSessionEvent(sessionId, event),
   })
   try {
     service = new CentralAgentService({
