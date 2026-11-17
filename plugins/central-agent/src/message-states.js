@@ -24,9 +24,9 @@ export const TERMINAL_MESSAGE_STATES = Object.freeze([
   MESSAGE_STATES.SUPERSEDED,
 ])
 
-/** 允许的状态推进（`failed` 只允许重试后进入 `admitted`）。 */
+/** 允许的状态推进（`failed` 只允许重试后进入 `admitted`；停止可把未完成消息标记 `superseded`）。 */
 export const MESSAGE_TRANSITIONS = Object.freeze({
-  saved: Object.freeze(['admitted', 'failed']),
+  saved: Object.freeze(['admitted', 'failed', 'superseded']),
   admitted: Object.freeze(['seen', 'failed', 'superseded']),
   seen: Object.freeze(['processed', 'failed', 'superseded']),
   processed: Object.freeze([]),

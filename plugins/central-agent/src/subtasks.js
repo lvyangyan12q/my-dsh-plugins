@@ -14,6 +14,7 @@ import { DEFAULT_NOTIFICATION_MERGE_WINDOW_MS, recordNotification } from './noti
 import { appendHistory } from './history.js'
 import { normalizeWorkspaceRelativePath, parseAnalysisReport, parseJsonObjects } from './report-parser.js'
 import { buildUnifiedPlan, recordUnifiedPlan } from './plan-aggregation.js'
+import { currentStopEpoch, isAttemptEpochCurrent, isStopFenced } from './stop-epoch.js'
 
 export const READ_ONLY_SANDBOX = 'read-only'
 export const CROSS_WORKSPACE_KIND = 'cross-workspace'
@@ -322,18 +323,22 @@ export class SubtaskCoordinator {
     const requestId = `${taskId}:${subtaskId}:analysis:1`
 
     await this.store.mutate((state) => {
+      const task = state.tasks[taskId]
       const subtask = state.subtasks[subtaskId]
       subtask.currentAttemptId = attemptId
       subtask.attemptIds.push(attemptId)
       subtask.status = SUBTASK_STATUS.DISPATCHING
       subtask.updatedAt = startedAt
-      state.tasks[taskId].updatedAt = startedAt
+      task.updatedAt = startedAt
+      // 子任务尝试也挂在总任务的尝试链上：停止（票 13）据此取消/核查每个子任务会话。
+      task.attemptIds.push(attemptId)
       state.attempts[attemptId] = {
         id: attemptId,
         taskId,
         subtaskId,
         kind: 'analysis',
         status: 'dispatching',
+        stopEpoch: currentStopEpoch(task),
         requestedSessionId,
         sessionId: null,
         workspaceId: null,
@@ -537,41 +542,47 @@ export class SubtaskCoordinator {
     if (!nonEmptyString(taskId) || !nonEmptyString(subtaskId)) {
       return { outcome: 'ignored', reason: 'not-a-subtask' }
     }
-    const claimed = await this.store.mutate((state) => {
+    // 原子认领：停止栅栏/代次优先，停止后的迟到子任务报告只进历史（票 13 语义）。
+    const claim = await this.store.mutate((state) => {
+      const task = state.tasks?.[taskId] ?? null
       const target = state.attempts[attempt.id]
-      if (!target || target.status !== 'running') return false
+      if (task && (isStopFenced(task) || !isAttemptEpochCurrent(task, target ?? attempt))) {
+        return { claimed: false, reason: 'stopped' }
+      }
+      if (!target || target.status !== 'running') return { claimed: false, reason: 'attempt-not-running' }
       target.status = 'processing'
-      return true
+      return { claimed: true }
     })
-    if (!claimed) {
+    if (!claim.claimed) {
       await this.#recordHistory({
-        kind: 'duplicate-or-late-subtask-report',
+        kind: claim.reason === 'stopped' ? 'late-subtask-report-after-stop' : 'duplicate-or-late-subtask-report',
         taskId,
         subtaskId,
         attemptId: attempt.id,
         sessionId: attempt.sessionId ?? null,
         requestId: nonEmptyString(payload.requestId) ? payload.requestId : null,
       })
-      return { outcome: 'ignored', reason: 'attempt-not-running', taskId }
+      return { outcome: 'ignored', reason: claim.reason, taskId }
     }
 
     try {
       const reason = payload.reason?.kind ?? 'unknown'
       if (reason !== 'completed') {
-        await this.#markSubtaskTerminal({
+        const marked = await this.#markSubtaskTerminal({
           taskId,
           subtaskId,
           attemptId: attempt.id,
           code: 'execution-not-completed',
           message: `子任务执行会话未正常结束（${reason}）；不自动重试，等待用户决定`,
         })
+        if (!marked) return this.#ignoredAfterStop(taskId, subtaskId, attempt)
         return this.#refreshMaster(taskId, 'subtask_failed')
       }
       const finalText = typeof payload.finalText === 'string' ? payload.finalText : ''
       const parsed = parseSubtaskReport(finalText)
       if (!parsed.ok) {
         const blocked = parsed.code === 'read-only-violation'
-        await this.#markSubtaskTerminal({
+        const marked = await this.#markSubtaskTerminal({
           taskId,
           subtaskId,
           attemptId: attempt.id,
@@ -580,9 +591,11 @@ export class SubtaskCoordinator {
           status: blocked ? SUBTASK_STATUS.BLOCKED : SUBTASK_STATUS.FAILED,
           attemptStatus: blocked ? 'read_only_violation' : 'failed',
         })
+        if (!marked) return this.#ignoredAfterStop(taskId, subtaskId, attempt)
         return this.#refreshMaster(taskId, blocked ? 'subtask_blocked' : 'subtask_failed')
       }
-      await this.#recordSubtaskReport({ attempt, taskId, subtaskId, report: parsed.report })
+      const reportId = await this.#recordSubtaskReport({ attempt, taskId, subtaskId, report: parsed.report })
+      if (reportId === null) return this.#ignoredAfterStop(taskId, subtaskId, attempt)
       return this.#refreshMaster(taskId, 'subtask_report_recorded')
     } catch (error) {
       await this.#markSubtaskTerminal({
@@ -596,11 +609,26 @@ export class SubtaskCoordinator {
     }
   }
 
+  /** 停止栅栏生效后才到达的子任务结果：只进历史，不恢复任务、不汇总方案。 */
+  async #ignoredAfterStop(taskId, subtaskId, attempt) {
+    await this.#recordHistory({
+      kind: 'late-subtask-report-after-stop',
+      taskId,
+      subtaskId,
+      attemptId: attempt.id,
+      sessionId: attempt.sessionId ?? null,
+      requestId: attempt.requestId ?? null,
+    })
+    return { outcome: 'ignored', reason: 'stopped', taskId }
+  }
+
   /** 子任务分析报告入库：只保存摘要、发现、证据引用与协作字段，不保存完整转录。 */
   async #recordSubtaskReport({ attempt, taskId, subtaskId, report }) {
     const at = this.clock.now()
     const reportId = this.ids.report()
-    await this.store.mutate((state) => {
+    const recorded = await this.store.mutate((state) => {
+      const task = state.tasks[taskId]
+      if (task && isStopFenced(task)) return false
       const currentAttempt = state.attempts[attempt.id]
       if (currentAttempt) {
         currentAttempt.status = 'reported'
@@ -634,10 +662,10 @@ export class SubtaskCoordinator {
         subtask.failure = null
         subtask.updatedAt = at
       }
-      const task = state.tasks[taskId]
       if (task) task.updatedAt = at
+      return true
     })
-    return reportId
+    return recorded ? reportId : null
   }
 
   /** 子任务失败/阻断：只记录该子任务与尝试，不阻塞其他子任务。 */
@@ -651,7 +679,9 @@ export class SubtaskCoordinator {
     attemptStatus = 'failed',
   }) {
     const at = this.clock.now()
-    await this.store.mutate((state) => {
+    const marked = await this.store.mutate((state) => {
+      const task = state.tasks[taskId]
+      if (task && isStopFenced(task)) return false
       const attempt = state.attempts[attemptId]
       if (attempt) {
         attempt.status = attemptStatus
@@ -664,7 +694,6 @@ export class SubtaskCoordinator {
         subtask.failure = { code, message, at }
         subtask.updatedAt = at
       }
-      const task = state.tasks[taskId]
       if (task) {
         task.updatedAt = at
         if (this.notify) {
@@ -681,7 +710,9 @@ export class SubtaskCoordinator {
           })
         }
       }
+      return true
     })
+    return marked
   }
 
   /**
@@ -693,6 +724,8 @@ export class SubtaskCoordinator {
     const outcome = await this.store.mutate((state) => {
       const task = state.tasks[taskId]
       if (!task) return 'task-missing'
+      // 停止栅栏生效后，迟到的子任务终态不得改写停止状态或汇总新方案（票 13 语义）。
+      if (isStopFenced(task)) return 'stopped'
       const subtasks = collectTaskSubtasks(state, task)
       const allTerminal =
         subtasks.length > 0 &&
@@ -727,6 +760,7 @@ export class SubtaskCoordinator {
       }
       return plan.status === 'complete' ? 'plan_ready' : 'plan_incomplete'
     })
+    if (outcome === 'stopped') return { outcome: 'ignored', reason: 'stopped', taskId }
     return { outcome, taskId }
   }
 
@@ -765,6 +799,8 @@ export class SubtaskCoordinator {
     await this.store.mutate((state) => {
       const task = state.tasks[taskId]
       if (!task) return
+      // 停止栅栏生效后，派发收尾不得把任务状态改回 analysis_running / needs_attention。
+      if (isStopFenced(task)) return
       const subtasks = collectTaskSubtasks(state, task)
       const running = subtasks.filter((item) => item.status === SUBTASK_STATUS.RUNNING).length
       const failed = subtasks.filter((item) => item.status === SUBTASK_STATUS.FAILED).length

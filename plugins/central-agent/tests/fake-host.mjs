@@ -6,22 +6,47 @@
  */
 let clockSeq = 0
 const nextTime = () => 1_700_000_000_000 + clockSeq++
+const clone = (value) => structuredClone(value)
 
 export function createFakeHost({ profileDir = null } = {}) {
   const workspaces = new Map()
   const sessions = new Map()
   const listeners = new Map()
-  const calls = { workspaceCreate: [], create: [], rename: [], prompt: [], open: [], flush: 0, stat: [] }
+  const services = new Map()
+  /** @type {Map<string, { active: boolean, running: boolean, queue: object[], pendingInput: string[] }>} */
+  const sessionStates = new Map()
+  const calls = {
+    workspaceCreate: [],
+    create: [],
+    rename: [],
+    prompt: [],
+    open: [],
+    flush: 0,
+    stat: [],
+    cancel: [],
+    state: [],
+    updateQueue: [],
+    wait: [],
+  }
   const behavior = {
     actualSessionId: null, // null = 每次生成 host-session-N
     createThrows: null,
     promptThrows: null,
     exposeSession: true, // false = 宿主没有可附加 Session，read-only 无法验证
     appendSandbox: true, // false = Session 不接收 sandbox/mode
+    cancelResult: 'accepted', // accepted | not-found | subagent-owned | throws
+    cancelLeavesRunning: false,
   }
   let workspaceSeq = 0
   let sessionSeq = 0
   let turnSeq = 0
+
+  const stateOf = (sessionId) => {
+    if (!sessionStates.has(sessionId)) {
+      sessionStates.set(sessionId, { active: true, running: false, queue: [], pendingInput: [] })
+    }
+    return sessionStates.get(sessionId)
+  }
 
   function ensureSession(sessionId, cwd) {
     if (sessions.has(sessionId)) return sessions.get(sessionId)
@@ -41,6 +66,7 @@ export function createFakeHost({ profileDir = null } = {}) {
       },
     }
     sessions.set(sessionId, session)
+    stateOf(sessionId)
     return session
   }
 
@@ -72,11 +98,70 @@ export function createFakeHost({ profileDir = null } = {}) {
     async prompt(request, signal) {
       calls.prompt.push({ ...structuredClone(request), signal })
       if (behavior.promptThrows) throw behavior.promptThrows
+      stateOf(request.sessionId).running = true
       return { accepted: true }
     },
     async resolveAgent(sessionId) {
       const session = sessions.get(sessionId)
       return session ? { agent: { session } } : { error: { code: 'session/not-found' } }
+    },
+    // ---------------------------------------------------------- 停止端口（票 13）
+    cancel(request) {
+      calls.cancel.push(clone(request))
+      if (behavior.cancelResult === 'not-found') {
+        throw Object.assign(new Error(`session "${request.sessionId}" not found (not attached)`), {
+          code: 'session/not-found',
+          data: { sessionId: request.sessionId },
+        })
+      }
+      if (behavior.cancelResult === 'subagent-owned') {
+        throw Object.assign(new Error('session is owned by subagent routing'), {
+          code: 'session/agent-busy',
+          data: { reason: 'use subagent delivery for this child session' },
+        })
+      }
+      if (behavior.cancelResult === 'throws') throw new Error('cancel transport failed')
+      const state = stateOf(request.sessionId)
+      if (!behavior.cancelLeavesRunning) state.running = false
+      return { accepted: true }
+    },
+    async state(request) {
+      calls.state.push(clone(request))
+      const session = sessions.get(request.sessionId)
+      if (!session) {
+        return { cursor: 0, active: false, running: false, queue: null, pendingInput: [] }
+      }
+      const state = stateOf(request.sessionId)
+      return {
+        cursor: session.events.length - 1,
+        active: state.active !== false,
+        running: state.running === true,
+        queue: (state.queue ?? []).map((item) => ({
+          id: item.itemId ?? item.id,
+          placement: item.placement ?? 'queued',
+          ...(item.rpcId ? { rpcId: item.rpcId } : {}),
+          content: [],
+        })),
+        pendingInput: [...(state.pendingInput ?? [])],
+      }
+    },
+    async updateQueue(request) {
+      calls.updateQueue.push(clone(request))
+      const state = stateOf(request.sessionId)
+      const index = (state.queue ?? []).findIndex((item) => (item.itemId ?? item.id) === request.itemId)
+      if (index < 0) {
+        throw Object.assign(new Error('queued item is no longer pending'), {
+          code: 'session/queue-item-not-found',
+          data: { itemId: request.itemId },
+        })
+      }
+      if (request.action?.kind === 'remove') state.queue.splice(index, 1)
+      return { accepted: true }
+    },
+    async wait(request) {
+      calls.wait.push(clone(request))
+      const state = await sessionController.state(request)
+      return { reason: state.running ? 'timeout' : 'idle', state, output: { records: [], truncated: false } }
     },
   }
 
@@ -124,6 +209,7 @@ export function createFakeHost({ profileDir = null } = {}) {
       }
     },
     get(name) {
+      if (services.has(name)) return services.get(name)
       switch (name) {
         case 'sessionController':
           return sessionController
@@ -142,6 +228,22 @@ export function createFakeHost({ profileDir = null } = {}) {
       }
     },
     ensureSession,
+    /** 注入可选宿主服务（如 jobs / subagents）给网关的 ctx.get 使用。 */
+    setService(name, value) {
+      if (value === undefined || value === null) services.delete(name)
+      else services.set(name, value)
+      return host
+    },
+    /** 配置会话的被动状态（running / queue / pendingInput）。 */
+    setSessionState(sessionId, patch = {}) {
+      Object.assign(stateOf(sessionId), clone(patch))
+      return host
+    },
+    /** 在宿主队列里放一条待处理输入。 */
+    queueInput(sessionId, { itemId, rpcId = null, placement = 'queued' } = {}) {
+      stateOf(sessionId).queue.push({ itemId, rpcId, placement })
+      return host
+    },
     emit(sessionId, type, data) {
       const session = sessions.get(sessionId)
       if (!session) throw new Error(`fake host 没有会话：${sessionId}`)
@@ -153,6 +255,7 @@ export function createFakeHost({ profileDir = null } = {}) {
     /** 模拟宿主完成一轮：user/message(rpcId) → assistant 文本 → turn/end。 */
     completeTurn(sessionId, requestId, { reason = { kind: 'completed' }, finalText = '' } = {}) {
       const turn = ++turnSeq
+      stateOf(sessionId).running = false
       host.emit(sessionId, 'turn/start', { turn })
       host.emit(sessionId, 'user/message', { message: { role: 'user', content: [] }, source: { rpcId: requestId } })
       if (finalText !== '') {

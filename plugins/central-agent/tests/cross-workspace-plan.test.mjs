@@ -109,6 +109,37 @@ test('并发回报最后两个子任务时统一方案只登记一个版本', as
   assert.equal(Object.values(state.tasks).length, 1)
 })
 
+test('停止总任务会取消各子任务会话；停止后的迟到子任务报告只进历史', async (t) => {
+  const { h, task } = await submitCrossWorkspace(t)
+  const [first, second] = task.subtasks
+
+  const stopped = await h.service.stopTask(task.id, { reason: '用户停止跨工作区分析' })
+  assert.ok(['stopped', 'stopping'].includes(stopped.outcome))
+  assert.deepEqual(
+    h.gateway.calls.cancel.map((call) => call.sessionId).sort(),
+    [first.sessionId, second.sessionId].sort(),
+    '停止时取消每个子任务的分析会话',
+  )
+
+  const late = await h.service.onSessionTurnEnd(first.sessionId, {
+    requestId: first.requestId,
+    reason: { kind: 'completed' },
+    finalText: subtaskReportText(),
+  })
+  assert.equal(late.outcome, 'ignored')
+  assert.equal(late.reason, 'stopped')
+  const after = await h.service.getTask(task.id)
+  assert.ok(['stopping', 'stopped', 'stop_failed'].includes(after.status), `迟到报告不恢复任务（status=${after.status}）`)
+  assert.equal(after.unifiedPlan, null)
+  const state = await h.store.read()
+  assert.ok(
+    state.history.some((item) =>
+      ['late-report-after-stop', 'late-subtask-report-after-stop'].includes(item.kind),
+    ),
+    '迟到子任务报告只进历史',
+  )
+})
+
 // ---------------------------------------------------------------- 查询与恢复
 
 test('总任务视图、侧栏摘要与恢复包可查询子任务状态、方案版本、覆盖工作区与待决策项', async (t) => {

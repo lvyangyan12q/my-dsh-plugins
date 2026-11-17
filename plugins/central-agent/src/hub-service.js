@@ -1,14 +1,16 @@
 /**
  * 中枢任务协调服务（票 09 只读分析 + 票 10 补充要求 + 票 12 方案批准/进入实施
- * + 票 14 实施结果独立审查与一轮自动返工）。
+ * + 票 14 实施结果独立审查与一轮自动返工 + 票 22 独立复盘草稿与用户确认）。
  *
  * 对外提供应用边界：`submit()` 接收「工作区 + 任务描述」，`getTask()/listTasks()`
- * 提供任务视图，`onSessionTurnEnd()/onSessionEvent()` 接收执行/审查会话的回合结束与
+ * 提供任务视图，`onSessionTurnEnd()/onSessionEvent()` 接收执行/审查/复盘会话的回合结束与
  * 事件事实，`addFollowup()/getFollowups()` 处理对原任务的补充要求与执行会话提问，
- * `approvePlan()/startImplementation()` 完成方案批准与按需进入 worktree 的实施准入。
+ * `approvePlan()/startImplementation()` 完成方案批准与按需进入 worktree 的实施准入，
+ * `runRetrospectives()/confirmRetrospective()` 运行后台复盘并记录用户确认。
  * 宿主会话、时钟、标识生成、存储与 git 端口全部通过参数注入，测试用 fake。
  *
  * 实施编排在 implementation-service.js、实施审查/返工在 review-service.js、
+ * 独立复盘在 retrospective-service.js（草稿纯函数在 retrospective-draft.js）、
  * 补充通道在 followup-service.js、知识背景包在 context-pack.js（派发前按索引构建，票 21）；
  * 投递恢复（票 17）在 delivery-recovery.js，待投递正文的持久化在 delivery-outbox.js。
  * 本类只做应用边界与视图组装。停止/验收/集成/清理属后续票据，未实现。
@@ -39,9 +41,19 @@ import { ImplementationCoordinator } from './implementation-service.js'
 import { ImplementationReviewCoordinator } from './review-service.js'
 import { SubtaskCoordinator, collectTaskSubtasks, isCrossWorkspaceTask, subtaskView } from './subtasks.js'
 import { unifiedPlanView } from './plan-aggregation.js'
+import { RetrospectiveCoordinator } from './retrospective-service.js'
+import { retrospectiveView } from './retrospective-draft.js'
 import { createDeliveryOutbox } from './delivery-outbox.js'
 import { createDeliveryRecovery } from './delivery-recovery.js'
 import { buildRecoveryPackage } from './recovery.js'
+import { StopCoordinator } from './stop-service.js'
+import {
+  assertDispatchAllowed,
+  currentStopEpoch,
+  isAttemptEpochCurrent,
+  isStopFenced,
+  stopRecord,
+} from './stop-epoch.js'
 import {
   DEFAULT_NOTIFICATION_MERGE_WINDOW_MS,
   NOTIFICATION_STATUS_ACKNOWLEDGED,
@@ -138,6 +150,8 @@ export class CentralAgentService {
     implementationService = null,
     implementationReviewService = null,
     subtaskCoordinator = null,
+    retrospectiveService = null,
+    retrospective = null,
     deliveryOutbox = null,
     deliveryRecovery = null,
     notificationMergeWindowMs = DEFAULT_NOTIFICATION_MERGE_WINDOW_MS,
@@ -238,7 +252,29 @@ export class CentralAgentService {
         ids,
         git,
         notify: (draft, event) => this.#notify(draft, event),
+        // 票 22：审查通过后只登记复盘待派发（同步、不建会话、不阻塞结果回传）。
+        scheduleRetrospective: (draft, event) => this.retrospectives.scheduleInDraft(draft, event),
       })
+    // 独立复盘（票 22）：后台单并发、可关闭；确认只写任务记录，不写任何知识库/报告目录。
+    this.retrospectives =
+      retrospectiveService ??
+      new RetrospectiveCoordinator({
+        store,
+        gateway,
+        clock,
+        ids,
+        knowledge: this.knowledge,
+        notify: (draft, event) => this.#notify(draft, event),
+        enabled: retrospective?.enabled !== false,
+      })
+    // 停止编排：持久派发栅栏、取消与残留处置、三态核实与恢复（票 13）。
+    this.stop = new StopCoordinator({
+      store: this.store,
+      gateway: this.gateway,
+      clock: this.clock,
+      ids: this.ids,
+      notify: (state, input) => this.#notify(state, input),
+    })
   }
 
   // ---------------------------------------------------------------- 用户指令
@@ -271,6 +307,8 @@ export class CentralAgentService {
       }
       task = state.tasks[input.taskId] ?? null
       if (!task) throw new NotFoundError('task-not-found', `未知任务：${input.taskId}`)
+      // 停止栅栏优先于其他状态判断：停止后禁止任何新派发（票 13）。
+      assertDispatchAllowed(task, { action: 'analysis' })
     }
 
     const candidates = collectCandidatePaths(input)
@@ -438,6 +476,8 @@ export class CentralAgentService {
         at,
       }
       target.updatedAt = at
+      // 票 22：纯分析任务验收后才登记复盘（审查通过但未验收不生成）。
+      this.retrospectives.scheduleInDraft(current, { taskId, trigger: 'accepted' })
       this.#notify(current, {
         taskId,
         type: 'delivery',
@@ -452,12 +492,54 @@ export class CentralAgentService {
   }
 
   /**
+   * 停止任务（票 13）：先持久推进 `stopEpoch` 并标记 `stopping`（阻止后续派发），
+   * 再尽力取消当前活动尝试、处置残留输入与后台操作，最后如实给出三种结果之一：
+   * `stopped` / `stopping` / `stop_failed`。不自动回滚。
+   * @param {string} taskId
+   * @param {{ reason?: string, by?: string, waitTimeoutMs?: number }} [input]
+   */
+  async stopTask(taskId, input = {}) {
+    const result = await this.stop.requestStop(taskId, input)
+    const state = await this.store.read()
+    return { ...result, task: this.#taskView(state, result.taskId) }
+  }
+
+  /**
+   * 再次核实停止（票 13）：把 `stopping` 推进到 `stopped` / `stop_failed`；
+   * `stop_failed` 也允许在宿主恢复后重试核实。`stopped` 幂等返回。
+   * @param {string} taskId
+   * @param {{ waitTimeoutMs?: number }} [input]
+   */
+  async verifyStop(taskId, input = {}) {
+    const result = await this.stop.verifyStop(taskId, input)
+    const state = await this.store.read()
+    return { ...result, task: this.#taskView(state, result.taskId) }
+  }
+
+  /**
+   * 停止后显式恢复（票 13）：只解除停止栅栏，停止代次不变，不改已有批准与证据。
+   * @param {string} taskId
+   * @param {{ by?: string, note?: string }} [input]
+   */
+  async resumeTask(taskId, input = {}) {
+    const result = await this.stop.resumeTask(taskId, input)
+    const state = await this.store.read()
+    return { ...result, task: this.#taskView(state, result.taskId) }
+  }
+
+  /**
    * 对已有任务补充约束、纠正方向或回答执行会话的问题（票 10）。
    * 投递到原任务绑定的执行会话；返回消息状态视图与更新后的任务视图。
    * @param {string} taskId
    * @param {{ messageId?: string, content: string, kind?: string, questionId?: string }} input
    */
   async addFollowup(taskId, input = {}) {
+    if (nonEmptyString(taskId)) {
+      const state = await this.store.read()
+      const task = state.tasks[taskId.trim()] ?? null
+      // 停止栅栏优先：补充通道不得在停止后继续投递（票 13）。
+      if (task) assertDispatchAllowed(task, { action: 'followup' })
+    }
     const result = await this.followup.submitFollowup({ ...input, taskId })
     if (result.outcome === 'delivery_failed' && nonEmptyString(result.taskId)) {
       // 补充投递失败是关键事件：进入通知表，换会话后可恢复；不静默当作已投递。
@@ -512,6 +594,48 @@ export class CentralAgentService {
   /** 最近一次投递恢复报告；从未恢复过返回 null。 */
   async getRecoveryReport() {
     return this.recovery.getReport()
+  }
+
+  /**
+   * 运行后台复盘（票 22）：单并发，同一时刻最多一个复盘会话；只派发已登记的复盘。
+   * 开关关闭时返回 `{ outcome:'disabled' }` 且不派发；失败只记录在复盘自身，不改变任务结果。
+   * 宿主适配层在回合结束/启动时调用本方法作为后台运行器；测试可直接调用以收敛。
+   */
+  async runRetrospectives() {
+    return this.retrospectives.run()
+  }
+
+  /** 后台复盘开关：关闭后不派发新复盘（已登记未派发的在重新开启后才会运行）。 */
+  async setRetrospectiveEnabled(enabled) {
+    return this.retrospectives.setEnabled(enabled)
+  }
+
+  /**
+   * 任务复盘草稿与确认状态（只读）。未知任务 404；任务还没有复盘时返回 null。
+   * @param {string} taskId
+   */
+  async getRetrospective(taskId) {
+    if (!nonEmptyString(taskId)) {
+      throw new BadRequestError('task-id-required', '查询复盘需要 taskId', { details: { field: 'taskId' } })
+    }
+    const state = await this.store.read()
+    if (!state.tasks[taskId.trim()]) throw new NotFoundError('task-not-found', `未知任务：${taskId.trim()}`)
+    return this.retrospectives.get(taskId.trim())
+  }
+
+  /**
+   * 用户确认或纠正复盘草稿：只追加任务记录里的确认状态（谁、何时、内容哈希）。
+   * **不写 Vault / Wiki / 索引 / 报告目录，不触发知识维护**，也不改变任务业务结果。
+   * @param {string} taskId
+   * @param {{ by?: string, decision?: 'confirmed' | 'corrected', note?: string | null, correction?: string | null }} [input]
+   */
+  async confirmRetrospective(taskId, input = {}) {
+    if (!nonEmptyString(taskId)) {
+      throw new BadRequestError('task-id-required', '确认复盘需要 taskId', { details: { field: 'taskId' } })
+    }
+    const retrospective = await this.retrospectives.confirm(taskId.trim(), input)
+    const state = await this.store.read()
+    return { retrospective, task: this.#taskView(state, taskId.trim()) }
   }
 
   /**
@@ -573,6 +697,18 @@ export class CentralAgentService {
       })
       return { outcome: 'ignored', reason: 'unknown-session' }
     }
+    // 停止栅栏与停止代次：停止后的迟到回合（含补充回合）只进历史。
+    if (isStopFenced(state.tasks[attempt.taskId]) || !isAttemptEpochCurrent(state.tasks[attempt.taskId], attempt)) {
+      await this.#recordHistory({
+        kind: 'late-report-after-stop',
+        taskId: attempt.taskId,
+        attemptId: attempt.id,
+        sessionId,
+        requestId: nonEmptyString(payload.requestId) ? payload.requestId : null,
+        summary: this.#reportSummary(attempt, payload.finalText),
+      })
+      return { outcome: 'ignored', reason: 'stopped' }
+    }
     // 补充消息自身的回合结束：只记录消费证据，不按分析/审查报告处理。
     const followupTurn = await this.followup.onTurnEnd(attempt, payload)
     if (followupTurn) return followupTurn
@@ -591,27 +727,38 @@ export class CentralAgentService {
     if (attempt.subtaskId) {
       return this.#withTaskView(await this.subtasks.onTurnEnd(attempt, payload))
     }
-    // 原子认领 running 尝试：并发/重复的回合结束事实只有第一个能进入处理。
-    const claimed = await this.store.mutate((current) => {
+    // 原子认领 running 尝试：并发/重复的回合结束事实只有第一个能进入处理；
+    // 停止代次推进或停止栅栏生效后，迟到报告只进历史（契约 §4/§6）。
+    const claim = await this.store.mutate((current) => {
       const target = current.attempts[attempt.id]
-      if (!target || target.status !== 'running') return false
+      if (!target) return { claimed: false, reason: 'attempt-not-running' }
+      const task = current.tasks?.[attempt.taskId]
+      // 停止栅栏/代次判断优先于尝试状态：停止后的迟到报告统一记为 stopped。
+      if (task && (isStopFenced(task) || !isAttemptEpochCurrent(task, target))) {
+        return { claimed: false, reason: 'stopped' }
+      }
+      if (target.status !== 'running') return { claimed: false, reason: 'attempt-not-running' }
       target.status = 'processing'
-      return true
+      return { claimed: true }
     })
-    if (!claimed) {
+    if (!claim.claimed) {
       await this.#recordHistory({
-        kind: 'duplicate-or-late-report',
+        kind: claim.reason === 'stopped' ? 'late-report-after-stop' : 'duplicate-or-late-report',
         taskId: attempt.taskId,
         attemptId: attempt.id,
         sessionId,
         requestId: nonEmptyString(payload.requestId) ? payload.requestId : null,
         summary: this.#reportSummary(attempt, payload.finalText),
       })
-      return { outcome: 'ignored', reason: 'attempt-not-running' }
+      return { outcome: 'ignored', reason: claim.reason }
     }
 
     try {
       const reason = payload.reason?.kind ?? 'unknown'
+      // 票 22：复盘是后台旁路，失败/迟到只记录在复盘自身，绝不改变任务业务结果。
+      if (attempt.kind === 'retrospective') {
+        return await this.#withTaskView(await this.retrospectives.onTurnEnd(attempt, payload))
+      }
       if (reason !== 'completed') {
         return await this.#attention(attempt.taskId, attempt.id, {
           code: 'execution-not-completed',
@@ -709,7 +856,28 @@ export class CentralAgentService {
 
     const reportId = this.ids.report()
     const recordedAt = this.clock.now()
-    await this.store.mutate((state) => {
+    const recorded = await this.store.mutate((state) => {
+      const currentTask = state.tasks[attempt.taskId]
+      // 停止请求可能落在认领与记录之间：此时代次已推进，报告只进历史。
+      if (isStopFenced(currentTask) || !isAttemptEpochCurrent(currentTask, state.attempts[attempt.id])) {
+        const target = state.attempts[attempt.id]
+        if (target && target.status !== 'stopped' && target.status !== 'stop_failed') {
+          target.status = 'stopped'
+          target.endedAt = recordedAt
+          target.error = { code: 'stopped-before-report', message: '停止请求先于报告记录；报告只进历史' }
+        }
+        appendHistory(state, {
+          id: typeof this.ids.history === 'function' ? this.ids.history() : this.ids.message(),
+          kind: 'late-report-after-stop',
+          taskId: attempt.taskId,
+          attemptId: attempt.id,
+          sessionId: attempt.sessionId,
+          requestId: attempt.requestId,
+          at: recordedAt,
+          summary: parsed.report.summary,
+        })
+        return false
+      }
       const current = state.attempts[attempt.id]
       current.status = 'reported'
       current.endedAt = recordedAt
@@ -738,24 +906,51 @@ export class CentralAgentService {
         detail: parsed.report.summary,
         at: recordedAt,
       })
+      return true
     })
+    if (!recorded) return { outcome: 'ignored', reason: 'stopped' }
 
     const reviewRequest = { taskId: attempt.taskId, analysisAttemptId: attempt.id, reportId }
-    if (this.reviewScheduler) return this.reviewScheduler(reviewRequest)
+    if (this.reviewScheduler) {
+      const stateAfter = await this.store.read()
+      if (isStopFenced(stateAfter.tasks[attempt.taskId])) {
+        await this.#recordHistory({
+          kind: 'late-report-after-stop',
+          taskId: attempt.taskId,
+          attemptId: attempt.id,
+          summary: '停止后不派发独立审查',
+        })
+        return { outcome: 'ignored', reason: 'stopped' }
+      }
+      return this.reviewScheduler(reviewRequest)
+    }
     return this.#dispatchReview(reviewRequest)
   }
 
   async #dispatchReview({ taskId, analysisAttemptId }) {
     const stateBefore = await this.store.read()
     const task = stateBefore.tasks[taskId]
+    if (!task) return { outcome: 'ignored', reason: 'unknown-task' }
+    // 停止栅栏与停止代次：停止后不派发审查，迟到报告只进历史。
+    if (isStopFenced(task) || !isAttemptEpochCurrent(task, stateBefore.attempts[analysisAttemptId])) {
+      await this.#recordHistory({
+        kind: 'late-report-after-stop',
+        taskId,
+        attemptId: analysisAttemptId,
+        summary: '停止后不派发独立审查',
+      })
+      return { outcome: 'ignored', reason: 'stopped' }
+    }
     const report = [...task.reportIds].map((id) => stateBefore.reports[id]).filter(Boolean).at(-1) ?? null
     const startedAt = this.clock.now()
+    const dispatchEpoch = currentStopEpoch(task)
     const reviewAttemptId = this.ids.attempt()
     const requestedSessionId = this.ids.session()
     const requestId = `${taskId}:review:1`
 
-    await this.store.mutate((state) => {
+    const createdAttempt = await this.store.mutate((state) => {
       const current = state.tasks[taskId]
+      if (isStopFenced(current) || currentStopEpoch(current) !== dispatchEpoch) return false
       current.status = 'review_running'
       current.currentAttemptId = reviewAttemptId
       current.attemptIds.push(reviewAttemptId)
@@ -772,13 +967,24 @@ export class CentralAgentService {
         sandboxMode: READ_ONLY_SANDBOX,
         readOnlyEnforced: null,
         requestId,
+        stopEpoch: dispatchEpoch,
         cwd: current.workspace?.path ?? null,
         startedAt,
         dispatchedAt: null,
         endedAt: null,
         error: null,
       }
+      return true
     })
+    if (!createdAttempt) {
+      await this.#recordHistory({
+        kind: 'late-report-after-stop',
+        taskId,
+        attemptId: analysisAttemptId,
+        summary: '停止后不派发独立审查',
+      })
+      return { outcome: 'ignored', reason: 'stopped' }
+    }
 
     let created
     try {
@@ -821,6 +1027,20 @@ export class CentralAgentService {
       reviewAttempt.readOnlyEnforced = true
     })
 
+    // 停止可能落在会话创建期间：投递前再核对栅栏与代次。
+    const beforePrompt = await this.store.read()
+    if (
+      isStopFenced(beforePrompt.tasks[taskId]) ||
+      currentStopEpoch(beforePrompt.tasks[taskId]) !== dispatchEpoch
+    ) {
+      return this.#abortDispatchAfterStop({
+        taskId,
+        attemptId: reviewAttemptId,
+        sessionId: actualSessionId,
+        requestId,
+      })
+    }
+
     let accepted = false
     let promptError = null
     try {
@@ -852,7 +1072,9 @@ export class CentralAgentService {
 
     const dispatchedAt = this.clock.now()
     const messageId = this.ids.message()
-    await this.store.mutate((state) => {
+    const committed = await this.store.mutate((state) => {
+      const current = state.tasks[taskId]
+      if (isStopFenced(current) || currentStopEpoch(current) !== dispatchEpoch) return false
       const reviewAttempt = state.attempts[reviewAttemptId]
       reviewAttempt.status = 'running'
       reviewAttempt.dispatchedAt = dispatchedAt
@@ -867,10 +1089,18 @@ export class CentralAgentService {
         sessionId: actualSessionId,
         createdAt: dispatchedAt,
       }
-      const current = state.tasks[taskId]
       current.status = 'review_running'
       current.updatedAt = dispatchedAt
+      return true
     })
+    if (!committed) {
+      return this.#abortDispatchAfterStop({
+        taskId,
+        attemptId: reviewAttemptId,
+        sessionId: actualSessionId,
+        requestId,
+      })
+    }
     const state = await this.store.read()
     return { outcome: 'review_dispatched', task: this.#taskView(state, taskId) }
   }
@@ -924,7 +1154,7 @@ export class CentralAgentService {
   async #clarify({ task, description, title, intent, reason, message, candidates = [], keepStatus = false }) {
     const now = this.clock.now()
     const taskId = task?.id ?? this.ids.task()
-    await this.store.mutate((state) => {
+    const written = await this.store.mutate((state) => {
       let current = state.tasks[taskId]
       if (!current) {
         current = {
@@ -955,6 +1185,8 @@ export class CentralAgentService {
         }
         state.tasks[taskId] = current
       }
+      // 澄清写入同样要服从停止栅栏：停止后不能把任务改回待澄清。
+      if (isStopFenced(current)) return false
       current.clarification = { reason, message, candidates, askedAt: now }
       if (!keepStatus) current.status = 'clarification_required'
       current.knowledge ??= null
@@ -967,9 +1199,14 @@ export class CentralAgentService {
         detail: message,
         at: now,
       })
-      return current
+      return true
     })
     const state = await this.store.read()
+    if (!written) {
+      const blocked = state.tasks[taskId] ?? null
+      if (!blocked) throw new NotFoundError('task-not-found', `未知任务：${taskId}`)
+      assertDispatchAllowed(blocked, { action: 'analysis' })
+    }
     return { outcome: 'clarification_required', task: this.#taskView(state, taskId) }
   }
 
@@ -990,7 +1227,7 @@ export class CentralAgentService {
     })
     const prompt = buildAnalysisPrompt({ description, workspace: target.canonical, knowledge })
 
-    await this.store.mutate((state) => {
+    const dispatchEpoch = await this.store.mutate((state) => {
       let current = state.tasks[taskId]
       if (!current) {
         current = {
@@ -1021,6 +1258,9 @@ export class CentralAgentService {
         }
         state.tasks[taskId] = current
       }
+      // 停止栅栏可能在 submit 校验之后才落地：以写事务内的状态为准。
+      if (isStopFenced(current)) return null
+      const epoch = currentStopEpoch(current)
       current.workspace = workspace
       current.knowledge = knowledge
       current.clarification = null
@@ -1040,13 +1280,25 @@ export class CentralAgentService {
         sandboxMode: READ_ONLY_SANDBOX,
         readOnlyEnforced: null,
         requestId,
+        stopEpoch: epoch,
         cwd: target.canonical,
         startedAt,
         dispatchedAt: null,
         endedAt: null,
         error: null,
       }
+      return epoch
     })
+    if (dispatchEpoch === null) {
+      await this.#recordHistory({
+        kind: 'dispatch-aborted-by-stop',
+        taskId,
+        attemptId,
+        at: this.clock.now(),
+        summary: '停止栅栏生效；未创建分析尝试',
+      })
+      return { outcome: 'ignored', reason: 'stopped' }
+    }
 
     let created
     try {
@@ -1094,6 +1346,15 @@ export class CentralAgentService {
       attempt.readOnlyEnforced = true
     })
 
+    // 停止可能落在会话创建期间：投递前再核对栅栏与代次。
+    const beforePrompt = await this.store.read()
+    if (
+      isStopFenced(beforePrompt.tasks[taskId]) ||
+      currentStopEpoch(beforePrompt.tasks[taskId]) !== dispatchEpoch
+    ) {
+      return this.#abortDispatchAfterStop({ taskId, attemptId, sessionId: actualSessionId, requestId })
+    }
+
     let accepted = false
     let promptError = null
     try {
@@ -1116,7 +1377,9 @@ export class CentralAgentService {
 
     const completedAt = this.clock.now()
     const messageId = this.ids.message()
-    await this.store.mutate((state) => {
+    const committed = await this.store.mutate((state) => {
+      const current = state.tasks[taskId]
+      if (isStopFenced(current) || currentStopEpoch(current) !== dispatchEpoch) return false
       const attempt = state.attempts[attemptId]
       attempt.status = 'running'
       attempt.dispatchedAt = completedAt
@@ -1131,25 +1394,76 @@ export class CentralAgentService {
         sessionId: actualSessionId,
         createdAt: completedAt,
       }
-      const current = state.tasks[taskId]
       current.status = 'analysis_running'
       current.updatedAt = completedAt
+      return true
     })
+    if (!committed) {
+      return this.#abortDispatchAfterStop({ taskId, attemptId, sessionId: actualSessionId, requestId })
+    }
 
     const state = await this.store.read()
     return { outcome: 'dispatched', task: this.#taskView(state, taskId) }
   }
 
-  async #attention(taskId, attemptId, { code, message, attemptStatus = 'failed' }) {
+  /**
+   * 派发落在停止之后时的收口：取消刚创建/刚接纳的会话，把尝试标为已停止，
+   * 记录历史；任务状态由停止流程拥有，这里不覆盖停止状态。
+   */
+  async #abortDispatchAfterStop({ taskId, attemptId, sessionId, requestId }) {
+    if (typeof this.gateway.cancelSession === 'function' && nonEmptyString(sessionId)) {
+      try {
+        await this.gateway.cancelSession({ sessionId })
+      } catch {
+        // 取消失败如实由停止流程的核实结果反映；这里只做尽力收口。
+      }
+    }
     const at = this.clock.now()
     await this.store.mutate((state) => {
       const attempt = state.attempts[attemptId]
+      if (attempt && attempt.status !== 'stopped' && attempt.status !== 'stop_failed') {
+        attempt.status = 'stopped'
+        attempt.endedAt = at
+        attempt.error = { code: 'dispatch-aborted-by-stop', message: '停止请求先于投递完成；未继续执行' }
+      }
+      appendHistory(state, {
+        id: typeof this.ids.history === 'function' ? this.ids.history() : this.ids.message(),
+        kind: 'dispatch-aborted-by-stop',
+        taskId,
+        attemptId,
+        sessionId,
+        requestId,
+        at,
+        summary: '停止后未继续派发',
+      })
+    })
+    return { outcome: 'ignored', reason: 'stopped' }
+  }
+
+  async #attention(taskId, attemptId, { code, message, attemptStatus = 'failed' }) {
+    const at = this.clock.now()
+    let fenced = false
+    await this.store.mutate((state) => {
+      const attempt = state.attempts[attemptId]
+      const current = state.tasks[taskId]
+      fenced = isStopFenced(current)
       if (attempt) {
-        attempt.status = attemptStatus
+        attempt.status = fenced ? 'stopped' : attemptStatus
         attempt.endedAt = at
         attempt.error = { code, message }
       }
-      const current = state.tasks[taskId]
+      if (fenced) {
+        // 停止栅栏生效后不再改任务状态、不发失败通知：停止流程拥有任务状态。
+        appendHistory(state, {
+          id: typeof this.ids.history === 'function' ? this.ids.history() : this.ids.message(),
+          kind: 'attention-ignored-after-stop',
+          taskId,
+          attemptId,
+          at,
+          summary: `${code}: ${message}`,
+        })
+        return
+      }
       current.status = 'needs_attention'
       current.attention = { code, message, askedAt: at }
       if (current.implementationReview) current.implementationReview.status = 'needs_attention'
@@ -1293,8 +1607,14 @@ export class CentralAgentService {
       unverifiedItems,
       implementationReview,
       rework: implementationReview?.rework ?? null,
+      // 票 22：独立复盘草稿、知识依据与用户确认状态（只读记录，不含转录）。
+      retrospectiveId: task.retrospectiveId ?? null,
+      retrospective: retrospectiveView(state.retrospectives?.[task.retrospectiveId] ?? null),
       decision: task.decision ?? null,
       attention: task.attention ?? null,
+      // 票 13：停止代次、栅栏与三态核实结果（不自动回滚；影响只报告）。
+      stopEpoch: currentStopEpoch(task),
+      stop: stopView(stopRecord(task)),
       // 票 10：补充消息状态、执行会话问题与迟到/重复报告历史。
       followups: followups.messages,
       questions: followups.questions,
@@ -1334,11 +1654,18 @@ export class CentralAgentService {
       implementationSessionId: task.implementation?.sessionId ?? null,
       clarificationReason: task.clarification?.reason ?? null,
       attentionCode: task.attention?.code ?? null,
+      stopStatus: stopRecord(task)?.status ?? null,
+      stopEpoch: currentStopEpoch(task),
       reviewVerdict: task.reviewVerdict ?? null,
       reviewPhase: task.implementationReview ? 'implementation' : null,
       reviewRound: task.implementationReview?.round ?? null,
       implementationReviewStatus: task.implementationReview?.status ?? null,
       reworkRound: task.implementationReview?.rework?.round ?? null,
+      // 票 22：复盘状态（侧栏提示用；草稿与确认详情走 getRetrospective/getTask）。
+      retrospectiveStatus: state ? (state.retrospectives?.[task.retrospectiveId]?.status ?? null) : null,
+      retrospectiveConfirmed: state
+        ? ['confirmed', 'corrected'].includes(state.retrospectives?.[task.retrospectiveId]?.status)
+        : false,
       pendingQuestionCount: state
         ? questionIds.filter((id) => state.questions?.[id]?.status === 'pending').length
         : 0,
@@ -1398,6 +1725,7 @@ function attemptView(attempt) {
   return {
     id: attempt.id,
     kind: attempt.kind,
+    subtaskId: attempt.subtaskId ?? null,
     phase: attempt.phase ?? null,
     reviewRound: attempt.reviewRound ?? null,
     reworkRound: attempt.reworkRound ?? null,
@@ -1410,9 +1738,45 @@ function attemptView(attempt) {
     readOnlyEnforced: attempt.readOnlyEnforced,
     sandboxEnforced: attempt.sandboxEnforced ?? null,
     requestId: attempt.requestId,
+    stopEpoch: Number.isInteger(attempt.stopEpoch) ? attempt.stopEpoch : null,
     startedAt: attempt.startedAt,
     endedAt: attempt.endedAt,
     error: attempt.error ?? null,
+  }
+}
+
+/** 停止记录视图：只给状态、证据与影响摘要；不复制执行转录。 */
+function stopView(stop) {
+  if (!stop || typeof stop !== 'object') return null
+  return {
+    stopEpoch: Number.isInteger(stop.stopEpoch) ? stop.stopEpoch : null,
+    status: stop.status ?? null,
+    fence: stop.fence === true,
+    previousStatus: stop.previousStatus ?? null,
+    attemptId: stop.attemptId ?? null,
+    reason: stop.reason ?? null,
+    requestedBy: stop.requestedBy ?? null,
+    requestedAt: stop.requestedAt ?? null,
+    cancel: Array.isArray(stop.cancel)
+      ? stop.cancel.map((entry) => ({
+          attemptId: entry.attemptId ?? null,
+          sessionId: entry.sessionId ?? null,
+          kind: entry.kind ?? null,
+          requested: entry.requested === true,
+          accepted: entry.accepted === true,
+          code: entry.code ?? null,
+          message: entry.message ?? null,
+          at: entry.at ?? null,
+        }))
+      : [],
+    residual: stop.residual ? structuredClone(stop.residual) : null,
+    verification: stop.verification ? structuredClone(stop.verification) : null,
+    effects: stop.effects ? structuredClone(stop.effects) : null,
+    notifiedAt: stop.notifiedAt ?? null,
+    updatedAt: stop.updatedAt ?? null,
+    resumedAt: stop.resumedAt ?? null,
+    resumedBy: stop.resumedBy ?? null,
+    resumeNote: stop.resumeNote ?? null,
   }
 }
 

@@ -23,6 +23,7 @@ import {
   reviewAttention,
   reviewUnverifiedItems,
 } from './review-outcome.js'
+import { currentStopEpoch, isAttemptEpochCurrent, isStopFenced } from './stop-epoch.js'
 
 export const IMPLEMENTATION_PHASE = 'implementation'
 export const IMPLEMENTATION_REVIEW_SANDBOX_MODE = READ_ONLY
@@ -81,6 +82,8 @@ export class ImplementationReviewCoordinator {
    * @param {string} [options.reviewSandboxMode] 审查会话 sandbox（固定 read-only）
    * @param {number} [options.maxReworks] 原批准范围内自动返工轮数上限（首版 1）
    * @param {Function | null} [options.notify] 关键事件通知端口（票 11）：(stateDraft, event) => void
+   * @param {Function | null} [options.scheduleRetrospective] 复盘登记端口（票 22）：
+   *   (stateDraft, event) => { scheduled, retrospectiveId? }；只登记待派发，不创建会话
    */
   constructor({
     store,
@@ -91,6 +94,7 @@ export class ImplementationReviewCoordinator {
     reviewSandboxMode = IMPLEMENTATION_REVIEW_SANDBOX_MODE,
     maxReworks = MAX_AUTOMATIC_REWORKS,
     notify = null,
+    scheduleRetrospective = null,
   } = {}) {
     if (!store) throw new Error('ImplementationReviewCoordinator 需要任务存储（store）')
     if (!gateway) throw new Error('ImplementationReviewCoordinator 需要会话网关（gateway）')
@@ -100,6 +104,7 @@ export class ImplementationReviewCoordinator {
     this.ids = ids
     this.git = git
     this.notify = typeof notify === 'function' ? notify : null
+    this.scheduleRetrospective = typeof scheduleRetrospective === 'function' ? scheduleRetrospective : null
     this.reviewSandboxMode = nonEmptyString(reviewSandboxMode) ? reviewSandboxMode.trim() : READ_ONLY
     const parsedMax = Number(maxReworks)
     this.maxReworks = Number.isInteger(parsedMax) && parsedMax >= 0 ? parsedMax : MAX_AUTOMATIC_REWORKS
@@ -287,6 +292,7 @@ export class ImplementationReviewCoordinator {
     const at = this.clock.now()
     const reviewUnverified = reviewUnverifiedItems(verdict.unverified)
     const combinedUnverified = [...roundRecord.unverified, ...reviewUnverified]
+    let retrospectiveScheduled = false
 
     await this.store.mutate((draft) => {
       const target = draft.tasks[attempt.taskId]
@@ -335,6 +341,15 @@ export class ImplementationReviewCoordinator {
           detail: verdict.summary,
           at,
         })
+        // 票 22：审查通过后只登记复盘待派发（同步、不建会话），不阻塞结果回传。
+        retrospectiveScheduled = this.#scheduleRetrospective(draft, {
+          taskId: attempt.taskId,
+          trigger: 'implementation-review',
+          phase: IMPLEMENTATION_PHASE,
+          round,
+          reviewId,
+          attemptId: attempt.id,
+        }).scheduled
         return
       }
       if (decision.action === 'rework') {
@@ -366,7 +381,9 @@ export class ImplementationReviewCoordinator {
       const next = await this.store.read()
       return { outcome: 'attention_required', taskId: attempt.taskId, error: next.tasks[attempt.taskId]?.attention ?? null }
     }
-    if (decision.action === 'passed') return { outcome: 'review_recorded', taskId: attempt.taskId, reviewId }
+    if (decision.action === 'passed') {
+      return { outcome: 'review_recorded', taskId: attempt.taskId, reviewId, retrospectiveScheduled }
+    }
     return this.#dispatchRework({ taskId: attempt.taskId, round, reviewId })
   }
 
@@ -419,6 +436,17 @@ export class ImplementationReviewCoordinator {
     const state = await this.store.read()
     const task = state.tasks[taskId]
     if (!task) return { outcome: 'ignored', reason: 'unknown-task' }
+    // 票 13：停止栅栏或停止代次推进后不派发审查，迟到报告只进历史。
+    if (isStopFenced(task) || !isAttemptEpochCurrent(task, state.attempts[executionAttemptId])) {
+      await this.#recordHistory({
+        kind: 'late-report-after-stop',
+        taskId,
+        attemptId: executionAttemptId,
+        summary: '停止后不派发实施审查',
+      })
+      return { outcome: 'ignored', reason: 'stopped' }
+    }
+    const dispatchEpoch = currentStopEpoch(task)
     const fact = task.implementationReview ?? null
     const roundRecord =
       (fact?.rounds ?? []).find((item) => item.round === round && item.executionAttemptId === executionAttemptId) ?? null
@@ -443,8 +471,9 @@ export class ImplementationReviewCoordinator {
     const requestedSessionId = this.ids.session()
     const requestId = `${taskId}:review:${IMPLEMENTATION_PHASE}:${round}`
 
-    await this.store.mutate((draft) => {
+    const createdAttempt = await this.store.mutate((draft) => {
       const target = draft.tasks[taskId]
+      if (!target || isStopFenced(target) || currentStopEpoch(target) !== dispatchEpoch) return false
       target.status = 'review_running'
       target.currentAttemptId = reviewAttemptId
       target.attemptIds.push(reviewAttemptId)
@@ -466,6 +495,7 @@ export class ImplementationReviewCoordinator {
         sandboxMode: this.reviewSandboxMode,
         readOnlyEnforced: null,
         requestId,
+        stopEpoch: dispatchEpoch,
         cwd: worktree.path,
         startedAt,
         dispatchedAt: null,
@@ -477,7 +507,17 @@ export class ImplementationReviewCoordinator {
       const record = current.rounds.find((item) => item.round === round)
       record.reviewAttemptId = reviewAttemptId
       record.reviewRequestedAt = startedAt
+      return true
     })
+    if (!createdAttempt) {
+      await this.#recordHistory({
+        kind: 'late-report-after-stop',
+        taskId,
+        attemptId: executionAttemptId,
+        summary: '停止后不派发实施审查',
+      })
+      return { outcome: 'ignored', reason: 'stopped' }
+    }
 
     let created
     try {
@@ -522,6 +562,20 @@ export class ImplementationReviewCoordinator {
       reviewAttempt.readOnlyEnforced = true
     })
 
+    // 停止可能落在会话创建期间：投递前再核对栅栏与代次。
+    const beforePrompt = await this.store.read()
+    if (
+      isStopFenced(beforePrompt.tasks[taskId]) ||
+      currentStopEpoch(beforePrompt.tasks[taskId]) !== dispatchEpoch
+    ) {
+      return this.#abortDispatchAfterStop({
+        taskId,
+        attemptId: reviewAttemptId,
+        sessionId: actualSessionId,
+        requestId,
+      })
+    }
+
     const previousReview =
       round > 1 ? (fact.rounds.find((item) => item.round === round - 1) ?? null) : null
     let accepted = false
@@ -562,7 +616,9 @@ export class ImplementationReviewCoordinator {
 
     const dispatchedAt = this.clock.now()
     const messageId = this.ids.message()
-    await this.store.mutate((draft) => {
+    const committed = await this.store.mutate((draft) => {
+      const target = draft.tasks[taskId]
+      if (!target || isStopFenced(target) || currentStopEpoch(target) !== dispatchEpoch) return false
       const reviewAttempt = draft.attempts[reviewAttemptId]
       if (reviewAttempt) {
         reviewAttempt.status = 'running'
@@ -579,9 +635,17 @@ export class ImplementationReviewCoordinator {
         sessionId: actualSessionId,
         createdAt: dispatchedAt,
       }
-      const target = draft.tasks[taskId]
       if (target) target.updatedAt = dispatchedAt
+      return true
     })
+    if (!committed) {
+      return this.#abortDispatchAfterStop({
+        taskId,
+        attemptId: reviewAttemptId,
+        sessionId: actualSessionId,
+        requestId,
+      })
+    }
     return { outcome: 'review_dispatched', taskId }
   }
 
@@ -589,6 +653,16 @@ export class ImplementationReviewCoordinator {
     const state = await this.store.read()
     const task = state.tasks[taskId]
     if (!task) return { outcome: 'ignored', reason: 'unknown-task' }
+    // 票 13：停止后不自动返工（返工也是新派发），停止代次推进同理。
+    if (isStopFenced(task) || !isAttemptEpochCurrent(task, state.attempts[task.currentAttemptId])) {
+      await this.#recordHistory({
+        kind: 'rework-blocked-by-stop',
+        taskId,
+        summary: '停止后不自动返工',
+      })
+      return { outcome: 'ignored', reason: 'stopped' }
+    }
+    const dispatchEpoch = currentStopEpoch(task)
     const fact = task.implementationReview ?? null
     const record = (fact?.rounds ?? []).find((item) => item.round === round) ?? null
     if (!record) return { outcome: 'ignored', reason: 'unknown-review-round' }
@@ -621,8 +695,9 @@ export class ImplementationReviewCoordinator {
     const attemptId = this.ids.attempt()
     const requestId = `${taskId}:rework:${round}`
     const at = this.clock.now()
-    await this.store.mutate((draft) => {
+    const createdAttempt = await this.store.mutate((draft) => {
       const target = draft.tasks[taskId]
+      if (!target || isStopFenced(target) || currentStopEpoch(target) !== dispatchEpoch) return false
       const current = target.implementationReview
       target.status = 'implementing'
       target.currentAttemptId = attemptId
@@ -643,6 +718,7 @@ export class ImplementationReviewCoordinator {
         sandboxMode: implementation?.sandboxMode ?? IMPLEMENTATION_SANDBOX_MODE,
         sandboxEnforced: implementation?.sandboxEnforced ?? true,
         requestId,
+        stopEpoch: dispatchEpoch,
         cwd: target.worktree.path,
         startedAt: at,
         dispatchedAt: null,
@@ -661,7 +737,21 @@ export class ImplementationReviewCoordinator {
         createdAt: at,
         dispatchedAt: null,
       }
+      return true
     })
+    if (!createdAttempt) {
+      await this.#recordHistory({ kind: 'rework-blocked-by-stop', taskId, summary: '停止后不自动返工' })
+      return { outcome: 'ignored', reason: 'stopped' }
+    }
+
+    // 停止可能落在入队与投递之间：投递前再核对栅栏与代次。
+    const beforePrompt = await this.store.read()
+    if (
+      isStopFenced(beforePrompt.tasks[taskId]) ||
+      currentStopEpoch(beforePrompt.tasks[taskId]) !== dispatchEpoch
+    ) {
+      return this.#abortDispatchAfterStop({ taskId, attemptId, sessionId, requestId })
+    }
 
     let accepted = false
     let promptError = null
@@ -697,14 +787,15 @@ export class ImplementationReviewCoordinator {
 
     const dispatchedAt = this.clock.now()
     const messageId = this.ids.message()
-    await this.store.mutate((draft) => {
+    const committed = await this.store.mutate((draft) => {
+      const target = draft.tasks[taskId]
+      if (!target || isStopFenced(target) || currentStopEpoch(target) !== dispatchEpoch) return false
       const currentAttempt = draft.attempts[attemptId]
       if (currentAttempt) {
         currentAttempt.status = 'running'
         currentAttempt.dispatchedAt = dispatchedAt
       }
-      const target = draft.tasks[taskId]
-      if (target?.implementationReview?.rework) {
+      if (target.implementationReview?.rework) {
         target.implementationReview.rework.dispatchedAt = dispatchedAt
       }
       draft.messages[messageId] = {
@@ -719,23 +810,72 @@ export class ImplementationReviewCoordinator {
         createdAt: dispatchedAt,
       }
       if (target) target.updatedAt = dispatchedAt
+      return true
     })
+    if (!committed) {
+      return this.#abortDispatchAfterStop({ taskId, attemptId, sessionId, requestId })
+    }
     return { outcome: 'rework_dispatched', taskId, attemptId }
+  }
+
+  /**
+   * 停止落在审查/返工派发之后时的收口：取消刚创建/刚投递的会话，把尝试标为已停止，
+   * 记录历史；不覆盖停止流程拥有的任务状态。
+   */
+  async #abortDispatchAfterStop({ taskId, attemptId, sessionId, requestId }) {
+    if (sessionId && typeof this.gateway.cancelSession === 'function') {
+      try {
+        await this.gateway.cancelSession({ sessionId })
+      } catch {
+        // 取消结果由停止流程核实；这里只做尽力收口。
+      }
+    }
+    const at = this.clock.now()
+    await this.store.mutate((draft) => {
+      const attempt = draft.attempts[attemptId]
+      if (attempt && attempt.status !== 'stopped' && attempt.status !== 'stop_failed') {
+        attempt.status = 'stopped'
+        attempt.endedAt = at
+        attempt.error = { code: 'dispatch-aborted-by-stop', message: '停止请求先于投递完成；未继续执行' }
+      }
+    })
+    await this.#recordHistory({
+      kind: 'dispatch-aborted-by-stop',
+      taskId,
+      attemptId,
+      sessionId: sessionId ?? null,
+      requestId,
+      summary: '停止后未继续派发审查/返工请求',
+    })
+    return { outcome: 'ignored', reason: 'stopped' }
   }
 
   async #attention(taskId, attemptId, { code, message, attemptStatus = 'failed' }) {
     const at = this.clock.now()
     await this.store.mutate((draft) => {
+      const task = draft.tasks[taskId]
+      const fenced = isStopFenced(task)
       if (attemptId) {
         const attempt = draft.attempts[attemptId]
         if (attempt) {
-          attempt.status = attemptStatus
+          attempt.status = fenced ? 'stopped' : attemptStatus
           attempt.endedAt = at
           attempt.error = { code, message }
         }
       }
-      const task = draft.tasks[taskId]
       if (!task) return
+      if (fenced) {
+        // 停止栅栏生效后不再改任务状态、不发失败通知：停止流程拥有任务状态。
+        appendHistory(draft, {
+          id: typeof this.ids?.history === 'function' ? this.ids.history() : null,
+          kind: 'attention-ignored-after-stop',
+          taskId,
+          attemptId,
+          at,
+          summary: `${code}: ${message}`,
+        })
+        return
+      }
       task.status = 'needs_attention'
       task.attention = { code, message, askedAt: at }
       if (task.implementationReview) task.implementationReview.status = 'needs_attention'
@@ -760,6 +900,19 @@ export class ImplementationReviewCoordinator {
       this.notify(draft, event)
     } catch {
       // 通知是旁路事实：失败不回滚审查/返工业务状态。
+    }
+  }
+
+  /**
+   * 登记复盘待派发（票 22）；端口未注入或登记失败时静默跳过，不影响审查结果。
+   * 只写状态草稿（由调用方在同一事务里落盘），不创建会话。
+   */
+  #scheduleRetrospective(draft, event) {
+    if (!this.scheduleRetrospective) return { scheduled: false, reason: 'port-missing' }
+    try {
+      return this.scheduleRetrospective(draft, event) ?? { scheduled: false }
+    } catch {
+      return { scheduled: false, reason: 'scheduling-failed' }
     }
   }
 

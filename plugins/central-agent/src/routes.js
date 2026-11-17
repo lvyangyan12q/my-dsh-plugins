@@ -18,13 +18,34 @@ export const ROUTES = [
   { name: 'follow-ups', method: 'GET', path: '/api/central-agent/follow-ups' },
   { name: 'approve', method: 'POST', path: '/api/central-agent/approve' },
   { name: 'implement', method: 'POST', path: '/api/central-agent/implement' },
+  { name: 'stop', method: 'POST', path: '/api/central-agent/stop' },
+  { name: 'stop-verify', method: 'POST', path: '/api/central-agent/stop-verify' },
+  { name: 'resume', method: 'POST', path: '/api/central-agent/resume' },
   // 票 17：投递恢复报告与显式恢复（重启后由插件自动跑一次，这里也可手动触发）。
   // 注意与票 11 的换会话恢复包（`/recovery`）区分：这里是消息投递对账。
   { name: 'delivery-recovery', method: 'GET', path: '/api/central-agent/delivery-recovery' },
   { name: 'delivery-recover', method: 'POST', path: '/api/central-agent/delivery-recover' },
+  // 票 22：独立复盘（草稿查询、用户确认、后台运行器手动触发）。
+  { name: 'retrospective', method: 'GET', path: '/api/central-agent/retrospective' },
+  { name: 'retrospective-confirm', method: 'POST', path: '/api/central-agent/retrospective-confirm' },
+  { name: 'retrospective-run', method: 'POST', path: '/api/central-agent/retrospective-run' },
 ]
 
-const POST_ROUTES = new Set(['submit', 'accept', 'follow-up', 'approve', 'implement', 'delivery-recover'])
+const POST_ROUTES = new Set([
+  'submit',
+  'accept',
+  'follow-up',
+  'approve',
+  'implement',
+  'delivery-recover',
+  'retrospective-confirm',
+  'retrospective-run',
+  'stop',
+  'stop-verify',
+  'resume',
+])
+// 无需参数的动作端点：允许空 body。
+const OPTIONAL_BODY_ROUTES = new Set(['delivery-recover', 'retrospective-run'])
 const DEFAULT_UNAVAILABLE = '中枢服务未配置（缺少任务存储或会话网关）'
 
 const json = (status, body) => Response.json(body, { status })
@@ -81,8 +102,8 @@ export async function handleRoute(name, service, request, unavailableReason = nu
   if (!service) return serviceUnavailable(unavailableReason)
   try {
     if (POST_ROUTES.has(name)) {
-      // `delivery-recover` 是无需参数的动作端点：允许空 body；其余 POST 必须 JSON。
-      const bodyOptional = name === 'delivery-recover'
+      // 动作端点（无需参数）允许空 body；其余 POST 必须 JSON。
+      const bodyOptional = OPTIONAL_BODY_ROUTES.has(name)
       if (!isJsonRequest(request) && !bodyOptional) {
         return json(415, { code: 'unsupported-media-type', message: '只接受 application/json' })
       }
@@ -132,8 +153,36 @@ export async function handleRoute(name, service, request, unavailableReason = nu
           })
           return json(200, result)
         }
+        case 'stop': {
+          const result = await service.stopTask(requireTaskId(body), {
+            reason: body.reason,
+            by: body.by,
+            waitTimeoutMs: body.waitTimeoutMs,
+          })
+          return json(200, result)
+        }
+        case 'stop-verify': {
+          const result = await service.verifyStop(requireTaskId(body), { waitTimeoutMs: body.waitTimeoutMs })
+          return json(200, result)
+        }
+        case 'resume': {
+          const result = await service.resumeTask(requireTaskId(body), { by: body.by, note: body.note })
+          return json(200, result)
+        }
         case 'delivery-recover': {
           return json(200, { report: await service.recoverDeliveries() })
+        }
+        case 'retrospective-confirm': {
+          const result = await service.confirmRetrospective(requireTaskId(body), {
+            by: body.by,
+            decision: body.decision,
+            note: body.note,
+            correction: body.correction,
+          })
+          return json(200, result)
+        }
+        case 'retrospective-run': {
+          return json(200, { result: await service.runRetrospectives() })
         }
         default:
           return json(404, { code: 'unknown-route' })
@@ -171,6 +220,13 @@ export async function handleRoute(name, service, request, unavailableReason = nu
       }
       case 'delivery-recovery':
         return json(200, { report: await service.getRecoveryReport() })
+      case 'retrospective': {
+        const taskId = params.get('taskId')
+        if (typeof taskId !== 'string' || taskId.trim() === '') {
+          throw new BadRequestError('task-id-required', '缺少 taskId 查询参数', { details: { field: 'taskId' } })
+        }
+        return json(200, { retrospective: await service.getRetrospective(taskId.trim()) })
+      }
       default:
         return json(404, { code: 'unknown-route' })
     }
