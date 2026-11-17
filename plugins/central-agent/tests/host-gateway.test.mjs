@@ -83,6 +83,51 @@ test('prompt 用宿主返回身份投递，turn/end 把最后一条 assistant �
   assert.equal(reports[0].payload.finalText, finalText)
 })
 
+test('inspectDelivery 从会话持久化日志核对投递是否到达/可见/回合结束', async (t) => {
+  const workspace = createTempDir(t)
+  const host = createFakeHost()
+  const gateway = createHostGateway(host)
+  t.after(() => gateway.dispose())
+
+  await gateway.createSession({ cwd: workspace, sessionId: 'requested-1', title: '分析', sandboxMode: 'read-only' })
+  const sessionId = 'host-session-1'
+  const requestId = 'task-1:followup:msg-1'
+
+  // 还没投递：会话存活，但没有该请求。
+  let evidence = await gateway.inspectDelivery({ sessionId, requestId })
+  assert.equal(evidence.sessionAlive, true)
+  assert.equal(evidence.requestPresent, false)
+  assert.equal(evidence.userMessageSeen, false)
+  assert.equal(evidence.turnCompleted, false)
+
+  // 请求已入会话（模型可见），回合未结束。
+  host.emit(sessionId, 'turn/start', { turn: 1 })
+  host.emit(sessionId, 'user/message', {
+    message: { role: 'user', content: [] },
+    source: { rpcId: requestId },
+  })
+  evidence = await gateway.inspectDelivery({ sessionId, requestId })
+  assert.equal(evidence.requestPresent, true)
+  assert.equal(evidence.userMessageSeen, true)
+  assert.equal(evidence.turnCompleted, false)
+
+  // 回合结束 + assistant 文本：processed 的证据来源。
+  const finalText = '```json\n{"kind":"followup-ack","handled":["msg-1"]}\n```'
+  host.emit(sessionId, 'assistant/message', {
+    turn: 1,
+    message: { role: 'assistant', content: [{ type: 'text', text: finalText }], source: { kind: 'model' } },
+  })
+  host.emit(sessionId, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  evidence = await gateway.inspectDelivery({ sessionId, requestId })
+  assert.equal(evidence.turnCompleted, true)
+  assert.match(evidence.assistantText, /followup-ack/)
+
+  // 会话已不存在：如实返回 sessionAlive=false，不假装可核查。
+  const missing = await gateway.inspectDelivery({ sessionId: 'unknown-session', requestId })
+  assert.equal(missing.sessionAlive, false)
+  assert.equal(missing.requestPresent, false)
+})
+
 test('createHostService 用真实适配器跑通 submit → 分析 → 独立审查 → reviewed', async (t) => {
   const workspace = createTempDir(t)
   const profileDir = createTempDir(t)

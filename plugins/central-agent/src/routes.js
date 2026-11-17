@@ -16,9 +16,12 @@ export const ROUTES = [
   { name: 'follow-ups', method: 'GET', path: '/api/central-agent/follow-ups' },
   { name: 'approve', method: 'POST', path: '/api/central-agent/approve' },
   { name: 'implement', method: 'POST', path: '/api/central-agent/implement' },
+  // 票 17：投递恢复报告与显式恢复（重启后由插件自动跑一次，这里也可手动触发）。
+  { name: 'recovery', method: 'GET', path: '/api/central-agent/recovery' },
+  { name: 'recover', method: 'POST', path: '/api/central-agent/recover' },
 ]
 
-const POST_ROUTES = new Set(['submit', 'accept', 'follow-up', 'approve', 'implement'])
+const POST_ROUTES = new Set(['submit', 'accept', 'follow-up', 'approve', 'implement', 'recover'])
 const DEFAULT_UNAVAILABLE = '中枢服务未配置（缺少任务存储或会话网关）'
 
 const json = (status, body) => Response.json(body, { status })
@@ -75,10 +78,12 @@ export async function handleRoute(name, service, request, unavailableReason = nu
   if (!service) return serviceUnavailable(unavailableReason)
   try {
     if (POST_ROUTES.has(name)) {
-      if (!isJsonRequest(request)) {
+      // `recover` 是无需参数的动作端点：允许空 body；其余 POST 必须 JSON。
+      const bodyOptional = name === 'recover'
+      if (!isJsonRequest(request) && !bodyOptional) {
         return json(415, { code: 'unsupported-media-type', message: '只接受 application/json' })
       }
-      const body = await readJson(request)
+      const body = isJsonRequest(request) ? await readJson(request) : {}
       switch (name) {
         case 'submit': {
           const result = await service.submit({
@@ -123,6 +128,9 @@ export async function handleRoute(name, service, request, unavailableReason = nu
           })
           return json(200, result)
         }
+        case 'recover': {
+          return json(200, { report: await service.recoverDeliveries() })
+        }
         default:
           return json(404, { code: 'unknown-route' })
       }
@@ -148,6 +156,8 @@ export async function handleRoute(name, service, request, unavailableReason = nu
         }
         return json(200, await service.getFollowups(taskId.trim()))
       }
+      case 'recovery':
+        return json(200, { report: await service.getRecoveryReport() })
       default:
         return json(404, { code: 'unknown-route' })
     }

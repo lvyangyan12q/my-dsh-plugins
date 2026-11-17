@@ -25,6 +25,7 @@ export function createEmptyState() {
     questions: {},
     history: [],
     approvals: {},
+    recovery: { latest: null, runs: [] },
   }
 }
 
@@ -71,6 +72,8 @@ export function createTaskStore({ dir } = {}) {
       if (!parsed[table] || typeof parsed[table] !== 'object') parsed[table] = {}
     }
     if (!Array.isArray(parsed.history)) parsed.history = []
+    // 票 17 追加表：投递恢复报告（旧 state.json 缺表即补空，不需要迁移）。
+    if (!parsed.recovery || typeof parsed.recovery !== 'object') parsed.recovery = { latest: null, runs: [] }
     data = parsed
   }
 
