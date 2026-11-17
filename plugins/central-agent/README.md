@@ -1,16 +1,19 @@
 # 中枢 Agent v0.1（Host 侧协调层）
 
-`dsh-central-agent` 是中枢 Agent v0.1 的 Host 侧协调层。已实现三个垂直切片：
+`dsh-central-agent` 是中枢 Agent v0.1 的 Host 侧协调层。已实现四个垂直切片：
 
 - **票 09（只读分析）**：用户提交「工作区 + 分析需求」→ 中枢创建独立执行会话（显式 read-only）→ 执行只读分析 → 回报结构化摘要与证据引用 → 派发**执行会话之外的独立只读审查会话** → 记录审查结论 `passed` / `blocked` → 用户接受后任务完成。
 - **票 10（向原任务可靠补充要求）**：执行过程中用户可以对**原任务**补充约束、纠正方向或回答执行会话提出的问题。补充投递到原任务绑定的执行会话（不新建任务、不换工作区），消息状态按证据分级显示 `saved → admitted → seen → processed`；同一 `messageId` 重复提交不产生第二条业务命令；旧尝试/重复报告只进历史，不覆盖当前状态。
 - **票 12（批准方案 → 按需进入 worktree）**：用户对具体方案版本批准后任务进入 `approved`（**此阶段不创建 worktree**）；只有显式「开始修改」动作才确认仓库身份/分支/基线提交/未提交修改处理方式，创建或复用任务 worktree 与分支，并切换到受限实施会话（`workspace-write`）；脏基线不自动 stash/提交/复制，非 Git 工作区拒绝进入实施。
+- **票 14（实施结果独立审查 + 一轮自动返工）**：实施尝试结束后，中枢记录**执行自报**、由协调层读取**实际差异**与未验证项，派发执行会话之外的**只读审查会话**；审查 `passed` 才进入 `reviewed`，`blocked` 且在原批准范围内自动把问题交回**原实施会话**返工一轮并复审；第二轮仍阻断或审查要求扩大范围 → `needs_attention`，等待用户决定。审查尝试上的写/提交动作被拒绝，审查报告声称有写入即判边界违例。
 
 本包是纯 ESM JavaScript，**无构建步骤**，测试只依赖 Node 内置 `node --test`，不需要 `pnpm install`。
 
 ## 当前边界（重要）
 
-- 实现「分析闭环 + 补充要求通道 + 方案批准/进入实施」。**不实现停止（13）、独立审查返工（14）、验收/串行集成（15）、worktree 清理（16）、投递崩溃恢复（17）、实施恢复（18）、跨工作区（19/20）**。
+- 实现「分析闭环 + 补充要求通道 + 方案批准/进入实施 + 实施结果独立审查/一轮返工」。**不实现停止（13）、验收/串行集成（15）、worktree 清理（16）、投递崩溃恢复（17）、实施恢复（18）、跨工作区（19/20）**。
+- 代码任务审查通过后**不能直接验收完成**：`acceptResult` 对存在 worktree 的任务返回 409 `integration-required`，验收后续的集成批准与集成验证属票 15。
+- 原批准范围内自动返工**只有一轮**（`maxReworks=1`）；第二轮仍 blocked 或审查声明需要扩大范围/新增工作区时只转 `needs_attention`，不自动继续派发。
 - 批准后**不会**自动创建 worktree；worktree 只在 `startImplementation` 通过全部校验后创建或复用。失败时不会把未确认的 worktree 写成「已创建」。
 - **批准来源必须由宿主记录的真实用户动作校验**。本包通过注入端口 `userActionResolver` 校验；真实 DSH 的用户动作注册表**尚未接入**，默认未注入时所有批准请求 fail closed（403 `approval-source-untrusted`）。模型输出、聊天文本、调用参数中的「用户已批准」都不产生许可。
 - 补充要求只投递给**原任务当前运行中的分析尝试**；任务/尝试不存在、已结束或进入不可接收状态时返回明确错误，不静默丢弃。`processed` 需要执行会话的结构化回执，宿主只返回接纳时状态停在 `admitted`。
@@ -37,7 +40,7 @@
    - `config.service`：宿主/测试显式注入整服务；
    - `config.deps.gateway` + `config.deps.store`（或 `config.dataDir`）：显式注入依赖；
    - 真实 DSH 服务：`sessionController` + `workspaceRegistry` + `sessionPersistence` 组成 `HostSessionGateway`。
-3. 实施相关依赖：`git`（缺省 `createGitWorktreePort()`，真实 `git worktree add`）、`worktreeRoot`（缺省 `<dataDir>/worktrees`）、`userActionResolver`（**无默认值；未注入则批准一律 403**）、`implementationSandboxMode`（缺省 `workspace-write`）。
+3. 实施相关依赖：`git`（缺省 `createGitWorktreePort()`，真实 `git worktree add`；票 14 另用其只读 `summarizeChanges` 读取实际差异）、`worktreeRoot`（缺省 `<dataDir>/worktrees`）、`userActionResolver`（**无默认值；未注入则批准一律 403**）、`implementationSandboxMode`（缺省 `workspace-write`）。
 4. 补充通道事件：`HostSessionGateway` 订阅宿主 `session/event`，把 `user/message`（带 `source.rpcId`）上报给服务层的 `onSessionEvent`，用作消息 `seen` 证据；测试可直接调用该方法注入事件。
 5. 数据目录：`config.dataDir` > `<profileContext.dir>/central-agent`；不写被分析工作区。
 6. 缺少宿主服务时插件仍加载，路由返回 503 并说明缺哪些服务。
@@ -50,21 +53,22 @@
 new CentralAgentService({
   store, gateway, clock, ids, inspector, reviewScheduler, // 票 09
   git, worktreeRoot, userActionResolver, implementationSandboxMode, implementationService, // 票 12
+  implementationReviewService, // 票 14（可注入替代实现）
 })
 ```
 
-依赖全部通过参数注入：`store`（任务存储）、`gateway`（会话网关）、`clock`（时钟）、`ids`（标识生成）、`reviewScheduler`（审查调度端口，缺省时用内置的独立只读审查派发）；`git`（worktree 端口：`inspect` / `ensureWorktree`）、`worktreeRoot`（任务 worktree 父目录）、`userActionResolver`（宿主真实用户动作校验端口）、`implementationSandboxMode`（缺省 `workspace-write`）。批准与实施编排住在 `src/implementation-service.js`，校验纯函数住在 `src/approval.js`，worktree 计划与真实 git 端口住在 `src/worktree.js`；补充要求通道住在 `src/followup-service.js`（状态机 `src/message-states.js`、历史 `src/history.js`、回执/提问解析 `src/followup-parser.js`）。测试用 fake 实现这些端口。
+依赖全部通过参数注入：`store`（任务存储）、`gateway`（会话网关）、`clock`（时钟）、`ids`（标识生成）、`reviewScheduler`（**分析**审查调度端口，缺省时用内置的独立只读审查派发）；`git`（worktree 端口：`inspect` / `ensureWorktree` / 只读 `summarizeChanges`）、`worktreeRoot`（任务 worktree 父目录）、`userActionResolver`（宿主真实用户动作校验端口）、`implementationSandboxMode`（缺省 `workspace-write`）。批准与实施编排住在 `src/implementation-service.js`，校验纯函数住在 `src/approval.js`，worktree 计划与真实 git 端口住在 `src/worktree.js`；补充要求通道住在 `src/followup-service.js`（状态机 `src/message-states.js`、历史 `src/history.js`、回执/提问解析 `src/followup-parser.js`）；**实施结果的审查与返工住在 `src/review-service.js`，审查结论的纯决策口径住在 `src/review-outcome.js`**。测试用 fake 实现这些端口。
 
 | 方法 | 说明 |
 | --- | --- |
 | `submit({ workspace, workspaces?, description, title?, taskId?, intent? })` | 提交分析指令。返回 `{ outcome, task }`；`outcome` 为 `dispatched` / `clarification_required` / `attention_required`。 |
 | `getTask(taskId)` | 任务视图；未知返回 `null`。 |
 | `listTasks()` | 任务侧栏摘要（按 `updatedAt` 倒序，含 `pendingQuestionCount`）。 |
-| `onSessionTurnEnd(sessionId, { requestId, reason, finalText })` | 接收执行/审查会话回合结束事实；只处理当前 `running` 尝试与匹配的 `requestId`，重复/迟到回报只进历史。 |
+| `onSessionTurnEnd(sessionId, { requestId, reason, finalText })` | 接收执行/审查会话回合结束事实；只处理当前 `running` 尝试与匹配的 `requestId`，重复/迟到回报只进历史。实施尝试回合结束会记录执行自报/实际差异并派发独立审查；实施审查回合结束会记录结论并决定通过/返工/交回用户。 |
 | `onSessionEvent(sessionId, { type: 'user/message', data: { source: { rpcId }, turn } })` | 接收宿主会话事件；`user/message` 的 `rpcId` 命中补充消息时记录模型可见证据（`seen`）。 |
 | `addFollowup(taskId, { messageId?, content, kind?, questionId? })` | 对原任务补充要求/纠正/回答问题。返回 `{ outcome, message, task }`；`outcome` 为 `admitted` / `duplicate` / `delivery_failed`。`kind` 为 `supplement`（默认）/ `correction` / `answer`。 |
 | `getFollowups(taskId)` | 任务的补充消息与问题（含消息状态与证据历史）；未知任务 404。 |
-| `acceptResult(taskId, { by, note })` | 用户验收。只有 `reviewed` 状态可验收；纯分析任务验收即 `completed`。 |
+| `acceptResult(taskId, { by, note })` | 用户验收。只有 `reviewed` 状态可验收；纯分析任务验收即 `completed`；代码任务（存在 worktree）返回 409 `integration-required`（集成属票 15）。 |
 | `approvePlan(taskId, { planVersion, scopeSummary, workspaces?, actionId })` | 记录方案批准：绑定任务、计划版本、工作区集合、范围摘要与可信用户动作来源；任务进入 `approved`，**不创建 worktree**。 |
 | `startImplementation(taskId, { planVersion?, workspace?, scopeSummary?, baselinePolicy?, handoffReason? })` | 显式「开始修改」：校验批准 → 确认基线 → 创建/复用 worktree → 切到受限实施会话并记录交接。`baselinePolicy` 为 `head-only`（保留原工作区未提交修改、以 HEAD 为基线）或 `cancel`。`outcome` 可为 `implementation_started` / `baseline_confirmation_required` / `implementation_cancelled` / `attention_required`。 |
 | `assertAction(attemptIdOrSessionId, action)` | 动作边界校验：只读尝试上的实施类动作抛 403 `read-only-violation`；实施尝试（`workspace-write`）允许写入。 |
@@ -124,19 +128,34 @@ reviewed ──用户批准方案版本──▶ approved ──显式开始修�
                                   └─ worktree/会话失败 ────▶ needs_attention
 ```
 
+实施结果审查状态（票 14），从 `implementing` 继续：
+
+```
+implementing ──实施会话回合结束──▶ review_pending ──▶ review_running
+      ▲                                                   │
+      │                                          passed   │   blocked
+      │                                       reviewed ◀──┤     │
+      │                                                   │     ├─ 原批准范围内且还有返工轮次
+      └──────── 自动返工（原实施会话、同 worktree/批准）────┘     │   └─▶ implementing（rework_running）→ 复审
+                                                                └─ 第二轮仍 blocked / scopeExpansion=true
+                                                                   └─▶ needs_attention（等用户决定）
+```
+
 关键事实：
 
 - 每次派发生成新的 `attempt`；`attempt.requestedSessionId` 是预生成请求值，`attempt.sessionId` 是**宿主实际返回**并持久化的身份，后续 `prompt` 一律用后者。
 - `messages` 记录出站投递。票 09 的记录 `status:'accepted'` 只表示宿主接纳，不等于已处理/完成；票 10 的补充消息使用四级状态（见下）。
 - `reports` 只保存 `summary` / `findings` / `evidence`，**不保存完整转录**；解析失败的报告也不落正文。
-- `reviews` 记录独立审查会话、结论、阻断项。
+- `reviews` 记录独立审查会话、结论、阻断项；票 14 起另带 `phase:'implementation'` / `round` / `forAttemptId` / `scopeExpansion` / `unverified`。
 - `questions` 记录执行会话的提问、状态（`pending` / `answered`）与回答摘要；任务视图通过 `questions` / `pendingQuestions` 呈现。
-- `history` 记录迟到/重复报告、requestId 不匹配、未知会话、无证据回执等事实；任务视图只返回该任务相关历史的**摘要与元数据**。
+- `history` 记录迟到/重复报告、requestId 不匹配、未知会话、无证据回执、旧尝试的迟到实施/审查结论等事实；任务视图只返回该任务相关历史的**摘要与元数据**。
 - 分析报告即「方案」：每份报告登记为新的 `plan.version`（`plan-1`、`plan-2`…）。批准绑定其中某个版本；版本推进后旧批准失效（`approval-expired`）。
 - `approvals` 记录 `id` / `taskId` / `planVersion` / `workspaces` / `scopeSummary` / `grantedBy` / `source` / `grantedAt`。任务上只保留 `activeApprovalId` 引用。
 - `task.worktree` 记录 `path` / `branch` / `baseCommit` / `repoPath` / `repoBranch` / `created` / `reused` / `dirtyAtStart` / `baselinePolicy` / `approvalId` / `planVersion`。
 - `task.handoffs` 记录分析会话 → 实施会话的交接：`from` / `to`（kind、attemptId、sessionId）、`reason`、`approvalId`、`planVersion`。
 - `task.implementation` 只在实施会话创建成功且请求被宿主接纳后写入；失败尝试只留在 `attempts` 里（不会伪造「已进入实施」）。
+- `task.implementationReview` 记录实施审查事实：`phase` / `round` / `maxReworks` / `status` / `rounds[]` / `rework`。每个 `round` 独立保存 `selfReport`（执行自报）、`objectiveVerification`（协调层读取的实际差异）、`unverified`（未验证项）与审查结论；**这四类事实互不替代**。
+
 
 ### 补充要求通道（票 10）
 
@@ -173,16 +192,32 @@ saved（已持久化）──宿主接纳──▶ admitted（已投递/入队�
 }
 ```
 
+实施会话需输出（票 14；作为执行自报，供独立审查核对）：
+
+```json
+{
+  "kind": "implementation",
+  "summary": "不超过 200 字的改动摘要",
+  "changes": [{"path": "相对任务工作区的路径", "note": "改动说明（可选）"}],
+  "verification": [{"command": "验证命令", "result": "结果摘要", "outputRef": "输出引用（可选）"}],
+  "unverified": ["没能验证的项"]
+}
+```
+
 审查会话需输出：
 
 ```json
 {
   "kind": "review",
-  "verdict": "passed",
+  "verdict": "passed 或 blocked",
   "summary": "审查结论",
-  "blocking": [{"issue": "阻断问题", "evidence": ["相关路径"]}]
+  "blocking": [{"issue": "阻断问题", "evidence": ["相关路径"]}],
+  "scopeExpansion": false,
+  "unverified": ["没能核实的项"]
 }
 ```
+
+`verdict:passed` 与 `blocking` 非空同时出现视为不一致（`review-verdict-inconsistent`），不解释为通过；审查报告声称写入视为边界违例。
 
 证据引用只接受工作区相对路径（拒绝绝对路径与 `..` 逃逸），行号必须为正整数且区间不倒置。是否存在由独立审查会话核对（本票在测试里用 fake 审查会话验证记录与展示，不声称真实文件核对已通过）。
 
@@ -229,13 +264,54 @@ saved（已持久化）──宿主接纳──▶ admitted（已投递/入队�
 
 失败诚实性：`worktree-add` 失败只写 `worktree-create-failed` 到尝试与 `needs_attention`，不写「已创建」；worktree 已真实创建但会话创建失败时，如实保留 worktree 事实，但不写 `implementation` 与 handoff。
 
-## 只读边界（分层）
+## 实施结果的独立审查与自动返工（票 14）
+
+### 触发与输入
+
+实施会话回合结束（`onSessionTurnEnd(实施 sessionId, ...)`）且原因为 `completed` 时：
+
+1. 解析执行会话输出中的**实施报告**（`kind:'implementation'`），记录为 `selfReport`。解析失败时不伪造成功：`selfReport.status='unstructured'`，仍继续审查。
+2. 协调层通过 git 端口的只读 `summarizeChanges({ repoPath, worktreePath, baseCommit })` 读取**实际差异**（已跟踪改动 + 未跟踪文件、`git diff --stat` 摘要），记录为 `objectiveVerification`。端口缺失或读取失败时记录 `status:'unavailable'` 与错误码，并列入未验证项，不静默当作已通过。
+3. 生成独立的未验证项列表（`unverifiedItems`）：执行者自报的验证结果（协调层未独立复跑）、执行者声明的未验证项、读取不到的实际差异、审查者声明未能核实的项。审查未完成时视图另标 `review-pending`。
+4. 创建**执行会话之外的新审查会话**：cwd 为任务 worktree，`sandboxMode:'read-only'`，提示词只带任务、批准范围、基线与上述摘要/证据引用，不带完整转录。宿主无法确认只读生效时 fail closed。
+
+### 审查结论与决策
+
+- 审查只能输出 `passed` 或 `blocked`，`blocking[]` 带问题与相对路径证据；可选 `scopeExpansion:true` 表示需要扩大批准范围/新增工作区；可选 `unverified[]` 表示审查者自己没能核实的项。
+- `passed`：记录 `reviews`（`phase:'implementation'`、轮次、结论、证据摘要），任务进入 `reviewed`。
+- `blocked` 且在原批准范围内：自动把阻断项交回**原实施会话**（同一 `sessionId`、同一 worktree、同一批准）返工一轮；不新建会话、不换工作区、不扩大批准。返工提示词要求只在原范围修复，无法在范围内修复时提问而不是自行扩权。
+- 返工回合结束后再次记录自报/实际差异/未验证项，并派发**新的**独立审查会话（第二轮）。
+- 第二轮仍 `blocked`、或首轮审查即要求 `scopeExpansion`：任务转 `needs_attention`，`attention.code` 为 `rework-exhausted` / `review-scope-expansion-required`，不再自动派发，等待用户决定。
+- 完整转录不进入中枢：自报只保存摘要、改动路径、验证引用与声明；实际差异只保存文件清单与摘要；审查只保存结论、阻断项与证据引用。
+- 并发/重复的审查结论只处理一次（原子认领）；旧尝试的迟到审查结论只入 `history`，不改变当前状态。
+
+### 审查不得修改实现代码
+
+- 审查尝试固定 `read-only`；`assertAction` 对审查尝试上的 `write/edit/commit/merge/create-worktree/...` 等实施类动作抛 403 `read-only-violation`（不依赖提示词自律）。
+- 审查报告若声称产生写入（`writes:true` / `changedFiles` 等 / `kind:'implementation'`），判为 `review-write-violation`：任务进入 `needs_attention`，不记录为审查通过，也不自动返工。
+
+### 任务视图字段
+
+`getTask()` 在实施阶段额外返回：
+
+| 字段 | 含义 |
+| --- | --- |
+| `selfReport` | 最近一轮执行自报（状态、摘要、改动、验证引用、执行者声明的未验证项） |
+| `objectiveVerification` | 协调层读取的实际差异（来源、基线、HEAD、文件清单、diff 摘要；不可用时带错误码） |
+| `review` / `reviews` | 最近/全部独立审查结论（含 `phase`、`round`、`blocking`、`scopeExpansion`、`unverified`） |
+| `unverifiedItems` | 未验证项；审查未完成时含 `review-pending` |
+| `implementationReview` | 审查轮次总览：`round` / `maxReworks` / `status` / `rounds[]` / `rework` |
+| `rework` | 自动返工轮次、原实施会话、阻断问题与派发时间 |
+
+错误码：403 `read-only-violation`；409 `integration-required`（代码任务不能直接验收完成）；`attention.code` 见 `rework-exhausted` / `review-scope-expansion-required` / `review-write-violation` / `review-unstructured` / `change-inspector-missing` 等。
+
+
 
 1. **意图**：`submit` 只接受 `intent: 'analysis'`；实施类意图在协调层被 422 `implementation-not-supported` 拒绝（实施只能走「分析 → 审查 → 批准 → startImplementation」，不能通过提交描述直接开工）。
 2. **宿主模式**：创建执行/审查会话时都显式传 `sandboxMode: 'read-only'`；实施会话显式传 `workspace-write` 且 cwd 必须是任务 worktree。真实适配器写入 `sandbox/mode` 并核对回读值。
 3. **fail closed**：宿主没有可附加 Session 或无法回读 sandbox 模式时 `readOnlyEnforced:false`，服务记录 `needs_attention` 且**不投递任何请求**（分析、审查、实施同样处理）。
-4. **动作拒绝**：`assertAction` 在只读尝试上拒绝 `write/edit/commit/merge/create-worktree/...` 等实施类动作（403），不产生宿主副作用；实施尝试（`workspace-write`）允许写。
-5. **结果校验**：分析报告若声称 `changedFiles` / `writes:true` / `kind:implementation`，判为 `read-only-violation`，不进入正式报告、不派发审查。
+4. **动作拒绝**：`assertAction` 在只读尝试与实施审查尝试上拒绝 `write/edit/commit/merge/create-worktree/...` 等实施类动作（403），不产生宿主副作用；实施/返工尝试（`workspace-write`）允许写。
+5. **结果校验**：分析报告若声称 `changedFiles` / `writes:true` / `kind:implementation`，判为 `read-only-violation`，不进入正式报告、不派发审查；实施审查报告若声称写入，判为 `review-write-violation`，不记录为通过。
 6. **补充通道不扩权**：补充只是文本输入，复用原执行会话与原有 sandbox；不会因补充内容创建实施会话或提升权限。
 7. **批准来源**：批准只认宿主记录的用户动作（注入 `userActionResolver`）；提示词、聊天摘要与模型输出不是许可。
 8. **提示词**：只说明任务、批准范围与输出格式，不作为权限边界。
@@ -249,8 +325,19 @@ node --test "tests/*.test.mjs"
 
 - 只依赖 Node 内置测试运行器（在 Node v24.22.1 上通过），无任何第三方依赖，无需 `pnpm install`。
 - 测试使用临时目录与 fake 网关/Host/git/用户动作来源，不接触真实 profile、会话存储或工作区之外的数据。
-- `worktree.test.mjs` 在**临时 git 仓库**上验证真实 `git worktree add` / 复用 / 脏文件识别；环境没有 git 时该文件整体 skip。**不会操作本仓库或其他真实 worktree。**
-- 覆盖接缝：`CentralAgentService`（提交/补充/回报/审查/验收/批准/进入实施）、批准校验纯函数、HTTP 路由映射、`HostSessionGateway` 端口映射与 `turn/end`/`user/message` 回报、真实 git worktree 端口、插件包形态。
+- `worktree.test.mjs` 在**临时 git 仓库**上验证真实 `git worktree add` / 复用 / 脏文件识别 / `summarizeChanges` 实际差异读取；环境没有 git 时该文件整体 skip。**不会操作本仓库或其他真实 worktree。**
+- 覆盖接缝：`CentralAgentService`（提交/补充/回报/审查/验收/批准/进入实施/实施审查与返工）、批准校验纯函数、HTTP 路由映射、`HostSessionGateway` 端口映射与 `turn/end`/`user/message` 回报、真实 git worktree 端口、插件包形态。
+
+## 票 14 验收项对应
+
+| 验收项 | 落点 | 测试 |
+| --- | --- | --- |
+| 审查在执行会话之外的上下文进行，读取实际差异、验证证据与基线 | 实施回合结束创建新的 `read-only` 审查会话（cwd=worktree）；协调层 `git.summarizeChanges` 读取实际差异作为输入 | `implementation-review.test.mjs`、`worktree.test.mjs` |
+| 审查不得修改实现代码；额外副作用须另行授权 | 审查尝试 `read-only` + `assertAction` 403；报告声称写入判 `review-write-violation` | `implementation-review.test.mjs` |
+| 执行者自报成功但检查失败时，任务不得进入用户验收 | 审查 `blocked` → 返工/`needs_attention`，`acceptResult` 409；代码任务 `reviewed` 后仍有 `integration-required` | `implementation-review.test.mjs` |
+| 原批准范围内允许返工一轮并复审；仍阻断或需扩大范围时通知用户，不无限循环 | `decideImplementationReviewOutcome` + `review-outcome.js`；返工复用原实施会话；第二轮 blocked / `scopeExpansion` → `needs_attention` | `implementation-review.test.mjs` |
+| 任务视图分别展示执行自报、客观验证、独立审查结论与未验证项 | `task.selfReport` / `objectiveVerification` / `review` / `unverifiedItems` 独立字段 | `implementation-review.test.mjs` |
+| 重复/迟到审查结果只处理一次，旧尝试结果只入历史 | 原子认领 + `history`；返工会话与实施会话共用 sessionId 时按当前运行尝试归属 | `implementation-review.test.mjs` |
 
 ## 票 12 验收项对应
 
@@ -290,7 +377,10 @@ node --test "tests/*.test.mjs"
 
 - **客户端面板与批准 UI**：无对话主区、侧栏、证据抽屉、批准按钮；批准/开始实施/补充只有服务函数与 HTTP 路由。路由层没有鉴权与 Origin 校验（由宿主连接层负责）。
 - **真实用户动作注册表**：`userActionResolver` 端口已定义并 fail closed，但**真实 DSH 侧尚未接入**。未注入时批准一律 403；接入后应把宿主记录的按钮/菜单动作 ID 绑定到 `{ taskId, kind: 'plan-approval' }`。
-- **实施会话后续闭环**：实施尝试的回合结束事实目前不会被处理（`onSessionTurnEnd` 对 `implementation` 返回 `ignored`）；独立审查返工属票 14，验收/集成属票 15。
+- **验收与集成（15）**：代码任务审查通过后停在 `reviewed`，`acceptResult` 返回 409 `integration-required`；不实现集成批准、串行合并与集成验证。**不将代码任务标记完成**是刻意选择，避免跳过集成验证。
+- **审查验证命令通道**：契约 §8 允许审查运行已批准验证；本实现只依赖只读 sandbox 与提示词允许只读验证，**没有受限命令执行/输出捕获通道**，因此测试结果只能来自执行者自报的引用，并明确列入未验证项；不声称「审查已独立复跑测试」。
+- **返工范围校验**：自动返工只保证「同一 worktree、同一批准、同一原实施会话 + 提示词限制」；协调层不解析 diff 逐文件比对批准范围（无法可靠判定语义范围）。审查只能通过结构化 `scopeExpansion` 声明需要扩权；若审查未声明而实际改动越界，属未验证/后续票据（15/18）职责。
+- **审查结论解析**：只接受结构化 JSON；未输出/格式错误 → `needs_attention`，不推断结论。没有审查超时、重试或自动重派（属票 13/18 的恢复范围）。
 - **停止（13）、清理（16）、投递崩溃恢复（17）、实施恢复（18）、跨工作区（19/20）**：均未实现。worktree 失败后的 git 残留需要票 18 的核查与人工决定；本票只保证不写假状态。
 - **补充的跨尝试恢复**：不实现「消息已入队但未消费时崩溃」的恢复（票 17）。当前进程重启后，`saved`/`failed` 消息可用同一 `messageId` 重试投递；已 `admitted` 但宿主实际未消费的消息不会自动重投，也不会被标成已处理。
 - **排队补充与回合结束的竞态**：若补充已 `admitted`、但执行会话在分析报告回合结束前没有消费它，尝试仍会完成（补充保持 `admitted`/`seen`，可查但不推进）。按顺序消费与跨回合保证属票 17 的投递恢复范围。
@@ -306,13 +396,16 @@ node --test "tests/*.test.mjs"
 1. **消息消费证据**：契约 §4 的 `saved → admitted → seen → processed` 在补充通道落地（`admitted` 来自宿主接纳、`seen` 来自 `user/message` 事件、`processed` 来自执行会话回执）。票 09 的旧出站消息仍只有 `accepted`；对执行/审查请求本身的消费证据仍属票 17。
 2. **`processed` 的定义**：本实现把「执行会话显式回执 messageId」当作业务处理证据，而不是「回合结束/会话空闲」。这需要执行提示词契约配合；若用户/契约要求以任务产物变化为证据，需要另行定义。
 3. **多回合执行尝试**：票 09 假设一次尝试一个回合结束即分析完成；补充通道在「回执回合/提问回合」不结束尝试，允许后续回合继续。宿主的 turn 语义若与此不同，需要真实运行态核对。
-4. **审查验证命令**：契约 §8 允许审查运行已批准验证；本实现只依赖只读 sandbox 模式，没有受限命令执行通道，因此不声称「审查可运行获准验证」。
+4. **审查验证命令**：契约 §8 允许审查运行已批准验证；本实现只依赖只读 sandbox 模式与提示词约束，没有受限命令执行通道，因此不声称「审查可运行获准验证」；执行者自报的验证结果列入未验证项。
 5. **证据可定位性**：本实现校验路径形状（相对路径、行号），是否真实存在由审查会话核对；未做 Host 侧文件存在性校验（避免越过只读边界）。
-6. **状态命名**：契约 §2 使用 `planning/approved/implementing`；本实现分析切片自带 `analysis_running/question_pending/review_pending/...`，实施准入从 `reviewed` 分叉出 `approved/implementing`。两套命名需在后续票统一，当前映射见上文状态图。
-7. **批准来源接入**：契约 §3 要求「批准只来自宿主记录的用户动作」。本实现在端口层 fail closed，但宿主真实动作注册表与 HTTP 层鉴权未接；这是**进入可用前必须解决**的接入项。
-8. **`readOnlyEnforced` 字段复用**：实施会话用同一网关返回字段确认 sandbox 模式生效（值为「请求模式是否已确认」），字段名沿用 `readOnlyEnforced`，语义已超出「只读」。后续可重命名为 `sandboxEnforced`。
-9. **worktree 生命周期**：只做创建/复用与记录，不含清理（票 16）、基线产物保留、失败残留核查（票 18）。`worktreeRoot` 默认落在中枢数据目录，不写被分析仓库。
-10. **实施会话 prompt**：只传递任务描述、批准范围、计划版本与证据引用，不含分析完整转录；执行提示词格式仍可能随客户端/审查票调整。
-11. **报告格式**：当前 JSON 契约（含 `followup-ack` / `question`）由本实现定义，客户端适配未做，可能随 UI 票调整。
-12. **事件关联**：`turn/end` 依赖 `user/message.source.rpcId` + turn 号关联；真实宿主的 `rpcId`/turn 语义与本适配器假设一致与否未在运行环境验证。
-13. **存储版本**：`state.json` 顶层版本保持 1，通过追加表与记录级 `version` 兼容旧数据；正式的 schema 迁移策略仍未定（票 11 恢复需要载入这些事实）。
+6. **实施审查的「实际差异」**：来自真实 git 端口的只读 `git diff --numstat/--stat` + `git status --porcelain`，只覆盖 worktree 相对基线的已跟踪改动与未跟踪文件；子模块、权限位、二进制内容摘要不展开。端口缺失时审查仍可进行，但差异输入标记不可用并列入未验证项。
+7. **返工轮次口径**：`maxReworks=1` 表示「一次自动返工 + 第二次审查」；第二轮仍 blocked 即 `needs_attention`。分析阶段的 blocked 不自动重派（票 09 行为不变）。
+8. **审查相位命名**：分析审查与实施审查共用 `kind:'review'` 尝试与 `reviews` 表，用 `phase`（`analysis`/`implementation`）与 `round` 区分；契约 §10 的「reviews/retrospectives 任务级记录」未拆分表。
+9. **状态命名**：契约 §2 使用 `planning/approved/implementing`；本实现分析切片自带 `analysis_running/question_pending/review_pending/...`，实施准入从 `reviewed` 分叉出 `approved/implementing`，实施审查复用 `review_pending/review_running/reviewed/needs_attention`。两套命名需在后续票统一，当前映射见上文状态图。
+10. **批准来源接入**：契约 §3 要求「批准只来自宿主记录的用户动作」。本实现在端口层 fail closed，但宿主真实动作注册表与 HTTP 层鉴权未接；这是**进入可用前必须解决**的接入项。
+11. **`readOnlyEnforced` 字段复用**：实施会话用同一网关返回字段确认 sandbox 模式生效（值为「请求模式是否已确认」），字段名沿用 `readOnlyEnforced`，语义已超出「只读」。后续可重命名为 `sandboxEnforced`。
+12. **worktree 生命周期**：只做创建/复用与记录，不含清理（票 16）、基线产物保留、失败残留核查（票 18）。`worktreeRoot` 默认落在中枢数据目录，不写被分析仓库。
+13. **实施会话 prompt**：只传递任务描述、批准范围、计划版本与证据引用，不含分析完整转录；票 14 起要求输出结构化实施报告，返工使用独立的返工提示词。提示词格式仍可能随客户端/审查票调整。
+14. **报告格式**：当前 JSON 契约（含 `followup-ack` / `question` / `implementation` / `review.scopeExpansion`）由本实现定义，客户端适配未做，可能随 UI 票调整。
+15. **事件关联**：`turn/end` 依赖 `user/message.source.rpcId` + turn 号关联；实施返工与原实施尝试**共用同一会话 ID**，因此 sessionId → attempt 的归属按「当前运行中的尝试」解析，迟到的旧请求回报只进历史。真实宿主的 `rpcId`/turn 语义与本适配器假设一致与否未在运行环境验证。
+16. **存储版本**：`state.json` 顶层版本保持 1，通过追加表与记录级 `version` 兼容旧数据；`implementationReview` 与 `selfReport`/`objectiveVerification` 都是任务上的追加字段，旧数据缺失即视为未审查。正式的 schema 迁移策略仍未定（票 11 恢复需要载入这些事实）。
