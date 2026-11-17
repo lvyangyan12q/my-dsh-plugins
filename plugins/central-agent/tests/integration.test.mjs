@@ -324,6 +324,18 @@ test('验证端口缺失时 fail closed：不合并、不记录集成批准', as
   assert.equal(after.status, 'accepted')
   assert.equal(after.integration, null)
   assert.equal(after.integrationApproval, null)
+
+  // 有验证端口但缺合并端口同样 fail closed，不记录批准。
+  delete h.git.merge
+  await assert.rejects(
+    h.service.approveIntegration(task.id, { targetBranch: TARGET, actionId }),
+    (error) => {
+      assert.equal(error.code, 'integration-ports-missing')
+      assert.equal(error.details.mergePort, 'missing')
+      return true
+    },
+  )
+  assert.equal((await h.service.getTask(task.id)).status, 'accepted')
 })
 
 test('同一集成目标的并发批准串行执行：合并-验证成对，不并发合并', async (t) => {
