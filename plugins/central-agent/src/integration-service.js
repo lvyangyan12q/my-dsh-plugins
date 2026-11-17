@@ -11,8 +11,9 @@
  *   不自动回滚其他已合并任务；
  * - 重复验收/重复集成批准幂等，已合入的任务重复请求返回明确状态而不是重复合并。
  *
- * 清理（16）、崩溃后的在途集成恢复与对账（18）未实现：队列是进程内设施，重启后
- * `integrating` 任务需要人工/后续票处理。
+ * 清理（16）未实现。崩溃后的在途集成对账（18）在 execution-reconciliation.js：
+ * 只读核查目标分支后，确认已合并只补记事实并续跑合并后验证，确认未合并/无法确认
+ * 一律不重复合并；队列是进程内设施，重启后由启动对账处理（见 `resumeFromMergedEvidence`）。
  */
 import { appendHistory } from './history.js'
 import { resolveUserActionSource } from './approval.js'
@@ -665,7 +666,18 @@ export class IntegrationCoordinator {
     }
 
     const completedAt = this.clock.now()
-    const completed = await this.store.mutate((draft) => {
+    const completed = await this.#complete({ taskId, approvalId, merge, verification, at: completedAt })
+    if (!completed) return { outcome: 'ignored', taskId, reason: 'integration-not-running' }
+    return { outcome: 'integration_completed', taskId, approvalId, merge, verification }
+  }
+
+  /**
+   * 记录「合并已完成且合并后验证通过」的终态（合并成功后由本协调器与票 18 对账共用）。
+   * 幂等守卫：只有当前仍指向该批准、任务仍为 `integrating` 时才写入。
+   */
+  async #complete({ taskId, approvalId, merge, verification, at }) {
+    const completedAt = at ?? this.clock.now()
+    return this.store.mutate((draft) => {
       const current = draft.tasks?.[taskId]
       const integration = current?.integration
       if (!current || !integration) return false
@@ -690,20 +702,169 @@ export class IntegrationCoordinator {
         kind: 'integration-completed',
         taskId,
         at: completedAt,
-        summary: `已合入 ${approval.target.branch} 并通过集成后验证`,
+        summary: `已合入 ${integration.target?.branch ?? '目标分支'} 并通过集成后验证`,
       })
       this.#notify(draft, {
         taskId,
         type: 'delivery',
         kind: 'integration-completed',
         title: current.title,
-        detail: `已合入 ${approval.target.branch} 并通过集成后验证`,
+        detail: `已合入 ${integration.target?.branch ?? '目标分支'} 并通过集成后验证`,
         at: completedAt,
       })
       return true
     })
-    if (!completed) return { outcome: 'ignored', taskId, reason: 'integration-not-running' }
-    return { outcome: 'integration_completed', taskId, approvalId, merge, verification }
+  }
+
+  /**
+   * 票 18：执行对账只读确认「合并已发生」后补记合并事实并续跑合并后验证。
+   *
+   * 边界：
+   * - **不重复合并**：合并事实只来自对账的只读证据（或已落盘的合并记录）；
+   * - 验证事实已通过时直接补记完成，不重复跑验证；验证未通过按既有失败语义记录；
+   * - 批准有效性仍按合并前口径校验（目标/验收/方案版本/worktree 未变），否则 fail closed；
+   * - 只在任务仍为 `integrating` 且当前批准匹配时生效，否则返回 `ignored`。
+   * @param {{ taskId: string, approvalId?: string | null, merge?: object | null, verification?: object | null }} input
+   */
+  async resumeFromMergedEvidence({ taskId, approvalId = null, merge = null, verification = null } = {}) {
+    const id = requireTaskId(taskId)
+    const state = await this.store.read()
+    const task = requireTask(state, id)
+    if (task.status === 'completed') return { outcome: 'already_integrated', taskId: id }
+    const integration = task.integration ?? null
+    if (!integration || integration.approvalId !== (approvalId ?? integration.approvalId)) {
+      return { outcome: 'ignored', taskId: id, reason: 'integration-not-current' }
+    }
+    if (task.status !== 'integrating') return { outcome: 'ignored', taskId: id, reason: 'task-not-integrating' }
+    if (
+      integration.status !== INTEGRATION_APPROVAL_STATUS_MERGING &&
+      integration.status !== INTEGRATION_APPROVAL_STATUS_VERIFYING
+    ) {
+      return { outcome: 'ignored', taskId: id, reason: 'integration-not-merge-pending' }
+    }
+    const approval = state.approvals?.[integration.approvalId] ?? null
+    if (!approval) {
+      return this.#fail(id, integration.approvalId, {
+        code: 'integration-approval-missing',
+        message: '集成批准记录缺失；不执行合并后验证',
+        stage: 'approval',
+      })
+    }
+    try {
+      assertIntegrationApprovalUsable(approval, task)
+    } catch (error) {
+      return this.#fail(id, integration.approvalId, {
+        code: error?.code ?? 'integration-approval-expired',
+        message: String(error?.message ?? error),
+        stage: 'approval',
+      })
+    }
+
+    const recordedMerge = merge ? normalizeMergeResult(merge) : (integration.merge ?? null)
+    const recordedVerification = verification
+      ? normalizeVerification(verification)
+      : (integration.verification ?? null)
+    if (!recordedMerge || recordedMerge.status !== 'merged') {
+      if (recordedMerge && recordedMerge.status !== 'merged') {
+        return this.#fail(id, integration.approvalId, {
+          code: 'integration-merge-failed',
+          message: recordedMerge.message ?? '合并结果不是成功状态；不继续验证',
+          stage: 'merge',
+          merge: recordedMerge,
+        })
+      }
+      return { outcome: 'ignored', taskId: id, reason: 'merge-evidence-missing' }
+    }
+
+    const resumedAt = this.clock.now()
+    // 1) 补记合并事实（只落盘事实，不调用合并端口）。
+    await this.store.mutate((draft) => {
+      const current = draft.tasks?.[id]
+      const fact = current?.integration
+      if (!current || !fact || fact.approvalId !== integration.approvalId) return
+      if (current.status !== 'integrating') return
+      fact.merge = recordedMerge
+      fact.status = INTEGRATION_APPROVAL_STATUS_VERIFYING
+      fact.updatedAt = resumedAt
+      const run = fact.runs?.find((item) => item.approvalId === fact.approvalId) ?? null
+      if (run) {
+        run.merge = recordedMerge
+        run.status = INTEGRATION_APPROVAL_STATUS_VERIFYING
+        run.startedAt = run.startedAt ?? resumedAt
+      }
+      this.#history(draft, {
+        kind: 'integration-merge-confirmed-by-reconciliation',
+        taskId: id,
+        at: resumedAt,
+        summary: '对账只读核查确认合入已发生；不重复合并',
+      })
+    })
+
+    // 2) 验证事实已落盘且通过：直接补记完成，不重复跑验证。
+    if (recordedVerification && recordedVerification.passed === true) {
+      const completed = await this.#complete({
+        taskId: id,
+        approvalId: integration.approvalId,
+        merge: recordedMerge,
+        verification: recordedVerification,
+        at: this.clock.now(),
+      })
+      if (!completed) return { outcome: 'ignored', taskId: id, reason: 'integration-not-running' }
+      return { outcome: 'integration_completed', taskId: id, approvalId: integration.approvalId, merge: recordedMerge, verification: recordedVerification }
+    }
+
+    // 3) 续跑一次合并后验证（合并本身绝不重放）。
+    const verificationPort = resolveVerificationPort(this.verification)
+    if (!verificationPort) {
+      return this.#fail(id, integration.approvalId, {
+        code: 'integration-verification-port-missing',
+        message: '未配置合并后验证端口；不宣称完成',
+        stage: 'verification',
+        merge: recordedMerge,
+      })
+    }
+    let verificationValue
+    try {
+      verificationValue = await verificationPort.verify({
+        taskId: id,
+        approvalId: integration.approvalId,
+        worktree: {
+          path: approval.source.worktreePath ?? null,
+          branch: approval.source.branch,
+          baseCommit: approval.source.baseCommit ?? null,
+        },
+        target: { ...approval.target },
+        source: { ...approval.source },
+        merge: { ...recordedMerge },
+        resumedBy: 'execution-reconciliation',
+      })
+    } catch (error) {
+      return this.#fail(id, integration.approvalId, {
+        code: 'integration-verification-error',
+        message: `合并后验证无法完成：${String(error?.message ?? error)}`,
+        stage: 'verification',
+        merge: recordedMerge,
+      })
+    }
+    const normalized = normalizeVerification(verificationValue)
+    if (!normalized.passed) {
+      return this.#fail(id, integration.approvalId, {
+        code: 'integration-verification-failed',
+        message: `合并后重新验证未通过：${normalized.message ?? normalized.code ?? '验证失败'}；不宣称完成`,
+        stage: 'verification',
+        merge: recordedMerge,
+        verification: normalized,
+      })
+    }
+    const completed = await this.#complete({
+      taskId: id,
+      approvalId: integration.approvalId,
+      merge: recordedMerge,
+      verification: normalized,
+      at: this.clock.now(),
+    })
+    if (!completed) return { outcome: 'ignored', taskId: id, reason: 'integration-not-running' }
+    return { outcome: 'integration_completed', taskId: id, approvalId: integration.approvalId, merge: recordedMerge, verification: normalized }
   }
 
   /** 集成失败：保留证据、进入 integration_failed、写失败通知；不自动回滚其他已合并任务。 */

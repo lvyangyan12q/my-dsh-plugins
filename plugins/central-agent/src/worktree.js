@@ -329,6 +329,80 @@ export function createGitWorktreePort({ runGit = defaultRunGit } = {}) {
     },
 
     /**
+     * 只读核查一次合并是否已落到目标分支（票 18 执行对账）。
+     *
+     * 与 `merge` 的区别：**不写仓库**，只读目标分支引用并判断来源是否已包含在目标历史中。
+     * 判定口径（fail closed）：
+     * - 目标分支仍停在批准时绑定的提交（`targetCommit`）→ `merged:false`（确认未发生）；
+     * - 来源分支已是目标分支的祖先 → `merged:true` + `mergeCommit`；
+     * - 其他情况（目标已移动但无法把来源并入历史）→ `merged:null`（无法确认，不重放）。
+     * @param {{ repoPath?: string | null, targetBranch?: string | null, targetCommit?: string | null,
+     *   sourceBranch?: string | null, sourceCommit?: string | null }} request
+     */
+    async inspectMerge({ repoPath = null, targetBranch = null, targetCommit = null, sourceBranch = null } = {}) {
+      const cwd = nonEmpty(requestPath(repoPath)) ? String(repoPath).trim() : ''
+      const target = nonEmpty(targetBranch) ? String(targetBranch).trim() : ''
+      const source = nonEmpty(sourceBranch) ? String(sourceBranch).trim() : ''
+      if (cwd === '' || target === '') {
+        throw new HubError('merge-inspection-invalid', '合并核查需要仓库路径与目标分支', {
+          status: 400,
+          details: { repoPath: repoPath ?? null, targetBranch: targetBranch ?? null },
+        })
+      }
+      const currentBranch = (await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd })).trim()
+      let targetHead = null
+      try {
+        targetHead = (await runGit(['rev-parse', '--verify', '--quiet', `refs/heads/${target}`], { cwd })).trim()
+      } catch {
+        targetHead = null
+      }
+      if (targetHead === null || targetHead === '') {
+        return {
+          supported: true,
+          currentBranch,
+          targetHead: null,
+          previousTargetHead: nonEmpty(targetCommit) ? String(targetCommit).trim() : null,
+          mergeCommit: null,
+          merged: null,
+          basis: { source: 'git-ref', reason: 'target-branch-missing' },
+        }
+      }
+      const approvedTarget = nonEmpty(targetCommit) ? String(targetCommit).trim() : null
+      if (approvedTarget !== null && approvedTarget === targetHead) {
+        return {
+          supported: true,
+          currentBranch,
+          targetHead,
+          previousTargetHead: approvedTarget,
+          mergeCommit: null,
+          merged: false,
+          basis: { source: 'git-ref', reason: 'target-unchanged' },
+        }
+      }
+      let sourceMerged = null
+      if (source !== '') {
+        try {
+          await runGit(['merge-base', '--is-ancestor', source, targetHead], { cwd })
+          sourceMerged = true
+        } catch {
+          sourceMerged = null
+        }
+      }
+      return {
+        supported: true,
+        currentBranch,
+        targetHead,
+        previousTargetHead: approvedTarget,
+        mergeCommit: sourceMerged === true ? targetHead : null,
+        merged: sourceMerged === true ? true : null,
+        basis: {
+          source: 'git-ref',
+          reason: sourceMerged === true ? 'source-ancestor-of-target' : 'target-moved-source-not-found',
+        },
+      }
+    },
+
+    /**
      * 读取任务 worktree 相对基线的实际差异（只读）：已跟踪改动 + 未跟踪文件。
      * 审查会话拿它作为客观验证输入，而不是只读执行者总结。
      * @param {{ repoPath?: string | null, worktreePath?: string | null, baseCommit?: string | null }} request
