@@ -350,6 +350,69 @@ test('旧 state.json 缺少 notifications 表时按空表加载，既有任务�
   assert.equal(pkg.tasks[0].taskId, submitted.task.id)
 })
 
+/** 执行会话提问的结构化输出（票 10 的 followup-parser 契约）。 */
+function questionText(question, options = []) {
+  return ['需要确认。', '```json', JSON.stringify({ kind: 'question', question, options }), '```'].join('\n')
+}
+
+test('执行会话提问进入待决策项与决策通知，恢复后可继续回答原任务的问题', async (t) => {
+  const h = createHarness(t)
+  const submitted = await h.service.submit({ workspace: h.workspace, description: '分析入口文件' })
+  const asked = await h.service.onSessionTurnEnd(submitted.task.analysis.sessionId, {
+    requestId: submitted.task.attempts[0].requestId,
+    reason: { kind: 'completed' },
+    finalText: questionText('配置文件应读取哪个位置？', ['项目根配置', '用户目录配置']),
+  })
+  assert.equal(asked.outcome, 'question_recorded')
+  const questionId = asked.question.id
+
+  const reopened = reopenService(h)
+  const pkg = await reopened.recoveryPackage()
+  const index = pkg.tasks.find((item) => item.taskId === submitted.task.id)
+  assert.equal(index.status, 'question_pending')
+  assert.equal(index.phase, 'analysis')
+  const decision = pkg.pendingDecisions.find((item) => item.taskId === submitted.task.id)
+  assert.equal(decision.kind, 'question-answer')
+  assert.ok(decision.actions.includes('answer-question'))
+  assert.equal(decision.questions[0].questionId, questionId)
+  assert.equal(decision.questions[0].question, '配置文件应读取哪个位置？')
+  assert.deepEqual(decision.questions[0].options, ['项目根配置', '用户目录配置'])
+
+  const notifications = await reopened.listNotifications({ type: 'decision' })
+  assert.equal(notifications.length, 1)
+  assert.equal(notifications[0].kind, 'question-asked')
+  assert.equal(pkg.notifications[0].kind, 'question-asked')
+  assert.equal(pkg.gaps.some((gap) => gap.code === 'question-missing'), false)
+
+  const answered = await reopened.addFollowup(submitted.task.id, {
+    kind: 'answer',
+    questionId,
+    content: '读取项目根目录的 config.json',
+  })
+  assert.equal(answered.outcome, 'admitted')
+  assert.equal(answered.task.id, submitted.task.id, '回答作用于原任务')
+  assert.equal(answered.task.status, 'analysis_running')
+  const after = await reopened.recoveryPackage()
+  assert.equal(after.pendingDecisions.some((item) => item.taskId === submitted.task.id), false)
+})
+
+test('补充投递失败生成失败通知，可在恢复包中看到', async (t) => {
+  const h = createHarness(t)
+  const submitted = await h.service.submit({ workspace: h.workspace, description: '分析入口文件' })
+  h.gateway.behavior.promptThrows = new Error('queue overloaded')
+
+  const failed = await h.service.addFollowup(submitted.task.id, { content: '补充：只看配置文件' })
+  assert.equal(failed.outcome, 'delivery_failed')
+
+  const reopened = reopenService(h)
+  const failures = await reopened.listNotifications({ type: 'failure' })
+  assert.equal(failures.length, 1)
+  assert.equal(failures[0].kind, 'followup-delivery-failed')
+  assert.equal(failures[0].taskId, submitted.task.id)
+  const pkg = await reopened.recoveryPackage()
+  assert.ok(pkg.notifications.some((item) => item.kind === 'followup-delivery-failed'))
+})
+
 test('恢复包与通知可通过 HTTP 路由读取；存储版本不符时显式报错', async (t) => {
   const h = createHarness(t)
   const reviewed = await driveToReviewed(h)

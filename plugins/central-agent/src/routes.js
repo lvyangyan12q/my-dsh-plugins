@@ -14,11 +14,13 @@ export const ROUTES = [
   { name: 'recovery', method: 'GET', path: '/api/central-agent/recovery' },
   { name: 'notifications', method: 'GET', path: '/api/central-agent/notifications' },
   { name: 'accept', method: 'POST', path: '/api/central-agent/accept' },
+  { name: 'follow-up', method: 'POST', path: '/api/central-agent/follow-up' },
+  { name: 'follow-ups', method: 'GET', path: '/api/central-agent/follow-ups' },
   { name: 'approve', method: 'POST', path: '/api/central-agent/approve' },
   { name: 'implement', method: 'POST', path: '/api/central-agent/implement' },
 ]
 
-const POST_ROUTES = new Set(['submit', 'accept', 'approve', 'implement'])
+const POST_ROUTES = new Set(['submit', 'accept', 'follow-up', 'approve', 'implement'])
 const DEFAULT_UNAVAILABLE = '中枢服务未配置（缺少任务存储或会话网关）'
 
 const json = (status, body) => Response.json(body, { status })
@@ -95,6 +97,15 @@ export async function handleRoute(name, service, request, unavailableReason = nu
           const task = await service.acceptResult(requireTaskId(body), { by: body.by, note: body.note })
           return json(200, { task })
         }
+        case 'follow-up': {
+          const result = await service.addFollowup(requireTaskId(body), {
+            messageId: body.messageId,
+            content: body.content,
+            kind: body.kind,
+            questionId: body.questionId,
+          })
+          return json(200, result)
+        }
         case 'approve': {
           const result = await service.approvePlan(requireTaskId(body), {
             planVersion: body.planVersion,
@@ -140,6 +151,13 @@ export async function handleRoute(name, service, request, unavailableReason = nu
         if (params.has('type')) filter.type = params.get('type')
         if (params.has('status')) filter.status = params.get('status')
         return json(200, { notifications: await service.listNotifications(filter) })
+      }
+      case 'follow-ups': {
+        const taskId = params.get('taskId')
+        if (typeof taskId !== 'string' || taskId.trim() === '') {
+          throw new BadRequestError('task-id-required', '缺少 taskId 查询参数', { details: { field: 'taskId' } })
+        }
+        return json(200, await service.getFollowups(taskId.trim()))
       }
       default:
         return json(404, { code: 'unknown-route' })

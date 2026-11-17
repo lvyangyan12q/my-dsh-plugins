@@ -34,6 +34,8 @@ export function createFakeIds(start = 0) {
     message: () => next('message'),
     report: () => next('report'),
     review: () => next('review'),
+    history: () => next('history'),
+    question: () => next('question'),
     approval: () => next('approval'),
     notification: () => next('notification'),
     _counts: counts,

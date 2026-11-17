@@ -21,6 +21,7 @@ export const REQUIRED_HOST_SERVICES = ['sessionController', 'workspaceRegistry',
 export const OPTIONAL_HOST_SERVICES = ['sessions', 'sandboxPolicy', 'agentPresets', 'profileContext']
 
 const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
+const pendingKey = (sessionId, requestId) => `${sessionId}\u0000${requestId}`
 
 /**
  * 当前上下文还缺哪些必需 Host 服务（没有 get 的假 ctx 视为全缺）。
@@ -59,9 +60,10 @@ export function lastAssistantText(events) {
 
 export class HostSessionGateway {
   /**
-   * @param {{ ctx: any, config?: object, onTurnEnd?: (sessionId: string, payload: object) => Promise<any> | any }} options
+   * @param {{ ctx: any, config?: object, onTurnEnd?: (sessionId: string, payload: object) => Promise<any> | any,
+   *   onSessionEvent?: (sessionId: string, event: object) => Promise<any> | any }} options
    */
-  constructor({ ctx, config = {}, onTurnEnd = null } = {}) {
+  constructor({ ctx, config = {}, onTurnEnd = null, onSessionEvent = null } = {}) {
     if (!ctx || typeof ctx.get !== 'function') {
       throw new Error('createHostGateway 需要 Host 上下文（ctx.get）')
     }
@@ -70,6 +72,7 @@ export class HostSessionGateway {
     this.ctx = ctx
     this.config = config
     this.onTurnEnd = typeof onTurnEnd === 'function' ? onTurnEnd : null
+    this.onSessionEvent = typeof onSessionEvent === 'function' ? onSessionEvent : null
     this.sessionController = ctx.get('sessionController')
     this.workspaceRegistry = ctx.get('workspaceRegistry')
     this.sessionPersistence = ctx.get('sessionPersistence')
@@ -166,15 +169,17 @@ export class HostSessionGateway {
     if (!Array.isArray(content) || content.length === 0) {
       throw new HubError('content-required', 'prompt 需要 content', { status: 500 })
     }
-    const pending = { requestId, turn: null, confirmed: false }
-    this.pending.set(sessionId, pending)
+    const pending = { sessionId, requestId, turn: null, confirmed: false }
+    this.pending.set(pendingKey(sessionId, requestId), pending)
     const signal =
       this.promptTimeoutMs > 0 ? AbortSignal.timeout(this.promptTimeoutMs) : new AbortController().signal
     try {
       const value = await this.sessionController.prompt({ sessionId, requestId, mode, content }, signal)
       return value ?? { accepted: true }
     } catch (error) {
-      if (this.pending.get(sessionId) === pending) this.pending.delete(sessionId)
+      if (this.pending.get(pendingKey(sessionId, requestId)) === pending) {
+        this.pending.delete(pendingKey(sessionId, requestId))
+      }
       throw error
     }
   }
@@ -253,19 +258,49 @@ export class HostSessionGateway {
       this.currentTurn.set(sessionId, event.data?.turn ?? null)
       return
     }
-    const pending = this.pending.get(sessionId)
-    if (!pending) return
     if (event.type === 'user/message') {
-      // 只有 rpcId 命中本请求，才承认请求已被宿主接纳。
-      if (event.data?.source?.rpcId !== pending.requestId) return
-      pending.confirmed = true
-      pending.turn = this.currentTurn.get(sessionId) ?? pending.turn
+      // 用户消息进入会话即“模型可见”证据：交给服务层判断它是否命中某条补充消息。
+      const rpcId = event.data?.source?.rpcId
+      if (nonEmptyString(rpcId)) {
+        this.#notifySessionEvent(sessionId, {
+          type: 'user/message',
+          data: { message: event.data?.message ?? null, source: { rpcId }, turn: this.currentTurn.get(sessionId) ?? null },
+        })
+        const pending = this.pending.get(pendingKey(sessionId, rpcId))
+        if (pending) {
+          pending.confirmed = true
+          pending.turn = this.currentTurn.get(sessionId) ?? pending.turn
+        }
+      }
       return
     }
     if (event.type !== 'turn/end') return
-    if (!pending.confirmed || pending.turn === null || event.data?.turn !== pending.turn) return
-    this.pending.delete(sessionId)
-    const task = this.#finish(sessionId, pending, event.data)
+    const turn = event.data?.turn ?? null
+    // 同一会话可能同时有分析请求与补充消息在途：逐个按 turn 关联回报。
+    const finished = []
+    for (const [key, pending] of this.pending) {
+      if (pending.sessionId !== sessionId) continue
+      if (!pending.confirmed || pending.turn === null || pending.turn !== turn) continue
+      this.pending.delete(key)
+      finished.push(pending)
+    }
+    for (const pending of finished) {
+      const task = this.#finish(sessionId, pending, event.data)
+      this.inflight.add(task)
+      void task.then(
+        () => this.inflight.delete(task),
+        () => this.inflight.delete(task),
+      )
+    }
+  }
+
+  #notifySessionEvent(sessionId, payload) {
+    if (!this.onSessionEvent) return
+    const task = Promise.resolve()
+      .then(() => this.onSessionEvent(sessionId, payload))
+      .catch(() => {
+        // 服务层会把失败写进任务事实；不让事件链抛回宿主。
+      })
     this.inflight.add(task)
     void task.then(
       () => this.inflight.delete(task),

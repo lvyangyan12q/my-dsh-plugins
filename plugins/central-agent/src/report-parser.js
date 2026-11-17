@@ -34,7 +34,8 @@ function extractJsonCandidates(text) {
   return candidates
 }
 
-function parseObjects(text) {
+/** 提取文本中的所有 JSON 对象候选（供报告、补充回执与提问共用的解析基础）。 */
+export function parseJsonObjects(text) {
   if (typeof text !== 'string' || text.trim() === '') return []
   const objects = []
   for (const candidate of extractJsonCandidates(text)) {
@@ -139,7 +140,7 @@ function detectImplementationClaim(value) {
  * @returns {{ ok: true, report: object } | { ok: false, code: string, message: string, details?: object }}
  */
 export function parseAnalysisReport(text) {
-  const objects = parseObjects(text)
+  const objects = parseJsonObjects(text)
   if (objects.length === 0) {
     return { ok: false, code: 'report-unstructured', message: '执行会话没有输出结构化分析报告（JSON 代码块）' }
   }
@@ -207,7 +208,7 @@ function normalizeBlocking(list) {
  * @returns {{ ok: true, verdict: object } | { ok: false, code: string, message: string }}
  */
 export function parseReviewVerdict(text) {
-  const objects = parseObjects(text)
+  const objects = parseJsonObjects(text)
   const selected = objects.find((value) => typeof value.verdict === 'string')
   if (!selected) {
     return { ok: false, code: 'review-unstructured', message: '审查会话没有输出结构化审查结论（verdict）' }

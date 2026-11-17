@@ -2,8 +2,8 @@
  * 版本化 JSON 任务存储：单文件 `state.json`，原子替换（tmp + rename），
  * 写入串行化。数据目录由调用方注入（profile 数据目录或测试临时目录）。
  *
- * 逻辑表：tasks / attempts / messages / reports / reviews / approvals / notifications。
- * 只保存中枢事实（摘要、引用、状态），执行会话完整转录不进入本存储。
+ * 逻辑表：tasks / attempts / messages / reports / reviews / questions / history /
+ * approvals / notifications。只保存中枢事实（摘要、引用、状态），执行会话完整转录不进入本存储。
  * 新增表对旧 state.json 向后兼容：缺表按空表加载，`STORE_VERSION` 不变。
  */
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
@@ -23,6 +23,8 @@ export function createEmptyState() {
     messages: {},
     reports: {},
     reviews: {},
+    questions: {},
+    history: [],
     approvals: {},
     notifications: {},
   }
@@ -67,9 +69,10 @@ export function createTaskStore({ dir } = {}) {
     if (!parsed.tasks || typeof parsed.tasks !== 'object') {
       throw new HubError('store/corrupt', `任务存储缺少 tasks 对象：${file}`, { status: 500 })
     }
-    for (const table of ['attempts', 'messages', 'reports', 'reviews', 'approvals', 'notifications']) {
+    for (const table of ['attempts', 'messages', 'reports', 'reviews', 'questions', 'approvals', 'notifications']) {
       if (!parsed[table] || typeof parsed[table] !== 'object') parsed[table] = {}
     }
+    if (!Array.isArray(parsed.history)) parsed.history = []
     data = parsed
   }
 

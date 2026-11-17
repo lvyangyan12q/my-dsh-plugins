@@ -21,6 +21,7 @@ const PHASE_BY_STATUS = Object.freeze({
   clarification_required: 'clarification',
   dispatching: 'analysis',
   analysis_running: 'analysis',
+  question_pending: 'analysis',
   review_pending: 'review',
   review_running: 'review',
   reviewed: 'decision',
@@ -137,6 +138,15 @@ function taskIndexView(state, task, gaps) {
       message: '任务引用的审查记录缺失；不推断审查结论',
     })
   }
+  const missingQuestionIds = (task.questionIds ?? []).filter((id) => !state.questions?.[id])
+  if (missingQuestionIds.length > 0) {
+    gaps.push({
+      code: 'question-missing',
+      taskId: task.id,
+      questionIds: missingQuestionIds,
+      message: '任务引用的执行会话问题记录缺失；不猜测问题内容',
+    })
+  }
   const needsWorkspace = status !== null && status !== 'clarification_required'
   if (needsWorkspace && !task.workspace?.path) {
     gaps.push({
@@ -203,6 +213,27 @@ function decisionView(state, task) {
         actions: [],
         ask: '独立审查阻断：需要用户决定返工或放弃（返工闭环属票 14，未实现）',
       }
+    case 'question_pending': {
+      // 执行会话提出的问题（票 10）：换会话后仍需用户回答，问题文本随待决策项给出。
+      const pendingQuestions = (Array.isArray(task.questionIds) ? task.questionIds : [])
+        .map((id) => state.questions?.[id] ?? null)
+        .filter((question) => question && question.status === 'pending')
+        .map((question) => ({
+          questionId: question.id,
+          attemptId: question.attemptId ?? null,
+          question: truncate(question.question, MAX_MESSAGE),
+          options: Array.isArray(question.options) ? [...question.options] : [],
+          createdAt: question.createdAt ?? null,
+        }))
+      return {
+        ...base,
+        kind: 'question-answer',
+        kinds: ['question-answer'],
+        actions: ['answer-question'],
+        ask: pendingQuestions.length > 0 ? '执行会话提出问题，等待用户回答' : '任务处于待回答状态但问题记录缺失',
+        questions: pendingQuestions,
+      }
+    }
     case 'approved':
       return {
         ...base,
@@ -301,6 +332,7 @@ function collectOrphanGaps(state, tasks, gaps) {
     ['reports', 'orphan-report', '报告'],
     ['attempts', 'orphan-attempt', '尝试'],
     ['reviews', 'orphan-review', '审查'],
+    ['questions', 'orphan-question', '问题'],
   ]
   for (const [table, code, label] of sources) {
     for (const record of Object.values(state[table] ?? {})) {
