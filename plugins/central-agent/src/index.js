@@ -5,8 +5,10 @@
  * 任务存储、时钟与标识生成按 `config` / `config.deps` 注入，缺省时用真实 DSH 服务。
  * 缺少宿主服务或数据目录时插件仍加载，路由返回 503 并给出原因，而不是 404 或崩溃。
  *
- * 本票只实现「指定工作区 → 只读分析 → 独立只读审查 → 用户接受」的垂直切片：
- * 不创建 worktree、不实现停止、集成、知识读取（属后续票据）。
+ * 本包已实现「指定工作区 → 只读分析 → 独立只读审查 → 用户接受」、「向原任务可靠补充
+ * 要求/回答问题」与「方案批准 → 显式开始修改 → 确认基线、创建/复用 worktree → 受限实施
+ * 会话」三个切片。停止（13）、独立审查返工（14）、验收/集成（15）、清理（16）、
+ * 投递恢复（17）、实施恢复（18）、跨工作区（19/20）属后续票据，未实现。
  */
 import { join } from 'node:path'
 import { createTaskStore } from './task-store.js'
@@ -14,6 +16,7 @@ import { CentralAgentService } from './hub-service.js'
 import { systemClock } from './clock.js'
 import { createIdFactory } from './ids.js'
 import { registerRoutes } from './routes.js'
+import { createGitWorktreePort } from './worktree.js'
 import {
   createHostGateway,
   missingHostServices,
@@ -26,6 +29,7 @@ export { createHostGateway }
 export { CentralAgentService }
 export { createTaskStore }
 export { registerRoutes }
+export { createGitWorktreePort }
 
 export const name = 'central-agent'
 export const inject = ['connection']
@@ -53,6 +57,10 @@ export function createService(config = {}) {
     clock: deps.clock ?? config.clock ?? systemClock,
     ids: deps.ids ?? config.ids ?? createIdFactory(),
     reviewScheduler: deps.reviewScheduler ?? config.reviewScheduler ?? null,
+    git: deps.git ?? config.git ?? null,
+    worktreeRoot: deps.worktreeRoot ?? config.worktreeRoot ?? null,
+    userActionResolver: deps.userActionResolver ?? config.userActionResolver ?? null,
+    implementationSandboxMode: deps.implementationSandboxMode ?? config.implementationSandboxMode ?? null,
   })
 }
 
@@ -94,6 +102,11 @@ export function createHostService(host, config = {}) {
       clock: config.clock ?? systemClock,
       ids: config.ids ?? createIdFactory(),
       reviewScheduler: config.reviewScheduler ?? null,
+      git: config.git ?? createGitWorktreePort(),
+      // 任务 worktree 放在中枢数据目录下，默认不进被分析仓库。
+      worktreeRoot: config.worktreeRoot ?? join(dataDir, 'worktrees'),
+      userActionResolver: config.userActionResolver ?? null,
+      implementationSandboxMode: config.implementationSandboxMode ?? null,
     })
     return { gateway, service, dataDir }
   } catch (error) {

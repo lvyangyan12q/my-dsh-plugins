@@ -1,11 +1,14 @@
 /**
- * 中枢任务协调服务（票 09 只读分析垂直切片）。
+ * 中枢任务协调服务（票 09 只读分析 + 票 10 补充要求 + 票 12 方案批准/进入实施）。
  *
  * 对外提供应用边界：`submit()` 接收「工作区 + 任务描述」，`getTask()/listTasks()`
- * 提供任务视图，`onSessionTurnEnd()` 接收执行/审查会话的结束事实。
- * 宿主会话、时钟、标识生成与存储全部通过参数注入，测试用 fake。
+ * 提供任务视图，`onSessionTurnEnd()/onSessionEvent()` 接收执行/审查会话的回合结束与
+ * 事件事实，`addFollowup()/getFollowups()` 处理对原任务的补充要求与执行会话提问，
+ * `approvePlan()/startImplementation()` 完成方案批准与按需进入 worktree 的实施准入。
+ * 宿主会话、时钟、标识生成、存储与 git 端口全部通过参数注入，测试用 fake。
  *
- * 本票只做只读分析：不创建 worktree、不实现停止/集成/知识读取。
+ * 实施编排在 implementation-service.js、补充通道在 followup-service.js；
+ * 本类只做应用边界与视图组装。停止/集成/清理/知识读取属后续票据，未实现。
  */
 import { systemClock } from './clock.js'
 import { createIdFactory } from './ids.js'
@@ -26,6 +29,8 @@ import {
   questionView,
 } from './followup-service.js'
 import { appendHistory, taskHistoryView } from './history.js'
+import { findApproval, recordPlan } from './approval.js'
+import { ImplementationCoordinator } from './implementation-service.js'
 
 const ANALYSIS = 'analysis'
 const READ_ONLY_SANDBOX = 'read-only'
@@ -74,6 +79,11 @@ export class CentralAgentService {
     ids = createIdFactory(),
     inspector = inspectWorkspace,
     reviewScheduler = null,
+    git = null,
+    worktreeRoot = null,
+    userActionResolver = null,
+    implementationSandboxMode = null,
+    implementationService = null,
   } = {}) {
     if (!store) throw new Error('CentralAgentService 需要任务存储（store）')
     if (!gateway) throw new Error('CentralAgentService 需要会话网关（gateway）')
@@ -91,6 +101,21 @@ export class CentralAgentService {
       clock: this.clock,
       ids: this.ids,
     })
+    // 实施编排：批准校验、基线确认、worktree 生命周期与交接（票 12）。
+    this.implementation =
+      implementationService ??
+      new ImplementationCoordinator({
+        store,
+        gateway,
+        clock,
+        ids,
+        git,
+        worktreeRoot,
+        userActionResolver,
+        ...(typeof implementationSandboxMode === 'string' && implementationSandboxMode.trim() !== ''
+          ? { sandboxMode: implementationSandboxMode }
+          : {}),
+      })
   }
 
   // ---------------------------------------------------------------- 用户指令
@@ -262,6 +287,32 @@ export class CentralAgentService {
     return collectTaskFollowups(state, task)
   }
 
+  /**
+   * 用户批准具体方案版本：任务进入 `approved`，但**不创建 worktree**。
+   * 批准来源必须是宿主记录的真实用户动作（由注入端口校验）；模型声称获批无效。
+   * @param {string} taskId
+   * @param {{ planVersion?: string, scopeSummary?: string, workspaces?: string[], actionId?: string }} input
+   */
+  async approvePlan(taskId, input = {}) {
+    const result = await this.implementation.approvePlan(taskId, input)
+    const state = await this.store.read()
+    return { ...result, task: this.#taskView(state, String(taskId).trim()) }
+  }
+
+  /**
+   * 显式「开始修改」动作：确认基线后创建/复用任务 worktree 并切换到受限实施会话。
+   * 参数：`planVersion`、`baselinePolicy`（`head-only` / `cancel`）、`workspace`、
+   * `scopeSummary`、`handoffReason`。返回 { outcome, task }；基线未决时
+   * outcome 为 `baseline_confirmation_required`。
+   * @param {string} taskId
+   * @param {object} [input]
+   */
+  async startImplementation(taskId, input = {}) {
+    const result = await this.implementation.startImplementation(taskId, input)
+    const state = await this.store.read()
+    return { ...result, task: this.#taskView(state, result.taskId ?? String(taskId).trim()) }
+  }
+
   /** 校验某个执行尝试上的动作是否被允许（只读尝试拒绝实施类动作）。 */
   async assertAction(target, action) {
     const state = await this.store.read()
@@ -421,6 +472,8 @@ export class CentralAgentService {
       }
       const task = state.tasks[attempt.taskId]
       task.reportIds.push(reportId)
+      // 分析报告即「方案」：登记新版本；旧版本上的批准随之失效。
+      recordPlan(task, state.reports[reportId], recordedAt)
       task.status = 'review_pending'
       task.updatedAt = recordedAt
     })
@@ -616,6 +669,13 @@ export class CentralAgentService {
           attemptIds: [],
           reportIds: [],
           reviewIds: [],
+          plan: null,
+          approvalIds: [],
+          activeApprovalId: null,
+          baseline: null,
+          worktree: null,
+          implementation: null,
+          handoffs: [],
           createdAt: now,
           updatedAt: now,
         }
@@ -657,6 +717,13 @@ export class CentralAgentService {
           attemptIds: [],
           reportIds: [],
           reviewIds: [],
+          plan: null,
+          approvalIds: [],
+          activeApprovalId: null,
+          baseline: null,
+          worktree: null,
+          implementation: null,
+          handoffs: [],
           createdAt: startedAt,
           updatedAt: startedAt,
         }
@@ -835,6 +902,7 @@ export class CentralAgentService {
     const review = reviews.at(-1) ?? null
     const analysisAttempt = attempts.find((item) => item.kind === ANALYSIS) ?? null
     const followups = collectTaskFollowups(state, task)
+    const approval = findApproval(state, task)
     return {
       id: task.id,
       title: task.title,
@@ -843,6 +911,13 @@ export class CentralAgentService {
       readOnly: task.readOnly,
       status: task.status,
       workspace: task.workspace,
+      plan: task.plan ?? null,
+      approval: approval ? approvalView(approval) : null,
+      activeApprovalId: task.activeApprovalId ?? null,
+      baseline: task.baseline ?? null,
+      worktree: task.worktree ?? null,
+      implementation: implementationView(task, attempts),
+      handoffs: (task.handoffs ?? []).map(handoffView),
       createdAt: task.createdAt,
       updatedAt: task.updatedAt,
       clarification: task.clarification ?? null,
@@ -889,6 +964,10 @@ export class CentralAgentService {
       intent: task.intent,
       workspacePath: task.workspace?.path ?? null,
       isGit: task.workspace?.isGit ?? null,
+      planVersion: task.plan?.version ?? null,
+      worktreePath: task.worktree?.path ?? null,
+      worktreeBranch: task.worktree?.branch ?? null,
+      implementationSessionId: task.implementation?.sessionId ?? null,
       clarificationReason: task.clarification?.reason ?? null,
       attentionCode: task.attention?.code ?? null,
       reviewVerdict: task.reviewVerdict ?? null,
@@ -910,6 +989,7 @@ function attemptView(attempt) {
     requestedSessionId: attempt.requestedSessionId,
     sandboxMode: attempt.sandboxMode,
     readOnlyEnforced: attempt.readOnlyEnforced,
+    sandboxEnforced: attempt.sandboxEnforced ?? null,
     requestId: attempt.requestId,
     startedAt: attempt.startedAt,
     endedAt: attempt.endedAt,
@@ -925,5 +1005,48 @@ function reportView(report) {
     findings: report.findings ?? [],
     evidence: report.evidence ?? [],
     createdAt: report.createdAt,
+  }
+}
+
+function approvalView(approval) {
+  return {
+    id: approval.id,
+    taskId: approval.taskId,
+    planVersion: approval.planVersion,
+    workspaces: [...(approval.workspaces ?? [])],
+    scopeSummary: approval.scopeSummary,
+    grantedBy: approval.grantedBy ?? null,
+    source: approval.source ?? null,
+    grantedAt: approval.grantedAt,
+  }
+}
+
+function implementationView(task, attempts) {
+  const fact = task.implementation ?? null
+  // 只有会话创建且请求被接纳后才算“进入实施”；失败尝试只留在 attempts 里。
+  if (!fact) return null
+  const attempt = attempts.find((item) => item.id === fact.attemptId) ?? null
+  return {
+    attemptId: fact.attemptId,
+    sessionId: fact.sessionId ?? attempt?.sessionId ?? null,
+    requestedSessionId: fact.requestedSessionId ?? attempt?.requestedSessionId ?? null,
+    sandboxMode: fact.sandboxMode ?? attempt?.sandboxMode ?? null,
+    sandboxEnforced: fact.sandboxEnforced ?? attempt?.sandboxEnforced ?? null,
+    status: attempt?.status ?? null,
+    approvalId: fact.approvalId ?? null,
+    planVersion: fact.planVersion ?? null,
+    handoffReason: fact.handoffReason ?? null,
+    startedAt: fact.startedAt ?? attempt?.startedAt ?? null,
+  }
+}
+
+function handoffView(handoff) {
+  return {
+    reason: handoff.reason,
+    at: handoff.at,
+    from: handoff.from ? { ...handoff.from } : null,
+    to: handoff.to ? { ...handoff.to } : null,
+    approvalId: handoff.approvalId ?? null,
+    planVersion: handoff.planVersion ?? null,
   }
 }

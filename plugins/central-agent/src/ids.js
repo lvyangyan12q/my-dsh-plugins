@@ -16,5 +16,6 @@ export function createIdFactory() {
     review: () => `review-${token()}`,
     question: () => `question-${token()}`,
     history: () => `history-${token()}`,
+    approval: () => `approval-${token()}`,
   }
 }

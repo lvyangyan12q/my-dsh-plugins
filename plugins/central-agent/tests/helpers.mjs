@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CentralAgentService } from '../src/hub-service.js'
 import { createTaskStore } from '../src/task-store.js'
+import { createFakeGit, createUserActionResolver } from './fake-git.mjs'
 
 const clone = (value) => structuredClone(value)
 
@@ -35,6 +36,7 @@ export function createFakeIds() {
     review: () => next('review'),
     history: () => next('history'),
     question: () => next('question'),
+    approval: () => next('approval'),
     _counts: counts,
   }
   function next(prefix) {
@@ -90,12 +92,25 @@ export function promptText(call) {
 }
 
 /** 每个测试独立临时工作区 + 数据目录 + 全套 fake 依赖。 */
-export function createHarness(t, { workspaceName = 'workspace', dataDir = null, gateway = null, reviewScheduler = null } = {}) {
+export function createHarness(
+  t,
+  {
+    workspaceName = 'workspace',
+    dataDir = null,
+    gateway = null,
+    reviewScheduler = null,
+    git = null,
+    worktreeRoot = null,
+    userActionResolver = null,
+  } = {},
+) {
   const workspace = mkdtempSync(join(tmpdir(), `ca-${workspaceName}-`))
   const dir = dataDir ?? mkdtempSync(join(tmpdir(), 'ca-data-'))
+  const worktreeRootDir = worktreeRoot ?? mkdtempSync(join(tmpdir(), 'ca-worktrees-'))
   t.after(() => {
     rmSync(workspace, { recursive: true, force: true })
     if (!dataDir) rmSync(dir, { recursive: true, force: true })
+    if (!worktreeRoot) rmSync(worktreeRootDir, { recursive: true, force: true })
   })
   const deps = {
     store: createTaskStore({ dir }),
@@ -103,11 +118,16 @@ export function createHarness(t, { workspaceName = 'workspace', dataDir = null, 
     clock: createFakeClock(),
     ids: createFakeIds(),
     reviewScheduler,
+    git: git ?? createFakeGit(),
+    worktreeRoot: worktreeRootDir,
+    userActionResolver: userActionResolver ?? createUserActionResolver(),
+    implementationSandboxMode: 'workspace-write',
   }
   const service = new CentralAgentService(deps)
   return {
     workspace,
     dir,
+    worktreeRoot: worktreeRootDir,
     ...deps,
     service,
     makeService({ gateway: nextGateway = null, ids = null } = {}) {
@@ -165,4 +185,26 @@ export function reviewVerdictText(overrides = {}) {
     ...overrides,
   }
   return ['审查完成。', '```json', JSON.stringify(verdict), '```'].join('\n')
+}
+
+/**
+ * 把任务推进到 `reviewed`：提交分析 → 记录分析报告 → 独立审查通过。
+ * 返回任务视图（含 `plan.version`）。
+ */
+export async function driveToReviewed(h, { description = '分析入口文件与配置读取方式' } = {}) {
+  const submitted = await h.service.submit({ workspace: h.workspace, description })
+  if (submitted.outcome !== 'dispatched') throw new Error(`提交未派发：${submitted.outcome}`)
+  await h.service.onSessionTurnEnd(submitted.task.analysis.sessionId, {
+    requestId: submitted.task.attempts[0].requestId,
+    reason: { kind: 'completed' },
+    finalText: analysisReportText(),
+  })
+  const mid = await h.service.getTask(submitted.task.id)
+  const reviewAttempt = mid.attempts.find((attempt) => attempt.kind === 'review')
+  await h.service.onSessionTurnEnd(reviewAttempt.sessionId, {
+    requestId: reviewAttempt.requestId,
+    reason: { kind: 'completed' },
+    finalText: reviewVerdictText(),
+  })
+  return h.service.getTask(submitted.task.id)
 }
