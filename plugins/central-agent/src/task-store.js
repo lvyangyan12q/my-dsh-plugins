@@ -34,6 +34,8 @@ export function createEmptyState() {
     retrospectives: {},
     // 票 23：显式知识维护请求的记录（状态、前后哈希、差异、问题）。追加表，缺表即补空。
     knowledgeMaintenance: {},
+    // 票 24：知识复用效果标注（用户/审查结果，带证据引用）。追加表，缺表即补空。
+    knowledgeEffects: {},
   }
 }
 
@@ -87,6 +89,7 @@ export function createTaskStore({ dir } = {}) {
       'notifications',
       'retrospectives',
       'knowledgeMaintenance',
+      'knowledgeEffects',
     ]) {
       if (!parsed[table] || typeof parsed[table] !== 'object') parsed[table] = {}
     }

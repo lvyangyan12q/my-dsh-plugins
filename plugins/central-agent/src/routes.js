@@ -33,6 +33,11 @@ export const ROUTES = [
   // 票 23：显式知识维护请求（唯一会写知识文件的入口）与维护记录查询。
   { name: 'knowledge-maintenance', method: 'POST', path: '/api/central-agent/knowledge-maintenance' },
   { name: 'knowledge-maintenance-list', method: 'GET', path: '/api/central-agent/knowledge-maintenance' },
+  // 票 24：维护后复用验证查询、可选提醒检查，以及知识复用效果标注/查询（只写任务事实）。
+  { name: 'knowledge-reuse', method: 'GET', path: '/api/central-agent/knowledge-reuse' },
+  { name: 'knowledge-reuse-check', method: 'POST', path: '/api/central-agent/knowledge-reuse-check' },
+  { name: 'knowledge-effect', method: 'POST', path: '/api/central-agent/knowledge-effect' },
+  { name: 'knowledge-effect-get', method: 'GET', path: '/api/central-agent/knowledge-effect' },
 ]
 
 const POST_ROUTES = new Set([
@@ -46,6 +51,8 @@ const POST_ROUTES = new Set([
   'retrospective-confirm',
   'retrospective-run',
   'knowledge-maintenance',
+  'knowledge-reuse-check',
+  'knowledge-effect',
   'stop',
   'stop-verify',
   'resume',
@@ -211,6 +218,25 @@ export async function handleRoute(name, service, request, unavailableReason = nu
         case 'knowledge-maintenance': {
           return json(200, await service.requestKnowledgeMaintenance(body))
         }
+        case 'knowledge-reuse-check': {
+          return json(200, await service.checkKnowledgeReuse({
+            taskId: body.taskId,
+            maintenanceId: body.maintenanceId,
+            threshold: body.threshold,
+          }))
+        }
+        case 'knowledge-effect': {
+          const result = await service.recordKnowledgeEffect(requireTaskId(body), {
+            by: body.by,
+            source: body.source,
+            outcome: body.outcome,
+            corrected: body.corrected,
+            evidence: body.evidence,
+            note: body.note,
+            maintenanceIds: body.maintenanceIds,
+          })
+          return json(200, result)
+        }
         default:
           return json(404, { code: 'unknown-route' })
       }
@@ -260,6 +286,21 @@ export async function handleRoute(name, service, request, unavailableReason = nu
           throw new BadRequestError('task-id-required', '缺少 taskId 查询参数', { details: { field: 'taskId' } })
         }
         return json(200, { maintenances: await service.listKnowledgeMaintenance(taskId.trim()) })
+      }
+      case 'knowledge-reuse': {
+        return json(200, {
+          reuse: await service.getKnowledgeReuse({
+            taskId: params.get('taskId'),
+            maintenanceId: params.get('maintenanceId'),
+          }),
+        })
+      }
+      case 'knowledge-effect-get': {
+        const taskId = params.get('taskId')
+        if (typeof taskId !== 'string' || taskId.trim() === '') {
+          throw new BadRequestError('task-id-required', '缺少 taskId 查询参数', { details: { field: 'taskId' } })
+        }
+        return json(200, { effect: await service.getKnowledgeEffect(taskId.trim()) })
       }
       default:
         return json(404, { code: 'unknown-route' })

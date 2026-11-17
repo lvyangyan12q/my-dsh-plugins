@@ -41,6 +41,7 @@ export function createFakeIds(start = 0) {
     acceptance: () => next('acceptance'),
     notification: () => next('notification'),
     knowledgeMaintenance: () => next('maintenance'),
+    knowledgeEffect: () => next('knowledge-effect'),
     _counts: counts,
   }
   function next(prefix) {
