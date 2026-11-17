@@ -3,6 +3,8 @@
  * + 票 13 停止与核实 + 票 14 实施结果独立审查与一轮自动返工 + 票 15 验收与串行集成
  * + 票 19 跨工作区分析/统一方案 + 票 22 独立复盘草稿与用户确认
  * + 票 20 按统一批准执行跨工作区实施/审查/联调/验收/串行集成
+ * + 票 24 知识使用记录、后续任务复用验证与效果标注
+ * + 票 16 集成验证成功且安全条件满足后的任务环境清理
  * + 票 18 实施/集成中断后的只读对账、按证据续接与旧报告隔离）。
  *
  * 对外提供应用边界：`submit()` 接收「工作区 + 任务描述」，`getTask()/listTasks()`
@@ -20,9 +22,11 @@
  * 跨工作区总任务/子任务在 subtasks.js（统一方案汇总纯函数在 plan-aggregation.js），
  * 跨工作区实施/审查/联调/验收/串行集成在 cross-workspace-execution.js；
  * 知识背景包在 context-pack.js（派发前按索引构建，票 21）；
+ * 知识使用事实在 knowledge-usage.js、复用验证与效果汇总在 reuse-verification.js、
+ * 效果标注校验在 knowledge-effect.js（票 24）；
  * 投递恢复（票 17）在 delivery-recovery.js，待投递正文的持久化在 delivery-outbox.js；
  * 执行/集成中断对账（票 18）在 execution-reconciliation.js（只读核查 + 按证据续接）。
- * 本类只做应用边界与视图组装。清理（票 16）属后续票据。
+ * 本类只做应用边界与视图组装。任务环境安全清理（票 16）在 cleanup-service.js。
  */
 import { join } from 'node:path'
 import { systemClock } from './clock.js'
@@ -37,6 +41,9 @@ import { inspectWorkspace, pathKey, samePath } from './workspace.js'
 import { assertActionAllowed } from './read-only-policy.js'
 import { buildAnalysisPrompt, buildReviewPrompt } from './prompts.js'
 import { buildKnowledgeContext } from './context-pack.js'
+import { buildKnowledgeUsage, knowledgeUsageView } from './knowledge-usage.js'
+import { KnowledgeReuseCoordinator } from './reuse-verification.js'
+import { collectTaskKnowledgeEffects } from './knowledge-effect.js'
 import { parseAnalysisReport, parseReviewVerdict } from './report-parser.js'
 import {
   collectTaskFollowups,
@@ -54,6 +61,8 @@ import { RetrospectiveCoordinator } from './retrospective-service.js'
 import { retrospectiveView } from './retrospective-draft.js'
 import { KnowledgeMaintenanceCoordinator } from './knowledge-maintenance.js'
 import { IntegrationCoordinator } from './integration-service.js'
+import { CleanupCoordinator } from './cleanup-service.js'
+import { cleanupView } from './cleanup-checks.js'
 import { createSerialQueue, integrationTargetKey } from './integration-queue.js'
 import {
   CrossWorkspaceExecutionCoordinator,
@@ -173,6 +182,9 @@ export class CentralAgentService {
     integrationService = null,
     integrationVerification = null,
     integrationQueue = null,
+    // 票 16：产物保存校验端口（清理前置条件）与清理协调器（可注入替代实现）。
+    artifacts = null,
+    cleanupService = null,
     crossWorkspaceService = null,
     deliveryOutbox = null,
     deliveryRecovery = null,
@@ -327,6 +339,19 @@ export class CentralAgentService {
         notify: (draft, event) => this.#notify(draft, event),
         ...(resolvedImplementationSandbox ? { sandboxMode: resolvedImplementationSandbox } : {}),
       })
+    // 环境安全清理（票 16）：先检查后删除；产物保存校验端口缺省时显式清理要求
+    // `preservedRefs` 声明，自动清理跳过（不写伪事实、不产生噪声通知）。
+    this.cleanup =
+      cleanupService ??
+      new CleanupCoordinator({
+        store,
+        clock,
+        ids,
+        git,
+        artifacts,
+        notify: (draft, event) => this.#notify(draft, event),
+        mergeWindowMs: this.notificationMergeWindowMs,
+      })
     // 停止编排：持久派发栅栏、取消与残留处置、三态核实与恢复（票 13）。
     this.stop = new StopCoordinator({
       store: this.store,
@@ -376,6 +401,15 @@ export class CentralAgentService {
         notify: (draft, event) => this.#notify(draft, event),
         mergeWindowMs: this.notificationMergeWindowMs,
       })
+    // 知识复用验证与效果标注（票 24）：查询/提醒/效果标注编排在 reuse-verification.js，
+    // 本类只做应用边界与视图组装；写入只追加任务事实与通知，不改任务业务状态。
+    this.knowledgeReuse = new KnowledgeReuseCoordinator({
+      store,
+      clock,
+      ids,
+      knowledge: this.knowledge,
+      notify: (draft, event) => this.#notify(draft, event),
+    })
   }
 
   // ---------------------------------------------------------------- 用户指令
@@ -574,12 +608,43 @@ export class CentralAgentService {
   async approveIntegration(taskId, input = {}) {
     const stateBefore = await this.store.read()
     const target = nonEmptyString(taskId) ? stateBefore.tasks?.[taskId.trim()] ?? null : null
-    const result =
+    const raw =
       target?.kind === 'cross-workspace'
         ? await this.crossWorkspace.approveIntegration(taskId, input)
         : await this.integration.approveIntegration(taskId, input)
+    const result = await this.#autoCleanAfterIntegration(raw)
     const state = await this.store.read()
     return { ...result, task: this.#taskView(state, result.taskId ?? String(taskId).trim()) }
+  }
+
+  /**
+   * 环境安全清理（票 16）：集成验证成功且安全条件全部满足后删除任务 worktree 与已合并
+   * 的本地任务分支；任一条件不满足只保留环境并报告缺失条件（含检查依据）。
+   *
+   * 只按任务记录定位路径，不接受调用方传入待删路径；`preservedRefs` 是“必要证据/产物
+   * 已保存到不随清理消失的位置”的显式声明。清理幂等：重复调用返回 `already-cleaned`。
+   * @param {string} taskId
+   * @param {{ preservedRefs?: string[], by?: string, note?: string }} [input]
+   */
+  async cleanEnvironment(taskId, input = {}) {
+    const result = await this.cleanup.clean(taskId, {
+      preservedRefs: input.preservedRefs,
+      by: input.by,
+      note: input.note,
+    })
+    const state = await this.store.read()
+    return { ...result, task: this.#taskView(state, result.taskId ?? String(taskId).trim()) }
+  }
+
+  /** 集成完成后的自动清理尝试：失败不影响集成结果，也不伪造清理事实。 */
+  async #autoCleanAfterIntegration(result) {
+    if (result?.outcome !== 'integration_completed') return result
+    try {
+      await this.cleanup.autoClean(result.taskId)
+    } catch {
+      // 自动清理是旁路动作：失败只保留环境，显式清理接口可再次触发。
+    }
+    return result
   }
 
   /**
@@ -762,6 +827,47 @@ export class CentralAgentService {
   /** 任务的知识维护记录（只读；未知任务 404）。 */
   async listKnowledgeMaintenance(taskId) {
     return this.knowledgeMaintenance.list(taskId)
+  }
+
+  /**
+   * 知识复用查询（票 24，只读）：把某次已应用维护之后的任务/尝试知识使用事实与被更新文件
+   * 交叉比对，返回「被维护文件 → 引用它的任务/尝试/时间」映射。
+   *
+   * 结论口径：只有维护已应用、知识源可用、且确有后续任务读取并引用时才 `reuseVerified=true`；
+   * 没有后续引用、维护未应用、知识源不可用（`knowledge-source-degraded`）时一律不宣称复用成功。
+   * 这是**读取级**证据，不等于知识已产生效果；收益只能来自效果记录。
+   * @param {{ taskId?: string | null, maintenanceId?: string | null }} [input]
+   */
+  async getKnowledgeReuse(input = {}) {
+    return this.knowledgeReuse.getReuse(input)
+  }
+
+  /**
+   * 复用提醒（票 24，可选）：查询基础上，若「维护后 N 个任务均未引用被更新文件」且知识源可用，
+   * 产生一条 `decision` 类通知提醒用户。**不自动重试、不修改知识、不改任务状态**。
+   * @param {{ taskId?: string | null, maintenanceId?: string | null, threshold?: number }} [input]
+   */
+  async checkKnowledgeReuse(input = {}) {
+    return this.knowledgeReuse.check(input)
+  }
+
+  /**
+   * 记录知识复用效果（票 24）：用户或审查结果标注「是否减少同类遗漏 / 是否被纠正」。
+   * 只追加任务事实（`knowledgeEffects` + `task.knowledgeEffectIds` + history），
+   * **不改任务业务状态与更新时间**；非 `unknown` 结论必须有证据引用，否则 422。
+   * @param {string} taskId
+   * @param {{ by?: string, source?: 'user' | 'review', outcome?: string, corrected?: boolean | null,
+   *   evidence?: string[], note?: string | null, maintenanceIds?: string[] }} [input]
+   */
+  async recordKnowledgeEffect(taskId, input = {}) {
+    const result = await this.knowledgeReuse.recordEffect(taskId, input)
+    const state = await this.store.read()
+    return { effect: result.effect, task: this.#taskView(state, result.taskId) }
+  }
+
+  /** 任务的知识效果记录汇总（只读）：最新一条、历史记录与是否已可评估。未知任务 404。 */
+  async getKnowledgeEffect(taskId) {
+    return this.knowledgeReuse.getEffect(taskId)
   }
 
   /**
@@ -1305,6 +1411,8 @@ export class CentralAgentService {
           status: 'clarification_required',
           workspace: null,
           knowledge: null,
+          knowledgeUsage: null,
+          knowledgeEffectIds: [],
           clarification: null,
           attention: null,
           decision: null,
@@ -1329,6 +1437,7 @@ export class CentralAgentService {
       current.clarification = { reason, message, candidates, askedAt: now }
       if (!keepStatus) current.status = 'clarification_required'
       current.knowledge ??= null
+      current.knowledgeUsage ??= null
       current.updatedAt = now
       this.#notify(state, {
         taskId,
@@ -1378,6 +1487,8 @@ export class CentralAgentService {
           status: 'dispatching',
           workspace,
           knowledge: null,
+          knowledgeUsage: null,
+          knowledgeEffectIds: [],
           clarification: null,
           attention: null,
           decision: null,
@@ -1516,12 +1627,20 @@ export class CentralAgentService {
 
     const completedAt = this.clock.now()
     const messageId = this.ids.message()
+    // 票 24：只有提示词被宿主接纳后，知识才算「被使用」；失败尝试不记录使用事实。
+    const knowledgeUsage = buildKnowledgeUsage({
+      pack: knowledge,
+      taskId,
+      attemptId,
+      recordedAt: completedAt,
+    })
     const committed = await this.store.mutate((state) => {
       const current = state.tasks[taskId]
       if (isStopFenced(current) || currentStopEpoch(current) !== dispatchEpoch) return false
       const attempt = state.attempts[attemptId]
       attempt.status = 'running'
       attempt.dispatchedAt = completedAt
+      current.knowledgeUsage = knowledgeUsage
       state.messages[messageId] = {
         id: messageId,
         taskId,
@@ -1719,6 +1838,10 @@ export class CentralAgentService {
         : null,
       pendingDecisions: isCrossWorkspaceTask(task) ? crossWorkspaceDecisions(task) : [],
       knowledge: task.knowledge ?? null,
+      // 票 24：派发时实际引用到的知识条目与读取链路（未使用知识时明确为 no-knowledge）。
+      knowledgeUsage: knowledgeUsageView(task.knowledgeUsage),
+      // 票 24：复用效果标注（用户/审查结果；无证据即 unknown，不改任务状态）。
+      knowledgeEffect: collectTaskKnowledgeEffects(state, task),
       plan: task.plan ?? null,
       currentAttemptId: task.currentAttemptId ?? null,
       approval: approval ? approvalView(approval) : null,
@@ -1759,6 +1882,8 @@ export class CentralAgentService {
       acceptance: acceptanceView(task.acceptance),
       integrationApproval: integrationApprovalView(state, task),
       integration: integrationView(task),
+      // 票 16：环境清理事实（时间、范围、逐单元结果、保留原因与证据引用）。
+      cleanup: cleanupView(task.cleanup),
       attention: task.attention ?? null,
       // 票 13：停止代次、栅栏与三态核实结果（不自动回滚；影响只报告）。
       stopEpoch: currentStopEpoch(task),
@@ -1808,6 +1933,8 @@ export class CentralAgentService {
         : null,
       knowledgeStatus: task.knowledge?.status ?? null,
       knowledgeGapCodes: (task.knowledge?.gaps ?? []).map((gap) => gap.code),
+      // 票 24：知识使用状态（referenced / no-knowledge），侧栏可区分“引用了知识”与“没有知识依据”。
+      knowledgeUsageStatus: task.knowledgeUsage?.status ?? null,
       planVersion: task.plan?.version ?? null,
       worktreePath: task.worktree?.path ?? null,
       worktreeBranch: task.worktree?.branch ?? null,
@@ -1829,6 +1956,8 @@ export class CentralAgentService {
       acceptedAt: task.acceptance?.acceptedAt ?? null,
       integrationStatus: task.integration?.status ?? null,
       integrationTargetBranch: task.integration?.target?.branch ?? null,
+      // 票 16：环境清理状态（侧栏提示用；详情走 getTask().cleanup / 恢复包 cleanups）。
+      cleanupStatus: task.cleanup?.status ?? null,
       pendingQuestionCount: state
         ? questionIds.filter((id) => state.questions?.[id]?.status === 'pending').length
         : 0,

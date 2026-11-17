@@ -41,6 +41,7 @@ export function createFakeIds(start = 0) {
     acceptance: () => next('acceptance'),
     notification: () => next('notification'),
     knowledgeMaintenance: () => next('maintenance'),
+    knowledgeEffect: () => next('knowledge-effect'),
     _counts: counts,
   }
   function next(prefix) {
@@ -270,6 +271,7 @@ export function createHarness(
     knowledge = null,
     knowledgeWriter = null,
     knowledgeMaintenanceChecker = null,
+    artifacts = null,
   } = {},
 ) {
   const workspace = mkdtempSync(join(tmpdir(), `ca-${workspaceName}-`))
@@ -294,6 +296,7 @@ export function createHarness(
     knowledge,
     knowledgeWriter,
     knowledgeMaintenanceChecker,
+    artifacts,
   }
   const service = new CentralAgentService(deps)
   return {

@@ -52,6 +52,27 @@ export function createFakeGit({
     // 票 18：只读合并核查。null / 对象 / 函数三种形态；默认「无法确认」，避免测试误判为已合并。
     inspectMerge: null,
     inspectMergeThrows: null,
+    // 票 16：清理前置事实。默认 worktree 存在、干净、分支已合入且目标分支存在。
+    inspectWorktreeResult: {
+      source: 'git-worktree',
+      exists: true,
+      registered: true,
+      branchExists: true,
+      targetBranchExists: true,
+      merged: true,
+      unmergedCommits: [],
+      dirty: false,
+      changes: [],
+      error: null,
+    },
+    inspectWorktreeResults: null,
+    inspectWorktreeThrows: null,
+    removeWorktreeResult: { removed: true, alreadyAbsent: false },
+    removeWorktreeResults: null,
+    removeWorktreeThrows: null,
+    deleteMergedBranchResult: { deleted: true, alreadyAbsent: false, commit: 'branch-commit-1' },
+    deleteMergedBranchResults: null,
+    deleteMergedBranchThrows: null,
   }
   const port = {
     calls,
@@ -115,6 +136,45 @@ export function createFakeGit({
         mergeCommit: null,
         basis: { source: 'fake-git', reason: 'not-scripted' },
       }
+    },
+
+    /**
+     * 票 16 清理端口：读取 worktree 清理前置事实（是否存在/脏/已合并）。
+     * 默认返回干净且已合并；测试可用 behavior.inspectWorktreeResults / inspectWorktreeThrows 脚本化。
+     */
+    async inspectWorktree(request) {
+      calls.push({ op: 'inspectWorktree', ...clone(request) })
+      if (behavior.inspectWorktreeThrows) throw behavior.inspectWorktreeThrows
+      const queue = behavior.inspectWorktreeResults
+      const base = Array.isArray(queue)
+        ? clone(queue.length > 0 ? queue.shift() : behavior.inspectWorktreeResult)
+        : clone(behavior.inspectWorktreeResult)
+      return {
+        ...base,
+        path: request?.worktreePath ?? base.path ?? null,
+        branch: request?.branch ?? base.branch ?? null,
+        targetBranch: request?.targetBranch ?? base.targetBranch ?? null,
+      }
+    },
+    /** 票 16：删除任务 worktree（默认成功；可脚本化失败）。 */
+    async removeWorktree(request) {
+      calls.push({ op: 'removeWorktree', ...clone(request) })
+      if (behavior.removeWorktreeThrows) throw behavior.removeWorktreeThrows
+      const queue = behavior.removeWorktreeResults
+      return clone(Array.isArray(queue) ? (queue.length > 0 ? queue.shift() : { removed: false, alreadyAbsent: true }) : behavior.removeWorktreeResult)
+    },
+    /** 票 16：删除已合并的本地任务分支（默认成功；可脚本化失败）。 */
+    async deleteMergedBranch(request) {
+      calls.push({ op: 'deleteMergedBranch', ...clone(request) })
+      if (behavior.deleteMergedBranchThrows) throw behavior.deleteMergedBranchThrows
+      const queue = behavior.deleteMergedBranchResults
+      return clone(
+        Array.isArray(queue)
+          ? queue.length > 0
+            ? queue.shift()
+            : { deleted: false, alreadyAbsent: true, commit: null }
+          : behavior.deleteMergedBranchResult,
+      )
     },
   }
   if (withSummarize) {

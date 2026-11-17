@@ -22,6 +22,8 @@ export const ROUTES = [
   { name: 'stop-verify', method: 'POST', path: '/api/central-agent/stop-verify' },
   { name: 'resume', method: 'POST', path: '/api/central-agent/resume' },
   { name: 'integrate', method: 'POST', path: '/api/central-agent/integrate' },
+  // 票 16：集成验证成功且安全条件满足后的任务环境清理（先检查后删除；条件不满足只保留）。
+  { name: 'cleanup', method: 'POST', path: '/api/central-agent/cleanup' },
   // 票 17：投递恢复报告与显式恢复（重启后由插件自动跑一次，这里也可手动触发）。
   // 注意与票 11 的换会话恢复包（`/recovery`）区分：这里是消息投递对账。
   { name: 'delivery-recovery', method: 'GET', path: '/api/central-agent/delivery-recovery' },
@@ -37,6 +39,11 @@ export const ROUTES = [
   // 票 23：显式知识维护请求（唯一会写知识文件的入口）与维护记录查询。
   { name: 'knowledge-maintenance', method: 'POST', path: '/api/central-agent/knowledge-maintenance' },
   { name: 'knowledge-maintenance-list', method: 'GET', path: '/api/central-agent/knowledge-maintenance' },
+  // 票 24：维护后复用验证查询、可选提醒检查，以及知识复用效果标注/查询（只写任务事实）。
+  { name: 'knowledge-reuse', method: 'GET', path: '/api/central-agent/knowledge-reuse' },
+  { name: 'knowledge-reuse-check', method: 'POST', path: '/api/central-agent/knowledge-reuse-check' },
+  { name: 'knowledge-effect', method: 'POST', path: '/api/central-agent/knowledge-effect' },
+  { name: 'knowledge-effect-get', method: 'GET', path: '/api/central-agent/knowledge-effect' },
 ]
 
 const POST_ROUTES = new Set([
@@ -46,11 +53,14 @@ const POST_ROUTES = new Set([
   'approve',
   'implement',
   'integrate',
+  'cleanup',
   'delivery-recover',
   'execution-reconcile',
   'retrospective-confirm',
   'retrospective-run',
   'knowledge-maintenance',
+  'knowledge-reuse-check',
+  'knowledge-effect',
   'stop',
   'stop-verify',
   'resume',
@@ -206,6 +216,14 @@ export async function handleRoute(name, service, request, unavailableReason = nu
           // 宿主/运维可显式传 source='startup' 表示这是重启后的首次对账。
           return json(200, { report: await service.reconcileExecution({ source: body.source }) })
         }
+        case 'cleanup': {
+          const result = await service.cleanEnvironment(requireTaskId(body), {
+            preservedRefs: body.preservedRefs,
+            by: body.by,
+            note: body.note,
+          })
+          return json(200, result)
+        }
         case 'retrospective-confirm': {
           const result = await service.confirmRetrospective(requireTaskId(body), {
             by: body.by,
@@ -220,6 +238,25 @@ export async function handleRoute(name, service, request, unavailableReason = nu
         }
         case 'knowledge-maintenance': {
           return json(200, await service.requestKnowledgeMaintenance(body))
+        }
+        case 'knowledge-reuse-check': {
+          return json(200, await service.checkKnowledgeReuse({
+            taskId: body.taskId,
+            maintenanceId: body.maintenanceId,
+            threshold: body.threshold,
+          }))
+        }
+        case 'knowledge-effect': {
+          const result = await service.recordKnowledgeEffect(requireTaskId(body), {
+            by: body.by,
+            source: body.source,
+            outcome: body.outcome,
+            corrected: body.corrected,
+            evidence: body.evidence,
+            note: body.note,
+            maintenanceIds: body.maintenanceIds,
+          })
+          return json(200, result)
         }
         default:
           return json(404, { code: 'unknown-route' })
@@ -272,6 +309,21 @@ export async function handleRoute(name, service, request, unavailableReason = nu
           throw new BadRequestError('task-id-required', '缺少 taskId 查询参数', { details: { field: 'taskId' } })
         }
         return json(200, { maintenances: await service.listKnowledgeMaintenance(taskId.trim()) })
+      }
+      case 'knowledge-reuse': {
+        return json(200, {
+          reuse: await service.getKnowledgeReuse({
+            taskId: params.get('taskId'),
+            maintenanceId: params.get('maintenanceId'),
+          }),
+        })
+      }
+      case 'knowledge-effect-get': {
+        const taskId = params.get('taskId')
+        if (typeof taskId !== 'string' || taskId.trim() === '') {
+          throw new BadRequestError('task-id-required', '缺少 taskId 查询参数', { details: { field: 'taskId' } })
+        }
+        return json(200, { effect: await service.getKnowledgeEffect(taskId.trim()) })
       }
       default:
         return json(404, { code: 'unknown-route' })
