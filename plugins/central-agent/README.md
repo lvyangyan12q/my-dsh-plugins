@@ -380,7 +380,7 @@ saved（已持久化）──宿主接纳──▶ admitted（已投递/入队�
 
 ### 不自动回滚与影响报告
 
-停止**不调用 git、不 stash/commit/revert、不删 worktree**，`task.stop.effects.rollback='not-performed'`。`effects` 只报告停止时已由中枢记录的事实：`worktree`（路径/分支/基线/是否新建）、`implementation`（attempt/session/沙箱/状态）、`baseline`（是否脏、变更数、处理策略）、handoff 次数与消息投递计数。执行会话内部的文件改动与外部副作用不在本票核查范围（票 18），`effects.externalEffects.unverified=true` 并说明原因。
+停止**不调用 git、不 stash/commit/revert、不删 worktree**，`task.stop.effects.rollback='not-performed'`。`effects` 只报告停止时已由中枢记录的事实：`worktree`（路径/分支/基线/是否新建）、`implementation`（attempt/session/沙箱/状态）、`baseline`（是否脏、变更数、处理策略）、`implementationReview`（票 14 已记录的执行自报改动路径、客观差异文件数与未验证项计数）、handoff 次数与消息投递计数。执行会话内部的文件改动与外部副作用不在本票核查范围（票 18），`effects.externalEffects.unverified=true` 并说明原因。
 
 ### 恢复（resume）
 

@@ -280,6 +280,30 @@ test('停止不自动回滚：报告已产生的 worktree 与实施会话影响�
   assert.equal(view.approval.id, implementing.approval.id)
 })
 
+test('停止影响报告引用实施模块已有的自报改动与客观差异，且不做新的文件核查', async (t) => {
+  const h = createHarness(t)
+  const flow = await driveToImplemented(h)
+  // 先交付实施回合，让票 14 记录自报与实际差异，再停止。
+  const reported = await h.service.onSessionTurnEnd(flow.implSession, {
+    requestId: flow.implAttempt.requestId,
+    reason: { kind: 'completed' },
+    finalText: implementationReportText(),
+  })
+  assert.equal(reported.outcome, 'review_dispatched')
+  const gitCallsBefore = h.git.calls.length
+
+  const stopped = await h.service.stopTask(flow.task.id, { reason: '停止实施' })
+  assert.equal(stopped.outcome, 'stopped')
+  const effects = stopped.task.stop.effects
+  assert.equal(effects.rollback, 'not-performed')
+  assert.ok(effects.implementationReview, '影响报告引用实施审查轮次已有信息')
+  assert.equal(effects.implementationReview.selfReportChangeCount, 1)
+  assert.deepEqual(effects.implementationReview.changedPaths, ['src/index.js'])
+  assert.equal(effects.implementationReview.objectiveVerification.status, 'available')
+  assert.equal(effects.implementationReview.objectiveVerification.fileCount, 1)
+  assert.equal(h.git.calls.length, gitCallsBefore, '停止不得新增 git 读取或执行回滚')
+})
+
 test('单个任务停止不影响其他任务的正常执行', async (t) => {
   const h = createHarness(t)
   const stoppedTask = await runningAnalysis(h)

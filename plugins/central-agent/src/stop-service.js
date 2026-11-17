@@ -863,6 +863,17 @@ function buildEffects(state, task) {
     ['accepted', 'admitted', 'seen', 'processed'].includes(message.status),
   ).length
   const superseded = messages.filter((message) => message.status === 'superseded').length
+  // 实施模块已有的自报/客观差异只做摘要引用，不触发新的文件核查（票 18 范围）。
+  const reviewFact = task.implementationReview ?? null
+  const lastRound = Array.isArray(reviewFact?.rounds) ? reviewFact.rounds.at(-1) : null
+  const selfReportChanges = Array.isArray(lastRound?.selfReport?.changes) ? lastRound.selfReport.changes : []
+  const changedPaths = selfReportChanges
+    .map((change) => (typeof change === 'string' ? change : (change?.path ?? change?.file ?? null)))
+    .filter((path) => typeof path === 'string' && path.trim() !== '')
+    .slice(0, 50)
+  const objectiveFiles = Array.isArray(lastRound?.objectiveVerification?.files)
+    ? lastRound.objectiveVerification.files
+    : []
   return {
     rollback: 'not-performed',
     worktree: task.worktree
@@ -900,6 +911,23 @@ function buildEffects(state, task) {
         }
       : null,
     handoffs: Array.isArray(task.handoffs) ? task.handoffs.length : 0,
+    // 票 14 已记录的实施自报与实际差异：停止只引用摘要，不新增 git 读取。
+    implementationReview: reviewFact
+      ? {
+          phase: reviewFact.phase ?? 'implementation',
+          round: reviewFact.round ?? 0,
+          maxReworks: reviewFact.maxReworks ?? 1,
+          status: reviewFact.status ?? null,
+          lastVerdict: lastRound?.verdict ?? null,
+          selfReportChangeCount: selfReportChanges.length,
+          changedPaths,
+          objectiveVerification: {
+            status: lastRound?.objectiveVerification?.status ?? 'unavailable',
+            fileCount: objectiveFiles.length,
+          },
+          unverifiedCount: Array.isArray(lastRound?.unverified) ? lastRound.unverified.length : 0,
+        }
+      : null,
     messages: { delivered, superseded },
     externalEffects: {
       known: [],
