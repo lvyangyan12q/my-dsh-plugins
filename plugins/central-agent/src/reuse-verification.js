@@ -16,6 +16,7 @@
  *
  * 本模块不做存储写入、不调用会话、不读写知识文件；查询是纯函数，便于单测。
  */
+import { nonEmptyString } from './util/strings.js'
 import { randomUUID } from 'node:crypto'
 import { BadRequestError, NotFoundError, ValidationError } from './errors.js'
 import { appendHistory } from './history.js'
@@ -32,8 +33,6 @@ export const REUSE_CLAIM_REASONS = Object.freeze({
 })
 
 export const KNOWLEDGE_SOURCE_DEGRADED = 'knowledge-source-degraded'
-
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
 /** 归一化路径用于比对：分隔符统一、去掉 `./` 与尾斜杠、忽略大小写。 */
 export function normalizeReusePath(value) {

@@ -3,12 +3,13 @@
  * 项目隔离、上限截断与缺口降级。样例 Vault 全部建在临时目录。
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { buildKnowledgeContext, DEFAULT_KNOWLEDGE_LIMITS } from '../src/context-pack.js'
 import { createFileKnowledgeSource } from '../src/knowledge-source.js'
+import { createVault as createVaultFixture } from './fixtures.mjs'
 import { createFakeClock } from './helpers.mjs'
 
 const BODY_MARKER = 'ARTICLE-BODY-MARKER-不得进入背景包'
@@ -41,20 +42,18 @@ const ARTICLE_TEXT = `# 代码约定\n\n${BODY_MARKER}\n禁止直接修改生成
 
 /** 建一个样例 Vault，返回根目录。 */
 function createVault(t, { master = MASTER_INDEX, topic = TOPIC_INDEX, article = ARTICLE_TEXT } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'ca-pack-vault-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  mkdirSync(join(root, 'wiki', 'project-constraints'), { recursive: true })
-  mkdirSync(join(root, 'wiki', 'retro'), { recursive: true })
-  writeFileSync(join(root, 'knowledge-policy.md'), POLICY_TEXT, 'utf8')
-  writeFileSync(join(root, 'wiki', '_master-index.md'), master, 'utf8')
-  writeFileSync(join(root, 'wiki', 'project-constraints', '_index.md'), topic, 'utf8')
-  writeFileSync(join(root, 'wiki', 'retro', '_index.md'), '# 复盘规范\n', 'utf8')
-  if (article) {
-    writeFileSync(join(root, 'wiki', 'project-constraints', 'conventions.md'), article, 'utf8')
-    writeFileSync(join(root, 'wiki', 'project-constraints', 'git.md'), '# 提交约定\n\n一次提交只做一件事。\n', 'utf8')
-    writeFileSync(join(root, 'wiki', 'project-constraints', 'other.md'), '# other\n\n无关经验。\n', 'utf8')
+  const files = {
+    'knowledge-policy.md': POLICY_TEXT,
+    'wiki/_master-index.md': master,
+    'wiki/project-constraints/_index.md': topic,
+    'wiki/retro/_index.md': '# 复盘规范\n',
   }
-  return root
+  if (article) {
+    files['wiki/project-constraints/conventions.md'] = article
+    files['wiki/project-constraints/git.md'] = '# 提交约定\n\n一次提交只做一件事。\n'
+    files['wiki/project-constraints/other.md'] = '# other\n\n无关经验。\n'
+  }
+  return createVaultFixture(t, files, { prefix: 'ca-pack-vault-' })
 }
 
 /** 建一个名为 demo 的工作区，用于项目匹配。 */

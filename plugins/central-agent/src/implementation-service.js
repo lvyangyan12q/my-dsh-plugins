@@ -8,8 +8,10 @@
  *   处理方式 → 通过注入的 git 端口创建或复用任务 worktree 与分支 → 切换到受限实施会话，
  *   并记录分析会话 → 实施会话的交接原因。git 失败时不写「已创建」假状态。
  *
- * worktree 生命周期（创建/复用）只在这里发生；清理属票 16，停止属票 13，未实现。
+ * worktree 生命周期（创建/复用）只在这里发生；清理在 cleanup-service.js（票 16）、停止在
+ * stop-service.js（票 13），均已实现，不在本模块重做。
  */
+import { nonEmptyString } from './util/strings.js'
 import { ConflictError, HubError, NotFoundError, ValidationError } from './errors.js'
 import { pathKey } from './workspace.js'
 import { buildImplementationPrompt } from './prompts.js'
@@ -36,8 +38,6 @@ import {
 export const IMPLEMENTATION_SANDBOX_MODE = 'workspace-write'
 const DEFAULT_HANDOFF_REASON = '方案获批后进入实施'
 const MAX_TITLE = 60
-
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
 /**
  * 路径比较键：兼容真实 git 在 Windows 上输出的 `C:/...` 与工作区记录的 `C:\...`，

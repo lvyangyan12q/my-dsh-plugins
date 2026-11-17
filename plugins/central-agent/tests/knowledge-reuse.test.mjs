@@ -19,7 +19,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { createFileKnowledgeSource } from '../src/knowledge-source.js'
 import { contentHash, createFileKnowledgeWriter } from '../src/knowledge-writer.js'
-import { createHarness, createTempDir } from './helpers.mjs'
+import { createHarness, createTempDir, registerKnowledgeMaintenanceAction } from './helpers.mjs'
 
 const OLD_ARTICLE_A = '# 文章 A\n\n原始经验：提交前跑测试。\n'
 const NEW_ARTICLE_A = '# 文章 A\n\n整理后经验：提交前跑全部测试，并记录验证命令。\n'
@@ -89,7 +89,7 @@ async function applyMaintenance(t) {
     knowledgeWriter: createFileKnowledgeWriter({ root }),
   })
   const task = await driveToReviewed(h)
-  const applied = await h.service.requestKnowledgeMaintenance(maintenanceRequest(root, task.id))
+  const applied = await h.service.requestKnowledgeMaintenance(registerKnowledgeMaintenanceAction(h, maintenanceRequest(root, task.id)))
   assert.equal(applied.outcome, 'applied')
   return { h, root, task, maintenance: applied.maintenance }
 }
@@ -201,7 +201,7 @@ test('维护未应用时不宣称闭环通过：查询返回 maintenance-not-app
   const h = createHarness(t) // 未接入知识源 → 政策不可读，维护被拒绝
   const task = await driveToReviewed(h)
   const root = createTempDir(t, 'ca-reuse-placeholder-')
-  await assert.rejects(() => h.service.requestKnowledgeMaintenance(maintenanceRequest(root, task.id)), /政策/)
+  await assert.rejects(() => h.service.requestKnowledgeMaintenance(registerKnowledgeMaintenanceAction(h, maintenanceRequest(root, task.id))), /政策/)
   const [record] = await h.service.listKnowledgeMaintenance(task.id)
   assert.equal(record.status, 'rejected')
 

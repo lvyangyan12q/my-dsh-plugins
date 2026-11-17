@@ -16,6 +16,7 @@ import {
   createHarness,
   driveToAccepted,
   driveToCodeReviewed,
+  reopenService,
   reviewVerdictText,
 } from './helpers.mjs'
 
@@ -68,7 +69,7 @@ test('验收与集成批准分离：验收只记录 acceptance 并进入 accepte
   const reviewed = flow.task
   assert.equal(reviewed.status, 'reviewed')
 
-  const accepted = await h.service.acceptResult(reviewed.id, { by: 'user-test', note: '结果可用' })
+  const accepted = await h.accept(reviewed.id, { note: '结果可用' })
 
   assert.equal(accepted.status, 'accepted')
   assert.notEqual(accepted.status, 'completed')
@@ -78,7 +79,12 @@ test('验收与集成批准分离：验收只记录 acceptance 并进入 accepte
   assert.equal(accepted.acceptance.reviewId, reviewed.review.id)
   assert.equal(accepted.acceptance.reviewRound, 1)
   assert.equal(accepted.acceptance.planVersion, 'plan-1')
-  assert.equal(accepted.acceptance.by, 'user-test')
+  // 验收人来自可信用户动作的 actor；来源动作被记录，调用方自报 by 不再参与授权。
+  assert.equal(accepted.acceptance.by, 'user:test')
+  assert.equal(accepted.acceptance.source.kind, 'user-action')
+  assert.equal(accepted.acceptance.source.actionId, 'acceptance-action-1')
+  assert.equal(accepted.acceptance.source.actor, 'user:test')
+  assert.equal(h.userActionResolver.calls.at(-1).kind, 'acceptance', '验收必须按 acceptance kind 校验来源')
   assert.equal(accepted.decision.kind, 'accepted')
   assert.equal(mergeCalls(h).length, 0, '验收本身不得合并')
   assert.equal(h.verification.calls.length, 0, '验收本身不得验证')
@@ -86,6 +92,46 @@ test('验收与集成批准分离：验收只记录 acceptance 并进入 accepte
   // 验收不构成集成许可：仍未 completed，也没有集成批准记录。
   assert.equal(accepted.integration, null)
   assert.equal(accepted.integrationApproval, null)
+})
+
+test('验收来源必须是可信用户动作：未注入 resolver 或动作未注册一律 403，且不写验收事实', async (t) => {
+  const h = acceptanceHarness(t)
+  const { task } = await driveToCodeReviewed(h, { scopeSummary: SCOPE })
+  assert.equal(task.status, 'reviewed')
+
+  // 1) 有 resolver，但动作未注册（调用方自报 actionId 无效）。
+  await assert.rejects(
+    h.service.acceptResult(task.id, { actionId: 'forged-acceptance-action' }),
+    (error) => {
+      assert.equal(error.code, 'acceptance-source-untrusted')
+      assert.equal(error.status, 403)
+      assert.match(error.details.reason, /unknown-action|not-trusted/)
+      return true
+    },
+  )
+  // 2) 完全没有 resolver（宿主未提供用户动作注册表）。
+  const bare = reopenService(h, { userActionResolver: null })
+  await assert.rejects(
+    bare.acceptResult(task.id, { actionId: 'forged-acceptance-action' }),
+    (error) => {
+      assert.equal(error.code, 'acceptance-source-untrusted')
+      assert.equal(error.status, 403)
+      assert.equal(error.details.reason, 'resolver-missing')
+      return true
+    },
+  )
+  await assert.rejects(bare.acceptResult(task.id), (error) => {
+    assert.equal(error.code, 'acceptance-source-untrusted')
+    assert.equal(error.details.reason, 'action-id-missing')
+    return true
+  })
+
+  // 失败路径没有写验收事实：任务仍 reviewed，没有 acceptance/decision/history 副作用。
+  const after = await h.service.getTask(task.id)
+  assert.equal(after.status, 'reviewed')
+  assert.equal(after.acceptance, null)
+  assert.equal(after.decision, null)
+  assert.equal(mergeCalls(h).length, 0)
 })
 
 test('只有 accepted 任务可以申请集成批准：reviewed 直接申请被拒且不合并', async (t) => {
@@ -197,12 +243,12 @@ test('重复验收只生效一次：不重复记录、不重复通知、不产�
   const h = acceptanceHarness(t)
   const { task } = await driveToAccepted(h, { scopeSummary: SCOPE })
   const first = await h.service.getTask(task.id)
-  const duplicate = await h.service.acceptResult(task.id, { by: 'another-user', note: '再次验收' })
+  const duplicate = await h.accept(task.id, { note: '再次验收' })
 
   assert.equal(duplicate.status, 'accepted')
   assert.deepEqual(duplicate.acceptance, first.acceptance, '重复验收不得改写验收记录')
   assert.equal(mergeCalls(h).length, 0)
-  assert.equal(duplicate.decision.by, 'user-test', '首次验收事实不被覆盖')
+  assert.equal(duplicate.decision.by, 'user:test', '首次验收事实不被覆盖')
 })
 
 test('纯分析任务验收即 completed，不产生集成状态（既有行为保持）', async (t) => {
@@ -222,7 +268,7 @@ test('纯分析任务验收即 completed，不产生集成状态（既有行为�
     finalText: reviewVerdictText(),
   })
 
-  const accepted = await h.service.acceptResult(submitted.task.id, { by: 'user-test' })
+  const accepted = await h.accept(submitted.task.id)
   assert.equal(accepted.status, 'completed')
   assert.equal(accepted.decision.kind, 'accepted')
   assert.ok(accepted.acceptance)
@@ -548,7 +594,7 @@ test('集成批准经 HTTP 路由暴露：未验收 409，验收后可完成', a
   assert.equal(early.status, 409)
   assert.equal((await early.json()).code, 'task-not-accepted')
 
-  await h.service.acceptResult(task.id, { by: 'user-test' })
+  await h.accept(task.id)
   const missingTarget = await registry.invoke('POST', '/api/central-agent/integrate', { taskId: task.id, actionId })
   assert.equal(missingTarget.status, 400)
   assert.equal((await missingTarget.json()).code, 'integration-target-required')

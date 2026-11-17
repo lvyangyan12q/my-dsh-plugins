@@ -8,15 +8,19 @@
  * - 批准只表示「允许在范围内实施」，不表示验收、集成、推送或部署许可；
  * - 计划版本或范围变化即失效，`startImplementation` 前重新校验。
  */
+import { nonEmptyString } from './util/strings.js'
 import { pathKey } from './workspace.js'
 import { BadRequestError, ConflictError, HubError } from './errors.js'
 
 export const APPROVAL_KIND = 'plan-approval'
+/** 用户验收动作的 kind：验收来源同样必须来自宿主记录的真实用户动作。 */
+export const ACCEPTANCE_ACTION_KIND = 'acceptance'
+/** 知识维护请求动作的 kind：`requester` 必须来自可信用户动作，不接受调用方自报。 */
+export const KNOWLEDGE_MAINTENANCE_ACTION_KIND = 'knowledge-maintenance'
 export const TRUSTED_SOURCE_KIND = 'user-action'
 export const BASELINE_POLICIES = Object.freeze(['head-only', 'cancel'])
 
 const MAX_SCOPE_SUMMARY = 2000
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
 /** 当前方案版本（由分析报告产生；没有报告即 null）。 */
 export function currentPlanVersion(task) {
@@ -52,21 +56,32 @@ export function findApproval(state, task) {
 }
 
 /**
- * 校验批准来源是宿主记录的真实用户动作。resolver 缺失、抛错或拒绝都视为不可信。
- * @param {{ actionId?: string, taskId: string, kind?: string, resolver?: { resolve?: Function } | null }} input
+ * 校验来源是宿主记录的真实用户动作。resolver 缺失、抛错或拒绝都视为不可信。
+ *
+ * 默认错误码是 `approval-source-untrusted`（方案/集成批准）；验收与知识维护传入各自的
+ * 错误码，便于调用方区分是哪条边界 fail closed。
+ * @param {{ actionId?: string, taskId: string, kind?: string, resolver?: { resolve?: Function } | null,
+ *   code?: string, message?: string }} input
  * @returns {Promise<{ kind: 'user-action', actionId: string, actor: string | null }>}
  */
-export async function resolveUserActionSource({ actionId, taskId, kind = APPROVAL_KIND, resolver = null }) {
+export async function resolveUserActionSource({
+  actionId,
+  taskId,
+  kind = APPROVAL_KIND,
+  resolver = null,
+  code = 'approval-source-untrusted',
+  message = '批准来源不可信',
+}) {
   if (!nonEmptyString(actionId)) {
-    throw new HubError('approval-source-untrusted', '批准缺少宿主记录的用户动作引用；模型文本不能作为批准', {
+    throw new HubError(code, `${message}：缺少宿主记录的用户动作引用；模型文本不能作为授权`, {
       status: 403,
-      details: { reason: 'action-id-missing' },
+      details: { reason: 'action-id-missing', kind },
     })
   }
   if (typeof resolver?.resolve !== 'function') {
-    throw new HubError('approval-source-untrusted', '宿主未提供用户动作校验端口，无法确认批准来源；按不可信处理', {
+    throw new HubError(code, `${message}：宿主未提供用户动作校验端口，无法确认来源；按不可信处理`, {
       status: 403,
-      details: { reason: 'resolver-missing' },
+      details: { reason: 'resolver-missing', kind },
     })
   }
   const normalized = actionId.trim()
@@ -74,16 +89,16 @@ export async function resolveUserActionSource({ actionId, taskId, kind = APPROVA
   try {
     resolved = await resolver.resolve({ actionId: normalized, taskId, kind })
   } catch (error) {
-    throw new HubError('approval-source-untrusted', `校验批准来源失败：${String(error?.message ?? error)}`, {
+    throw new HubError(code, `${message}：校验来源失败：${String(error?.message ?? error)}`, {
       status: 403,
-      details: { reason: 'resolver-failed' },
+      details: { reason: 'resolver-failed', kind },
     })
   }
   const ok = resolved === true || resolved?.ok === true
   if (!ok) {
-    throw new HubError('approval-source-untrusted', '批准来源不是可信用户动作；模型声称获批不产生许可', {
+    throw new HubError(code, `${message}：来源不是可信用户动作；调用参数或模型声称不产生授权`, {
       status: 403,
-      details: { reason: resolved?.reason ?? 'not-trusted', actionId: normalized },
+      details: { reason: resolved?.reason ?? 'not-trusted', actionId: normalized, kind },
     })
   }
   return {

@@ -21,6 +21,7 @@
  * 表示这是重启后的首次对账（会处理 `dispatching` 尝试）；`source:'manual'`（显式调用）会跳过
  * `dispatching` 尝试，避免与仍在进行的派发竞争。
  */
+import { nonEmptyString } from './util/strings.js'
 import { appendHistory } from './history.js'
 import { isAttemptEpochCurrent, isStopFenced } from './stop-epoch.js'
 import { normalizeMergeResult } from './integration-service.js'
@@ -47,7 +48,6 @@ const ENTRY_LIMIT = 500
 const MAX_DETAIL = 400
 const MAX_EVIDENCE_STRING = 300
 
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 const isObject = (value) => value !== null && typeof value === 'object'
 
 function truncate(value, max) {

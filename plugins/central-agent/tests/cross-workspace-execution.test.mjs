@@ -18,9 +18,6 @@
  * - 总任务视图与恢复包可列出各子任务阶段、worktree、审查结论与联调证据状态。
  */
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createFakeGit, createFakeVerifier } from './fake-git.mjs'
@@ -33,34 +30,13 @@ import {
   reviewVerdictText,
 } from './helpers.mjs'
 import { createGitWorktreePort } from '../src/worktree.js'
+import { git, gitAvailable, makeRepo as makeSharedRepo } from './fixtures.mjs'
 
 const TRANSCRIPT_MARKER = '跨工作区实施完整转录-MARKER-不得进入中枢'
 
-function gitAvailable() {
-  try {
-    execFileSync('git', ['--version'], { stdio: 'ignore', windowsHide: true })
-    return true
-  } catch {
-    return false
-  }
-}
-
-function git(args, cwd) {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
-}
-
 /** 临时 git 仓库（含一次基线提交），绝不操作真实工作区。 */
 function makeRepo(t) {
-  const root = mkdtempSync(join(tmpdir(), 'ca-xw-repo-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  git(['init', '-b', 'main'], root)
-  writeFileSync(join(root, 'README.md'), '# demo\n')
-  git(['add', '.'], root)
-  git(
-    ['-c', 'user.name=CentralAgentTest', '-c', 'user.email=ca-test@example.com', 'commit', '-m', 'base commit'],
-    root,
-  )
-  return root
+  return makeSharedRepo(t, { prefix: 'ca-xw-repo-', baseContent: '# demo\n' })
 }
 
 /** 子任务分析报告：声明修改范围与验收条件，供统一方案与批准绑定。 */
@@ -190,7 +166,7 @@ async function acceptFlow(t, options = {}) {
   const { h, task } = await startAll(t, options)
   const reviewed = await completeAllSubtasks(h, task)
   assert.equal(reviewed.status, 'reviewed')
-  const accepted = await h.service.acceptResult(task.id, { by: 'user-test', note: '验收通过' })
+  const accepted = await h.accept(task.id, { note: '验收通过' })
   assert.equal(accepted.status, 'accepted')
   return { h, task, reviewed, accepted }
 }
@@ -261,7 +237,7 @@ test('缺联调证据（未配置验证端口）时不得进入验收：如实�
   assert.equal(afterAll.crossWorkspaceExecution.status, 'needs_attention')
   assert.equal(afterAll.crossWorkspaceExecution.jointVerification.status, 'unavailable')
   assert.equal(afterAll.attention.code, 'joint-verification-unavailable')
-  await assert.rejects(h.service.acceptResult(task.id), (error) => {
+  await assert.rejects(h.accept(task.id), (error) => {
     assert.equal(error.code, 'task-not-reviewable')
     assert.equal(error.status, 409)
     assert.equal(error.details.reason, 'joint-verification-missing')
@@ -291,7 +267,7 @@ test('总任务验收只记录验收事实，绑定各子任务的实施尝试�
     assert.ok(evidence.worktree.branch)
   }
   // 重复验收幂等：不改写首次验收记录。
-  const again = await h.service.acceptResult(task.id)
+  const again = await h.accept(task.id)
   assert.equal(again.status, 'accepted')
   assert.equal(again.acceptance.id, accepted.acceptance.id)
 })
@@ -404,7 +380,7 @@ test('集成是独立动作：验收前批准被拒绝；验收后按目标串�
   const accepted = await (async () => {
     const reviewed = await completeAllSubtasks(h, task)
     assert.equal(reviewed.status, 'reviewed')
-    return h.service.acceptResult(task.id)
+    return h.accept(task.id)
   })()
   assert.equal(accepted.status, 'accepted')
   await assert.rejects(
@@ -463,7 +439,7 @@ test('集成部分成功、部分失败时保留证据，不宣称完成、不�
   const { h, task } = await startAll(t, { git, verification: verifier })
   const reviewed = await completeAllSubtasks(h, task)
   assert.equal(reviewed.status, 'reviewed')
-  await h.service.acceptResult(task.id)
+  await h.accept(task.id)
   h.userActionResolver.register('xw-integration-action', { taskId: task.id, kind: 'integration-approval' })
 
   const failed = await h.service.approveIntegration(task.id, {

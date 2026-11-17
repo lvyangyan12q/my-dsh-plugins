@@ -16,6 +16,7 @@
  * 每次恢复产出一份可查询的报告（写入 `state.recovery.latest`，保留最近若干次摘要），
  * 并给每条被检查的消息写 `recovery` 标注。恢复不创建任务、不改其他任务状态。
  */
+import { nonEmptyString } from './util/strings.js'
 import { MESSAGE_STATES, advanceMessageRecord, isGradedMessage } from './message-states.js'
 import { appendHistory } from './history.js'
 import { buildFollowupPrompt } from './prompts.js'
@@ -44,8 +45,6 @@ const TERMINAL_ATTEMPT_STATUSES = new Set([
   'stopped',
   'superseded',
 ])
-
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
 const DISPOSITIONS = Object.freeze([
   'redelivered',

@@ -79,23 +79,29 @@ test('connection.fetch 路由可提交任务、查询列表与详情、验收通
   const detail = await detailResponse.json()
   assert.equal(detail.task.id, taskId)
 
-  // 未审查通过前不能验收。
-  const early = await registry.invoke('POST', '/api/central-agent/accept', { taskId })
+  // 未审查通过前不能验收（来源仍需可信动作，先登记再走到状态校验）。
+  const earlyAction = h.registerAction('acceptance', taskId)
+  const early = await registry.invoke('POST', '/api/central-agent/accept', {
+    taskId,
+    actionId: earlyAction,
+  })
   assert.equal(early.status, 409)
   assert.equal((await early.json()).code, 'task-not-reviewable')
 
   await driveToReviewed(h, taskId)
 
+  const acceptedAction = h.registerAction('acceptance', taskId)
   const acceptedResponse = await registry.invoke('POST', '/api/central-agent/accept', {
     taskId,
-    by: 'user-test',
+    actionId: acceptedAction,
     note: '可以',
   })
   assert.equal(acceptedResponse.status, 200)
   const accepted = await acceptedResponse.json()
   assert.equal(accepted.task.status, 'completed')
   assert.equal(accepted.task.review.verdict, 'passed')
-  assert.equal(accepted.task.decision.by, 'user-test')
+  assert.equal(accepted.task.decision.by, 'user:test')
+  assert.equal(accepted.task.acceptance.source.actionId, acceptedAction)
 })
 
 test('缺少工作区的请求经路由返回待澄清状态且不派发', async (t) => {

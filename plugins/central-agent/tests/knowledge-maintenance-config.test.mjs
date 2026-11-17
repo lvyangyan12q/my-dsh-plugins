@@ -5,7 +5,7 @@
  * 或由宿主显式注入。未配置时维护请求 fail closed（503），不会退化为“就地写 Vault”。
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -14,19 +14,23 @@ import { createTaskStore } from '../src/task-store.js'
 import { createFileKnowledgeSource } from '../src/knowledge-source.js'
 import { contentHash } from '../src/knowledge-writer.js'
 import { createFakeClock, createFakeGateway, createFakeIds } from './helpers.mjs'
+import { createVault as createVaultFixture } from './fixtures.mjs'
+import { createUserActionResolver } from './fake-git.mjs'
 
 const OLD_ARTICLE = '# A\n\n原始内容。\n'
 const NEW_ARTICLE = '# A\n\n整理后的内容。\n'
 const OLD_INDEX = '# 主题 A\n\n- [A](a.md) — 原始摘要\n'
 
 function createVault(t) {
-  const root = mkdtempSync(join(tmpdir(), 'ca-maintenance-config-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  mkdirSync(join(root, 'wiki', 'topic-a'), { recursive: true })
-  writeFileSync(join(root, 'knowledge-policy.md'), '# 知识政策\n\n维护必须有明确请求。\n', 'utf8')
-  writeFileSync(join(root, 'wiki', 'topic-a', 'a.md'), OLD_ARTICLE, 'utf8')
-  writeFileSync(join(root, 'wiki', 'topic-a', '_index.md'), OLD_INDEX, 'utf8')
-  return root
+  return createVaultFixture(
+    t,
+    {
+      'knowledge-policy.md': '# 知识政策\n\n维护必须有明确请求。\n',
+      'wiki/topic-a/a.md': OLD_ARTICLE,
+      'wiki/topic-a/_index.md': OLD_INDEX,
+    },
+    { prefix: 'ca-maintenance-config-' },
+  )
 }
 
 function requestFor(taskId) {
@@ -54,12 +58,14 @@ async function createWiredService(t, config) {
   const workspace = mkdtempSync(join(tmpdir(), 'ca-maintenance-ws-'))
   t.after(() => rmSync(workspace, { recursive: true, force: true }))
   const gateway = createFakeGateway()
+  const resolver = createUserActionResolver()
   const service = createService({
     deps: {
       gateway,
       store: createTaskStore({ dir: dataDir }),
       clock: createFakeClock(),
       ids: createFakeIds(),
+      userActionResolver: resolver,
       knowledge: { source: createFileKnowledgeSource({ root }) },
     },
     knowledgeMaintenance: { root },
@@ -68,7 +74,7 @@ async function createWiredService(t, config) {
   assert.ok(service, '应组装出服务')
   const submitted = await service.submit({ workspace, description: '分析入口文件' })
   assert.equal(submitted.outcome, 'dispatched')
-  return { service, root, taskId: submitted.task.id }
+  return { service, root, taskId: submitted.task.id, resolver }
 }
 
 test('只读知识源不授予写权限：未显式配置维护根时维护请求 fail closed', async (t) => {
@@ -80,19 +86,26 @@ test('只读知识源不授予写权限：未显式配置维护根时维护请�
   t.after(() => rmSync(dataDir, { recursive: true, force: true }))
   const workspace = mkdtempSync(join(tmpdir(), 'ca-maintenance-ws-'))
   t.after(() => rmSync(workspace, { recursive: true, force: true }))
+  const resolver = createUserActionResolver()
   const service = createService({
     deps: {
       gateway: createFakeGateway(),
       store: createTaskStore({ dir: dataDir }),
       clock: createFakeClock(),
       ids: createFakeIds(),
+      userActionResolver: resolver,
       knowledge: { source: createFileKnowledgeSource({ root }) },
     },
   })
   const submitted = await service.submit({ workspace, description: '分析入口文件' })
+  resolver.register('maintenance-action-config', { taskId: submitted.task.id, kind: 'knowledge-maintenance' })
 
   await assert.rejects(
-    () => service.requestKnowledgeMaintenance(requestFor(submitted.task.id)),
+    () =>
+      service.requestKnowledgeMaintenance({
+        ...requestFor(submitted.task.id),
+        actionId: 'maintenance-action-config',
+      }),
     (error) => {
       assert.equal(error.code, 'knowledge-maintenance-unavailable')
       assert.equal(error.status, 503)
@@ -103,9 +116,13 @@ test('只读知识源不授予写权限：未显式配置维护根时维护请�
 })
 
 test('显式配置维护根后，经 createService 组装的维护请求可写入并回传差异', async (t) => {
-  const { service, root, taskId } = await createWiredService(t, {})
+  const { service, root, taskId, resolver } = await createWiredService(t, {})
+  resolver.register('maintenance-action-wired', { taskId, kind: 'knowledge-maintenance' })
 
-  const result = await service.requestKnowledgeMaintenance(requestFor(taskId))
+  const result = await service.requestKnowledgeMaintenance({
+    ...requestFor(taskId),
+    actionId: 'maintenance-action-wired',
+  })
   assert.equal(result.outcome, 'applied')
   assert.deepEqual(result.maintenance.modifiedFiles, ['wiki/topic-a/a.md'])
   assert.equal(readFileSync(join(root, 'wiki/topic-a/a.md'), 'utf8'), NEW_ARTICLE)

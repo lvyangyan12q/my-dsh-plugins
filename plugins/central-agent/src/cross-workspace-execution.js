@@ -17,9 +17,12 @@
  *   用户动作；合并按「集成目标（仓库 + 目标分支）」串行（复用票 15 的串行队列），每合并
  *   一个子任务后重新验证；部分失败保留证据、不宣称完成、不自动回滚已成功部分。
  *
- * 未实现（如实标注）：清理（票 16）、崩溃后的在途执行/集成对账（票 18）、失败子任务
- * 的重试/恢复执行、跨仓库同批次原子回滚。查询与恢复包只列事实，不猜测缺失记录。
+ * 相关但不在本模块：任务环境清理在 cleanup-service.js（票 16）、崩溃后的执行/集成对账在
+ * execution-reconciliation.js（票 18）。二者都已实现并被服务层调用；本模块不接管它们。
+ * 仍**未实现**（如实标注）：失败子任务的重试/补派执行、跨仓库同批次原子回滚。查询与恢复包
+ * 只列事实，不猜测缺失记录。
  */
+import { nonEmptyString } from './util/strings.js'
 import { join } from 'node:path'
 import { appendHistory } from './history.js'
 import {
@@ -27,6 +30,7 @@ import {
   currentPlanVersion,
   findApproval,
   resolveUserActionSource,
+  ACCEPTANCE_ACTION_KIND,
   BASELINE_POLICIES,
 } from './approval.js'
 import { buildAcceptance } from './acceptance.js'
@@ -116,8 +120,6 @@ const MAX_MESSAGE = 1000
 const MAX_DIFF_FILES = 200
 const MAX_DIFF_SUMMARY = 4000
 const MAX_EVIDENCE = 50
-
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
 function truncate(value, max) {
   if (typeof value !== 'string') return null
@@ -2191,12 +2193,22 @@ export class CrossWorkspaceExecutionCoordinator {
 
   /**
    * 总任务验收：只记录验收事实，绑定各子任务的实施尝试、审查轮次与联调证据。
+   * 验收来源必须是宿主记录的真实用户动作（`kind:'acceptance'`），未注入 resolver 或校验
+   * 失败一律 403 `acceptance-source-untrusted`，且在任何读取/写入验收事实之前拒绝。
    * 缺联调证据或子任务审查未全部通过时拒绝（不凭状态猜测）。
    * @param {string} taskId
-   * @param {{ by?: string, note?: string | null }} [options]
+   * @param {{ actionId?: string, note?: string | null }} [options]
    */
-  async acceptResult(taskId, { by = 'user', note = null } = {}) {
+  async acceptResult(taskId, { actionId = null, note = null } = {}) {
     const id = requireTaskId(taskId)
+    const grantedBy = await resolveUserActionSource({
+      actionId,
+      taskId: id,
+      kind: ACCEPTANCE_ACTION_KIND,
+      resolver: this.userActionResolver,
+      code: 'acceptance-source-untrusted',
+      message: '验收来源不可信',
+    })
     const state = await this.store.read()
     const task = assertCrossWorkspace(requireTask(state, id))
     if (task.acceptance) {
@@ -2253,7 +2265,7 @@ export class CrossWorkspaceExecutionCoordinator {
       id: acceptanceId,
       task,
       evidence: { executionAttemptId: null, reviewAttemptId: null, reviewId: null, reviewRound: null },
-      by,
+      grantedBy,
       note,
       at,
       subtaskEvidence,

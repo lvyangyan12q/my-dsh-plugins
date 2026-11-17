@@ -61,7 +61,7 @@ test('重复/迟到的分析报告只进历史，不覆盖当前状态、不重�
 
 test('重复的审查结论只进历史，不覆盖验收状态', async (t) => {
   const { h, taskId, reviewSession, reviewPayload } = await reviewedHarness(t)
-  await h.service.acceptResult(taskId)
+  await h.accept(taskId)
   const reviewedAt = (await h.service.getTask(taskId)).review.reviewedAt
 
   const replay = await h.service.onSessionTurnEnd(reviewSession, reviewPayload)

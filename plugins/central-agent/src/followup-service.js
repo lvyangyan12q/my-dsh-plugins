@@ -13,6 +13,7 @@
  * - 票 17：待投递正文在调用宿主前写入独立 outbox（`delivery-outbox.js`），
  *   消息记录仍只保存摘要；宿主确认接纳/明确拒绝后删除正文，崩溃后由恢复流程重投。
  */
+import { nonEmptyString } from './util/strings.js'
 import { createHash } from 'node:crypto'
 import { BadRequestError, ConflictError, NotFoundError, ValidationError } from './errors.js'
 import {
@@ -34,8 +35,6 @@ export const ACCEPTING_TASK_STATUSES = Object.freeze(['analysis_running', 'quest
 const FOLLOWUP_KIND = 'followup'
 const MAX_CONTENT_LENGTH = 8000
 const SUMMARY_LENGTH = 200
-
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
 /** 摘要上限按最终字符串长度计（含省略号），避免把长正文带进中枢存储。 */
 function summarize(text) {

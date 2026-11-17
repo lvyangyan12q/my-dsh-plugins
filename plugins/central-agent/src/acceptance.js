@@ -5,9 +5,9 @@
  * 代码任务验收后进入 `accepted`，仍需单独的集成批准与集成验证；纯分析任务验收即完成。
  * 这里只放纯逻辑，状态落盘与通知在 `integration-service.js`。
  */
+import { nonEmptyString } from './util/strings.js'
 import { ConflictError } from './errors.js'
 
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 const MAX_NOTE = 1000
 
 /** 是否为代码任务（有 worktree 或实施尝试），需要集成。 */
@@ -57,21 +57,24 @@ export function analysisAcceptanceEvidence(state, task) {
 
 /**
  * 构造验收记录（未持久化）。
+ * 验收来源必须由调用方传入**已校验**的可信用户动作 `grantedBy`（来自
+ * `resolveUserActionSource({ kind:'acceptance' })`）；不再接受调用方自报的 `by` 作为授权依据。
  * 跨工作区总任务（票 20）额外绑定各子任务的实施尝试/审查轮次与联调证据摘要；
  * 单工作区任务保持既有字段不变（`subtaskEvidence` 为空数组）。
- * @param {{ id: string, task: object, evidence: object, by?: string, note?: string | null, at: string,
+ * @param {{ id: string, task: object, evidence: object, grantedBy: object, note?: string | null, at: string,
  *   subtaskEvidence?: object[], jointVerification?: object | null }} input
  */
 export function buildAcceptance({
   id,
   task,
   evidence,
-  by = 'user',
+  grantedBy,
   note = null,
   at,
   subtaskEvidence = [],
   jointVerification = null,
 }) {
+  const actor = nonEmptyString(grantedBy?.actor) ? grantedBy.actor.trim() : null
   return {
     id,
     taskId: task.id,
@@ -82,7 +85,15 @@ export function buildAcceptance({
     reviewRound: evidence.reviewRound ?? null,
     planVersion: task.plan?.version ?? null,
     approvalId: task.activeApprovalId ?? null,
-    by: nonEmptyString(by) ? by.trim() : 'user',
+    // 验收人来自可信用户动作（无 actor 时只保留来源动作，不伪装成某个用户）。
+    by: actor ?? (nonEmptyString(grantedBy?.actionId) ? `action:${grantedBy.actionId.trim()}` : 'user'),
+    source: grantedBy
+      ? {
+          kind: grantedBy.kind ?? 'user-action',
+          actionId: grantedBy.actionId ?? null,
+          actor,
+        }
+      : null,
     note: typeof note === 'string' && note.trim() !== '' ? note.trim().slice(0, MAX_NOTE) : null,
     acceptedAt: at,
     // 票 20：跨工作区总任务绑定各子任务尝试/审查轮次与联调证据；单任务为空。
@@ -122,6 +133,7 @@ export function acceptanceView(acceptance) {
     planVersion: acceptance.planVersion ?? null,
     approvalId: acceptance.approvalId ?? null,
     by: acceptance.by ?? null,
+    source: acceptance.source ? { ...acceptance.source } : null,
     note: acceptance.note ?? null,
     acceptedAt: acceptance.acceptedAt ?? null,
     subtaskEvidence: (acceptance.subtaskEvidence ?? []).map((item) => ({

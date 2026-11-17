@@ -15,6 +15,7 @@
  * 上限为工程默认值：`DEFAULT_KNOWLEDGE_LIMITS`，应随模型上下文窗口调整；
  * 超出时截图并在 `omitted`/`truncated` 中如实报告。
  */
+import { nonEmptyString } from './util/strings.js'
 import { basename } from 'node:path'
 import { systemClock } from './clock.js'
 
@@ -33,8 +34,6 @@ export const KNOWLEDGE_GAP_CODES = Object.freeze([
   'missingArticle',
   'parseError',
 ])
-
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
 const normalizeIdentifier = (value) => String(value ?? '').trim().replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase()
 

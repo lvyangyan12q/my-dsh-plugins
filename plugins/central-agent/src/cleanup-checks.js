@@ -10,6 +10,7 @@
  *
  * 任一条件不满足即保留环境并给出缺失条件与检查依据，不做“尽力删除”。
  */
+import { nonEmptyString } from './util/strings.js'
 import { BadRequestError } from './errors.js'
 import { isCrossWorkspaceTask } from './subtasks.js'
 import { pathKey } from './workspace.js'
@@ -53,8 +54,6 @@ export const CLEANUP_REASON = Object.freeze({
 const TASK_BRANCH_PREFIX = 'central-agent/'
 const MAX_PRESERVED_REFS = 100
 const MAX_REF_LENGTH = 500
-
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
 function reason(code, message, basis = null) {
   return { code, message, basis: basis ?? null }

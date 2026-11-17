@@ -9,8 +9,10 @@
  *   第二轮仍 blocked 或审查要求扩大范围 → `needs_attention`，不无限循环。
  * - 审查尝试固定 `read-only` sandbox，且报告若声称产生写入判为边界违例，不会解释为通过。
  *
- * 本模块只做编排与事实记录；停止/清理属后续票据，未实现。
+ * 本模块只做编排与事实记录；停止在 stop-service.js（票 13）、清理在 cleanup-service.js
+ * （票 16），均已实现，不在本模块重做。
  */
+import { nonEmptyString } from './util/strings.js'
 import { findApproval } from './approval.js'
 import { appendHistory } from './history.js'
 import { buildImplementationReviewPrompt, buildReworkPrompt } from './prompts.js'
@@ -30,8 +32,6 @@ export const IMPLEMENTATION_REVIEW_SANDBOX_MODE = READ_ONLY
 const IMPLEMENTATION_SANDBOX_MODE = 'workspace-write'
 const MAX_DIFF_FILES = 200
 const MAX_DIFF_SUMMARY = 4000
-
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
 function implementationReviewTitle(title) {
   const text = `实施审查：${String(title ?? '')}`.trim()

@@ -14,6 +14,7 @@
  * 复盘会话是独立于执行者与审查者的新会话（固定 `read-only`），只接收不可变报告事件与审查
  * 结论的引用/摘要，不接收完整转录。知识维护（23）、复用验证（24）与客户端面板不在本票范围。
  */
+import { nonEmptyString } from './util/strings.js'
 import { createHash } from 'node:crypto'
 import { appendHistory } from './history.js'
 import { ConflictError, NotFoundError, ValidationError } from './errors.js'
@@ -47,8 +48,6 @@ const READY_STATUSES = [
 ]
 const MAX_CORRECTION = 2000
 const MAX_NOTE = 1000
-
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
 function truncate(value, limit) {
   const text = typeof value === 'string' ? value.trim() : ''

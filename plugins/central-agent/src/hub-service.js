@@ -28,6 +28,7 @@
  * 执行/集成中断对账（票 18）在 execution-reconciliation.js（只读核查 + 按证据续接）。
  * 本类只做应用边界与视图组装。任务环境安全清理（票 16）在 cleanup-service.js。
  */
+import { nonEmptyString } from './util/strings.js'
 import { join } from 'node:path'
 import { systemClock } from './clock.js'
 import { createIdFactory } from './ids.js'
@@ -52,7 +53,7 @@ import {
   questionView,
 } from './followup-service.js'
 import { appendHistory, taskHistoryView } from './history.js'
-import { findApproval, recordPlan } from './approval.js'
+import { findApproval, recordPlan, resolveUserActionSource, KNOWLEDGE_MAINTENANCE_ACTION_KIND } from './approval.js'
 import { ImplementationCoordinator } from './implementation-service.js'
 import { ImplementationReviewCoordinator } from './review-service.js'
 import { SubtaskCoordinator, collectTaskSubtasks, isCrossWorkspaceTask, subtaskView } from './subtasks.js'
@@ -92,8 +93,6 @@ import {
 
 const ANALYSIS = 'analysis'
 const READ_ONLY_SANDBOX = 'read-only'
-
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
 /**
  * 知识接入配置（票 21）：`source` 是可注入知识源端口；未注入即降级为无知识依据。
@@ -205,6 +204,8 @@ export class CentralAgentService {
     this.clock = clock
     this.ids = ids
     this.inspector = inspector
+    // 宿主真实用户动作校验端口：验收/知识维护等安全边界直接按它 fail closed。
+    this.userActionResolver = userActionResolver
     // 知识接入（票 21）：source 缺省时背景包降级为“无知识依据”，不阻塞任务派发。
     this.knowledge = normalizeKnowledgeConfig(knowledge)
     // 通知合并窗口：同一任务同一事件类型在窗口内合并，不逐条唤醒中枢。
@@ -574,18 +575,20 @@ export class CentralAgentService {
    *   与集成验证后才能完成；重复验收幂等，不改写首次验收记录。
    * - 跨工作区总任务（票 20）：只有各子任务独立审查通过且联调证据已汇总才可验收；
    *   验收只记录事实（绑定各子任务尝试与审查轮次），集成仍需单独批准。
+   * - 验收来源必须是宿主记录的真实用户动作（`kind:'acceptance'`）；`actionId` 之外
+   *   调用方自报的 `by` 不构成授权依据，验收人由可信动作的 actor 派生。
    * @param {string} taskId
-   * @param {{ by?: string, note?: string }} [options]
+   * @param {{ actionId?: string, note?: string }} [options]
    */
-  async acceptResult(taskId, { by = 'user', note = null } = {}) {
+  async acceptResult(taskId, { actionId = null, note = null } = {}) {
     const current = nonEmptyString(taskId) ? (await this.store.read()).tasks?.[taskId.trim()] ?? null : null
     if (current?.kind === 'cross-workspace') {
-      const result = await this.crossWorkspace.acceptResult(taskId, { by, note })
+      const result = await this.crossWorkspace.acceptResult(taskId, { actionId, note })
       const state = await this.store.read()
       const task = this.#taskView(state, result.taskId ?? String(taskId).trim())
       return task
     }
-    const result = await this.integration.acceptResult(taskId, { by, note })
+    const result = await this.integration.acceptResult(taskId, { actionId, note })
     // 票 22：纯分析任务验收后只登记复盘待派发（幂等、同步、不阻塞结果回传）。
     // 代码任务验收只进入 `accepted`，仍需独立集成批准与验证，这里不生成复盘。
     if (result.outcome === 'completed') {
@@ -814,14 +817,31 @@ export class CentralAgentService {
   /**
    * 显式知识维护请求（票 23）：唯一会调用知识写入端口的入口。
    *
-   * 契约：必须先读知识政策；政策不可读 409 `knowledge-policy-unavailable`，不写文件；
-   * 只允许修改请求列明的对象（路径必须落在维护根内）；写入前核对 `baseHash`，不一致
-   * 409 `concurrent-edit`；写入后校验索引/双链，不通过回滚并返回 `outcome:'inconsistent'`。
+   * 契约：**先校验来源**——必须是宿主记录的真实用户动作（`kind:'knowledge-maintenance'`），
+   * resolver 未注入或校验失败一律 403 `knowledge-maintenance-source-untrusted` 且**零写入**；
+   * `requester` 由可信动作的 actor 派生，不再采信调用方自报值。之后才读知识政策
+   * （不可读 409 `knowledge-policy-unavailable`，不写文件）、核对 `baseHash`
+   * （不一致 409 `concurrent-edit`）、写列明对象、校验索引/双链（不通过回滚）。
    * 成功返回 `{ outcome:'applied', maintenance }`，含修改文件清单与前后摘要/哈希/来源引用。
-   * @param {object} input
+   * @param {object} input 除 `actionId` 外的维护请求字段（`requester` 会被可信来源覆盖）
    */
   async requestKnowledgeMaintenance(input = {}) {
-    return this.knowledgeMaintenance.request(input)
+    const { actionId = null, ...rest } = input ?? {}
+    const taskId = nonEmptyString(rest.taskId) ? rest.taskId.trim() : ''
+    const grantedBy = await resolveUserActionSource({
+      actionId,
+      taskId,
+      kind: KNOWLEDGE_MAINTENANCE_ACTION_KIND,
+      resolver: this.userActionResolver,
+      code: 'knowledge-maintenance-source-untrusted',
+      message: '知识维护来源不可信',
+    })
+    return this.knowledgeMaintenance.request({
+      ...rest,
+      // 请求者只来自可信用户动作；无 actor 时用可追溯的动作引用，不采纳调用方自报 requester。
+      requester: grantedBy.actor ?? `action:${grantedBy.actionId}`,
+      grantedBy,
+    })
   }
 
   /** 任务的知识维护记录（只读；未知任务 404）。 */
@@ -2306,6 +2326,4 @@ function handoffView(handoff) {
     planVersion: handoff.planVersion ?? null,
   }
 }
-
-
 

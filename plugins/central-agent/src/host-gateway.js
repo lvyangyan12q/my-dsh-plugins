@@ -14,6 +14,7 @@
  * 不把提示词当作权限边界。停止端口（票 13）：取消只返回“已请求”，会话状态、待处理
  * 输入、后台任务与子会话是否收敛必须由后续 `state`/`jobs`/`subagents` 核查。
  */
+import { nonEmptyString } from './util/strings.js'
 import { realpathSync } from 'node:fs'
 import { isAbsolute, sep } from 'node:path'
 import { HubError } from './errors.js'
@@ -21,7 +22,6 @@ import { HubError } from './errors.js'
 export const REQUIRED_HOST_SERVICES = ['sessionController', 'workspaceRegistry', 'sessionPersistence']
 export const OPTIONAL_HOST_SERVICES = ['sessions', 'sandboxPolicy', 'agentPresets', 'profileContext', 'jobs', 'subagents']
 
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 const pendingKey = (sessionId, requestId) => `${sessionId}\u0000${requestId}`
 
 /**

@@ -13,6 +13,7 @@
  *
  * 本模块不触碰存储、会话或文件系统，便于单测与复用。
  */
+import { nonEmptyString } from './util/strings.js'
 import { createHash } from 'node:crypto'
 import { parseJsonObjects } from './report-parser.js'
 
@@ -22,8 +23,6 @@ const MAX_ITEMS = 12
 const MAX_TEXT = 300
 const MAX_GAPS = 10
 const MAX_REF = 120
-
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
 function truncate(value, limit = MAX_TEXT) {
   const text = typeof value === 'string' ? value.trim() : ''

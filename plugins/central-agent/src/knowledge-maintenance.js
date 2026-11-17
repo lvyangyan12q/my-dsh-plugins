@@ -20,6 +20,7 @@
  * `research/vault-readiness.md`）。本模块不会解释政策文本，也不会自动挑选主题/索引；
  * 索引校验使用可注入端口，默认实现是 `index-consistency.js` 的临时约定。
  */
+import { nonEmptyString } from './util/strings.js'
 import { randomUUID } from 'node:crypto'
 import { summarizeDocument } from './context-pack.js'
 import { HubError, ConflictError, NotFoundError, ValidationError } from './errors.js'
@@ -47,14 +48,26 @@ export const MAINTENANCE_ERROR_CODES = Object.freeze({
   WRITE_FAILED: 'knowledge-write-failed',
   CHECK_FAILED: 'knowledge-check-failed',
   NOT_CONFIGURED: 'knowledge-maintenance-unavailable',
+  // 来源不可信由服务边界（hub-service）在进入维护流程前抛出，本协调器不会写任何记录。
+  SOURCE_UNTRUSTED: 'knowledge-maintenance-source-untrusted',
 })
 
 const SUMMARY_CHARS = 160
 const HEX64 = /^[0-9a-f]{64}$/i
 const CHANGE_KINDS = new Set(['article', 'index'])
 
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 const clone = (value) => structuredClone(value)
+
+/** 记录可信用户动作来源（由服务层注入；仅保留可追溯字段，不含凭据）。 */
+function normalizeGrantedBy(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  if (!nonEmptyString(value.actionId)) return null
+  return {
+    kind: nonEmptyString(value.kind) ? value.kind.trim() : 'user-action',
+    actionId: value.actionId.trim(),
+    actor: nonEmptyString(value.actor) ? value.actor.trim() : null,
+  }
+}
 
 function fieldError(code, message, field) {
   return new ValidationError(code, message, { details: { field } })
@@ -180,6 +193,8 @@ export function normalizeKnowledgeMaintenanceRequest(input) {
     taskId: input.taskId.trim(),
     requester: input.requester.trim(),
     reason: nonEmptyString(input.reason) ? input.reason.trim() : null,
+    // 服务边界注入的可信用户动作来源（直接调用协调器时为 null，仅作审计留痕）。
+    source: normalizeGrantedBy(input.grantedBy),
     scope: { topics, paths },
     basis,
     changes,
@@ -261,6 +276,7 @@ export class KnowledgeMaintenanceCoordinator {
       id: this.#nextId('knowledgeMaintenance'),
       taskId: request.taskId,
       requester: request.requester,
+      source: request.source,
       reason: request.reason,
       status: MAINTENANCE_STATUS.REJECTED,
       requestedAt: at,

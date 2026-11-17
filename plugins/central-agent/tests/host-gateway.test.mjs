@@ -7,8 +7,16 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createHostGateway } from '../src/host-gateway.js'
-import { createHostService } from '../src/index.js'
-import { analysisReportText, createTempDir, reviewVerdictText } from './helpers.mjs'
+import { createHostService, createService } from '../src/index.js'
+import { createTaskStore } from '../src/task-store.js'
+import {
+  analysisReportText,
+  createFakeClock,
+  createFakeGateway,
+  createFakeIds,
+  createTempDir,
+  reviewVerdictText,
+} from './helpers.mjs'
 import { createFakeHost } from './fake-host.mjs'
 
 test('createSession 以宿主返回身份为准，并在投递前确认 read-only 生效', async (t) => {
@@ -126,6 +134,38 @@ test('inspectDelivery 从会话持久化日志核对投递是否到达/可见/�
   const missing = await gateway.inspectDelivery({ sessionId: 'unknown-session', requestId })
   assert.equal(missing.sessionAlive, false)
   assert.equal(missing.requestPresent, false)
+})
+
+test('createHostService 与 createService 共用同一份装配：两条路径都能拿到集成能力', async (t) => {
+  // 注入替代集成协调器：两条装配路径都必须透传（历史缺陷：Host 路径漏传 integrationService）。
+  const injected = { marker: 'injected-integration' }
+  const host = createFakeHost({ profileDir: createTempDir(t) })
+  const built = createHostService(host, { integrationService: injected })
+  t.after(() => built.gateway.dispose())
+  assert.equal(built.service.integration, injected, 'Host 路径必须透传 integrationService')
+
+  const service = createService({
+    deps: {
+      gateway: createFakeGateway(),
+      store: createTaskStore({ dir: createTempDir(t) }),
+      clock: createFakeClock(),
+      ids: createFakeIds(),
+      integrationService: injected,
+    },
+  })
+  assert.ok(service, '显式依赖路径应组装出服务')
+  assert.equal(service.integration, injected, '显式依赖路径同样透传 integrationService')
+
+  // 默认装配：两条路径都使用内置 IntegrationCoordinator（不是 null/undefined）。
+  const hostDefault = createHostService(createFakeHost({ profileDir: createTempDir(t) }))
+  t.after(() => hostDefault.gateway.dispose())
+  assert.equal(typeof hostDefault.service.integration?.acceptResult, 'function')
+  assert.equal(typeof hostDefault.service.integration?.approveIntegration, 'function')
+  const serviceDefault = createService({
+    deps: { gateway: createFakeGateway(), store: createTaskStore({ dir: createTempDir(t) }) },
+  })
+  assert.equal(typeof serviceDefault.integration?.acceptResult, 'function')
+  assert.equal(typeof serviceDefault.integration?.approveIntegration, 'function')
 })
 
 test('createHostService 用真实适配器跑通 submit → 分析 → 独立审查 → reviewed', async (t) => {

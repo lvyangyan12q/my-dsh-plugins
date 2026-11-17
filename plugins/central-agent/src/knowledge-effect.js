@@ -11,6 +11,7 @@
  *
  * 本模块只做纯校验/视图转换，不碰存储与会话。
  */
+import { nonEmptyString } from './util/strings.js'
 import { ValidationError } from './errors.js'
 
 export const KNOWLEDGE_EFFECT_VERSION = 1
@@ -22,8 +23,6 @@ export const KNOWLEDGE_EFFECT_SOURCES = Object.freeze(['user', 'review'])
 const MAX_NOTE = 1000
 const MAX_EVIDENCE = 20
 const MAX_EVIDENCE_ITEM = 240
-
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
 function fieldError(code, message, field) {
   return new ValidationError(code, message, { details: { field } })

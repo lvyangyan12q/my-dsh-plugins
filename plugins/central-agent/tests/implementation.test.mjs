@@ -11,33 +11,11 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { registerRoutes } from '../src/routes.js'
+import { createFakeFetchRegistry } from './fake-routes.mjs'
 import { createHarness, createTempDir, driveToReviewed, promptText } from './helpers.mjs'
 
 const PLAN_VERSION = 'plan-1'
 const SCOPE = '只调整 src/index.js 的入口装配'
-
-/** 模拟宿主 `connection.fetch.register(spec)`：收集路由并按 Request 调用。 */
-function createFakeFetchRegistry() {
-  const specs = new Map()
-  return {
-    specs,
-    register(spec) {
-      specs.set(`${spec.path} ${spec.methods.join(',')}`, spec)
-      return () => specs.delete(`${spec.path} ${spec.methods.join(',')}`)
-    },
-    async invoke(method, url, body) {
-      const parsed = new URL(url, 'http://127.0.0.1:3080')
-      const spec = [...specs.values()].find((item) => item.path === parsed.pathname && item.methods.includes(method))
-      assert.ok(spec, `没有注册路由：${method} ${url}`)
-      const init = { method, headers: {} }
-      if (body !== undefined) {
-        init.headers['content-type'] = 'application/json'
-        init.body = typeof body === 'string' ? body : JSON.stringify(body)
-      }
-      return spec.fetch(new Request(parsed, init))
-    },
-  }
-}
 
 async function approvedHarness(t, { actionId = 'user-action-1' } = {}) {
   const h = createHarness(t)

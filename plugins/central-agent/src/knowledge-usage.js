@@ -15,6 +15,8 @@
  * 本模块只做纯转换，不碰存储、会话与文件系统。使用事实**不等于**知识产生了效果：
  * 效果（是否减少同类遗漏、是否被纠正）在 `reuse-verification.js` 里单独记录，无证据即 `unknown`。
  */
+
+import { nonEmptyString } from './util/strings.js'
 export const KNOWLEDGE_USAGE_VERSION = 1
 export const KNOWLEDGE_USAGE_KIND = 'knowledge-usage'
 
@@ -29,8 +31,6 @@ export const KNOWLEDGE_USAGE_REASONS = Object.freeze({
 })
 
 const MAX_MESSAGE = 240
-
-const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
 function truncate(value, limit) {
   if (typeof value !== 'string') return null

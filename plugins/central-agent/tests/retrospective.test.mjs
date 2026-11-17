@@ -108,7 +108,7 @@ async function driveToImplementationReviewed(t, options = {}) {
 async function driveToAnalysisAccepted(t, options = {}) {
   const h = createHarness(t, options)
   const reviewed = await driveToReviewed(h)
-  const accepted = await h.service.acceptResult(reviewed.id, { by: 'user', note: '验收通过' })
+  const accepted = await h.accept(reviewed.id, { note: '验收通过' })
   return { h, task: accepted }
 }
 
@@ -159,7 +159,7 @@ test('纯分析任务：审查通过不生成复盘，用户验收后才登记�
   assert.equal(reviewed.retrospective, null, '纯分析任务验收前不生成复盘')
   assert.equal((await h.service.runRetrospectives()).outcome, 'idle')
 
-  const accepted = await h.service.acceptResult(reviewed.id, { by: 'user', note: '验收通过' })
+  const accepted = await h.accept(reviewed.id, { note: '验收通过' })
   assert.equal(accepted.status, 'completed')
   assert.equal(accepted.retrospective.status, 'queued')
   assert.equal(accepted.retrospective.trigger, 'accepted')
@@ -261,9 +261,9 @@ test('幂等：同一任务同一报告事件最多一次默认复盘；重复/�
 test('后台复盘单并发：同一时刻最多一个复盘会话，完成后才派发下一个', async (t) => {
   const h = createHarness(t)
   const reviewedFirst = await driveToReviewed(h)
-  const acceptedFirst = await h.service.acceptResult(reviewedFirst.id, { by: 'user' })
+  const acceptedFirst = await h.accept(reviewedFirst.id)
   const reviewedSecond = await driveToReviewed(h)
-  const acceptedSecond = await h.service.acceptResult(reviewedSecond.id, { by: 'user' })
+  const acceptedSecond = await h.accept(reviewedSecond.id)
   assert.equal(acceptedFirst.retrospective.status, 'queued')
   assert.equal(acceptedSecond.retrospective.status, 'queued')
 
@@ -302,7 +302,7 @@ test('后台复盘可关闭：关闭期间不登记也不派发，重新开启�
   assert.deepEqual(await h.service.setRetrospectiveEnabled(false), { enabled: false })
 
   const reviewed = await driveToReviewed(h)
-  const accepted = await h.service.acceptResult(reviewed.id, { by: 'user' })
+  const accepted = await h.accept(reviewed.id)
   assert.equal(accepted.status, 'completed')
   assert.equal(accepted.retrospective, null, '关闭期间不登记复盘')
   const creates = h.gateway.calls.create.length
@@ -317,7 +317,7 @@ test('后台复盘可关闭：关闭期间不登记也不派发，重新开启�
   // 先登记后关闭：队列保留，关闭期间不派发，重新开启后才派发。
   await h.service.setRetrospectiveEnabled(true)
   const reviewedQueued = await driveToReviewed(h)
-  const queued = await h.service.acceptResult(reviewedQueued.id, { by: 'user' })
+  const queued = await h.accept(reviewedQueued.id)
   assert.equal(queued.retrospective.status, 'queued')
   const createsQueued = h.gateway.calls.create.length
   await h.service.setRetrospectiveEnabled(false)
@@ -331,7 +331,7 @@ test('后台复盘可关闭：关闭期间不登记也不派发，重新开启�
 test('复盘失败可查且不改变任务结果：会话创建失败/草稿非结构化/未正常结束都只记录在复盘自身', async (t) => {
   const h = createHarness(t)
   const reviewed = await driveToReviewed(h)
-  const accepted = await h.service.acceptResult(reviewed.id, { by: 'user' })
+  const accepted = await h.accept(reviewed.id)
   h.gateway.behavior.createThrows = new Error('宿主创建会话失败')
   const failed = await h.service.runRetrospectives()
   assert.equal(failed.outcome, 'failed')
@@ -349,7 +349,7 @@ test('复盘失败可查且不改变任务结果：会话创建失败/草稿非�
   // 草稿非结构化：失败可见，业务结果不变。
   h.gateway.behavior.createThrows = null
   const reviewedSecond = await driveToReviewed(h)
-  const acceptedSecond = await h.service.acceptResult(reviewedSecond.id, { by: 'user' })
+  const acceptedSecond = await h.accept(reviewedSecond.id)
   await h.service.runRetrospectives()
   const runningSecond = await h.service.getTask(acceptedSecond.id)
   const attemptSecond = runningSecond.attempts.find((item) => item.kind === 'retrospective')
@@ -365,7 +365,7 @@ test('复盘失败可查且不改变任务结果：会话创建失败/草稿非�
 
   // 会话未正常结束：同样只记录失败，不进入 needs_attention。
   const reviewedThird = await driveToReviewed(h)
-  const acceptedThird = await h.service.acceptResult(reviewedThird.id, { by: 'user' })
+  const acceptedThird = await h.accept(reviewedThird.id)
   await h.service.runRetrospectives()
   const runningThird = await h.service.getTask(acceptedThird.id)
   const attemptThird = runningThird.attempts.find((item) => item.kind === 'retrospective')

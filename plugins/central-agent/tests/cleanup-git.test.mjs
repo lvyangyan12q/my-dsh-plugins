@@ -5,41 +5,12 @@
  * 只删除已合并的本地任务分支。从不操作本仓库、真实 worktree 或远程分支。
  */
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createGitWorktreePort } from '../src/worktree.js'
-
-function gitAvailable() {
-  try {
-    execFileSync('git', ['--version'], { stdio: 'ignore', windowsHide: true })
-    return true
-  } catch {
-    return false
-  }
-}
-
-const IDENTITY = ['-c', 'user.name=CentralAgentTest', '-c', 'user.email=ca-test@example.com']
-
-function git(args, cwd) {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
-}
-
-function commitAll(root, message) {
-  git(['add', '.'], root)
-  git([...IDENTITY, 'commit', '-m', message], root)
-}
-
-function makeRepo(t) {
-  const root = mkdtempSync(join(tmpdir(), 'ca-cleanup-repo-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  git(['init', '-b', 'main'], root)
-  writeFileSync(join(root, 'README.md'), 'line-1\nline-2\nline-3\n')
-  commitAll(root, 'base commit')
-  return root
-}
+import { GIT_IDENTITY, commitAll, git, gitAvailable, makeRepo } from './fixtures.mjs'
 
 /** 创建任务 worktree 与分支，并提交一次改动（默认尚未合入 main）。 */
 function makeTaskWorktree(t, root, { branch = 'central-agent/task-clean-1', content = 'line-1\nline-2\nline-3\nline-4\n' } = {}) {
@@ -53,7 +24,7 @@ function makeTaskWorktree(t, root, { branch = 'central-agent/task-clean-1', cont
 }
 
 function mergeIntoMain(root, branch) {
-  git(['-c', 'user.name=CentralAgentTest', '-c', 'user.email=ca-test@example.com', 'merge', '--no-ff', '--no-edit', branch], root)
+  git([...GIT_IDENTITY, 'merge', '--no-ff', '--no-edit', branch], root)
 }
 
 function branchExists(root, branch) {
