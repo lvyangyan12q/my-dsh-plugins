@@ -6,10 +6,10 @@
  * 缺少宿主服务或数据目录时插件仍加载，路由返回 503 并给出原因，而不是 404 或崩溃。
  *
  * 本包已实现「指定工作区 → 只读分析 → 独立只读审查 → 用户接受」、「向原任务可靠补充
- * 要求/回答问题」「方案批准 → 显式开始修改 → 确认基线、创建/复用 worktree → 受限实施
- * 会话」与「输入投递中断后的恢复对账（重启时自动跑一次）」四个切片。停止（13）、
- * 独立审查返工（14）、验收/集成（15）、清理（16）、实施恢复（18）、跨工作区（19/20）
- * 属后续票据，未实现。
+ * 要求/回答问题」、「方案批准 → 显式开始修改 → 确认基线、创建/复用 worktree → 受限实施
+ * 会话」、「换中枢会话 → 恢复包 + 通知分级」与「输入投递中断后的恢复对账（重启时自动跑
+ * 一次）」五个切片。停止（13）、独立审查返工（14）、验收/集成（15）、清理（16）、
+ * 实施恢复（18）、跨工作区（19/20）属后续票据，未实现。
  */
 import { join } from 'node:path'
 import { createTaskStore } from './task-store.js'
@@ -31,6 +31,16 @@ export { CentralAgentService }
 export { createTaskStore }
 export { registerRoutes }
 export { createGitWorktreePort }
+export { buildRecoveryPackage, RECOVERY_VERSION } from './recovery.js'
+export {
+  recordNotification,
+  listNotifications,
+  notificationDedupeKey,
+  NOTIFICATION_TYPES,
+  NOTIFICATION_STATUS_PENDING,
+  NOTIFICATION_STATUS_ACKNOWLEDGED,
+  DEFAULT_NOTIFICATION_MERGE_WINDOW_MS,
+} from './notifications.js'
 
 export const name = 'central-agent'
 export const inject = ['connection']
@@ -62,6 +72,7 @@ export function createService(config = {}) {
     worktreeRoot: deps.worktreeRoot ?? config.worktreeRoot ?? null,
     userActionResolver: deps.userActionResolver ?? config.userActionResolver ?? null,
     implementationSandboxMode: deps.implementationSandboxMode ?? config.implementationSandboxMode ?? null,
+    notificationMergeWindowMs: deps.notificationMergeWindowMs ?? config.notificationMergeWindowMs ?? undefined,
   })
   // 票 17：启动后异步执行一次投递恢复；失败不阻塞插件加载，也不影响对外可用。
   void service.recoverDeliveries().catch(() => {})
@@ -111,6 +122,7 @@ export function createHostService(host, config = {}) {
       worktreeRoot: config.worktreeRoot ?? join(dataDir, 'worktrees'),
       userActionResolver: config.userActionResolver ?? null,
       implementationSandboxMode: config.implementationSandboxMode ?? null,
+      notificationMergeWindowMs: config.notificationMergeWindowMs ?? undefined,
     })
     // 票 17：用真实 Host 服务组装后先做一次投递恢复（与创建会话等动作不并发冲突：
     // 恢复完成前不会自动开启新的派发，新派发由调用方显式触发）。

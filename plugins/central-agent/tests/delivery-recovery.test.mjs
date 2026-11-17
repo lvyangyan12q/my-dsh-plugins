@@ -523,6 +523,34 @@ test('恢复时会话已失效（不存在）时标注 needs_attention，不重�
   assert.equal(state.tasks[task.id].status, 'analysis_running', '不新建会话、不改任务状态')
 })
 
+test('需要人工核查的恢复结论生成待处理通知，并可经恢复包看到', async (t) => {
+  const gateway = createRecoveryGateway()
+  const h = createHarness(t, { gateway })
+  const task = await dispatchedTask(h)
+  const messageId = 'recovery-notify'
+  await crashDuringFollowup(h, { taskId: task.id, messageId, content: '补充：检查配置。' })
+
+  const restarted = createRecoveryGateway()
+  restarted.behavior.inspection = null
+  const service = reopenService(h, { gateway: restarted })
+  const report = await service.recoverDeliveries()
+  assert.equal(report.messages[0].disposition, 'needs_attention')
+
+  const notifications = await service.listNotifications()
+  assert.equal(notifications.length, 1, '恢复需人工时必须产生待处理通知')
+  assert.equal(notifications[0].taskId, task.id)
+  assert.equal(notifications[0].type, 'failure')
+  assert.equal(notifications[0].kind, 'delivery-recovery')
+  assert.match(notifications[0].detail, new RegExp(messageId))
+
+  const recoveryPackage = await service.recoveryPackage()
+  assert.ok(
+    recoveryPackage.notifications.some((item) => item.id === notifications[0].id),
+    '恢复包应能看到投递恢复的待处理通知',
+  )
+  assert.ok(recoveryPackage.summary.pendingNotifications >= 1)
+})
+
 test('恢复报告可经 HTTP 路由查询，也可显式触发一次恢复', async (t) => {
   const gateway = createRecoveryGateway()
   const h = createHarness(t, { gateway })
@@ -536,20 +564,20 @@ test('恢复报告可经 HTTP 路由查询，也可显式触发一次恢复', as
   const dispose = registerRoutes(registry, service)
   t.after(() => dispose())
 
-  const empty = await registry.invoke('GET', '/api/central-agent/recovery')
+  const empty = await registry.invoke('GET', '/api/central-agent/delivery-recovery')
   assert.equal(empty.status, 200)
   assert.equal((await empty.json()).report, null, '还没恢复过时报告为空')
 
-  const triggered = await registry.invoke('POST', '/api/central-agent/recover')
+  const triggered = await registry.invoke('POST', '/api/central-agent/delivery-recover')
   assert.equal(triggered.status, 200)
   const body = await triggered.json()
   assert.equal(body.report.counts.redelivered, 1)
 
-  const fetched = await registry.invoke('GET', '/api/central-agent/recovery')
+  const fetched = await registry.invoke('GET', '/api/central-agent/delivery-recovery')
   assert.equal(fetched.status, 200)
   assert.equal((await fetched.json()).report.id, body.report.id)
 
-  const invalid = await registry.invoke('POST', '/api/central-agent/recover', 'not-json')
+  const invalid = await registry.invoke('POST', '/api/central-agent/delivery-recover', 'not-json')
   assert.equal(invalid.status, 400)
 })
 
@@ -604,5 +632,6 @@ test('插件启动时自动执行一次投递恢复（createService）', async (
   assert.equal(report.counts.redelivered, 1)
   assert.equal(restarted.calls.prompt.length, 1)
 })
+
 
 

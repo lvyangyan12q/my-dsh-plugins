@@ -144,9 +144,12 @@ function ackHandled(assistantText) {
 
 /**
  * @param {{ store: object, gateway: object, clock: object, ids: object,
- *   outbox?: { list: Function, remove: Function } | null }} deps
+ *   outbox?: { list: Function, remove: Function } | null,
+ *   notify?: ((state: object, input: object) => any) | null }} deps
+ *   `notify` 在恢复事务的草稿上记录「需要人工核查」的通知（票 11 通知分级）；
+ *   通知失败不能影响恢复结论。
  */
-export function createDeliveryRecovery({ store, gateway, clock, ids = {}, outbox = null } = {}) {
+export function createDeliveryRecovery({ store, gateway, clock, ids = {}, outbox = null, notify = null } = {}) {
   if (!store) throw new Error('投递恢复需要任务存储（store）')
   if (!gateway) throw new Error('投递恢复需要会话网关（gateway）')
 
@@ -678,6 +681,28 @@ export function createDeliveryRecovery({ store, gateway, clock, ids = {}, outbox
           code: item.code,
           detail: item.detail,
           basis: item.basis ?? null,
+        }
+      }
+      // 需要人工处理的恢复结论同步生成通知（去重/合并由票 11 的通知模块负责）。
+      if (typeof notify === 'function') {
+        const byTask = new Map()
+        for (const item of entries) {
+          if (item.disposition !== 'needs_attention') continue
+          const list = byTask.get(item.taskId) ?? []
+          list.push(item)
+          byTask.set(item.taskId, list)
+        }
+        for (const [taskId, items] of byTask) {
+          try {
+            notify(state, {
+              taskId,
+              at: finishedAt,
+              attemptId: items[0]?.attemptId ?? null,
+              items,
+            })
+          } catch {
+            // 通知失败不回滚恢复结论，也不让恢复流程失败。
+          }
         }
       }
     })
