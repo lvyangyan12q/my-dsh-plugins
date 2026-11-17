@@ -1,12 +1,13 @@
 # 中枢 Agent v0.1（Host 侧协调层）
 
-`dsh-central-agent` 是中枢 Agent v0.1 的 Host 侧协调层。已实现十二个垂直切片：
+`dsh-central-agent` 是中枢 Agent v0.1 的 Host 侧协调层。已实现十三个垂直切片：
 
 - **票 09（只读分析）**：用户提交「工作区 + 分析需求」→ 中枢创建独立执行会话（显式 read-only）→ 执行只读分析 → 回报结构化摘要与证据引用 → 派发**执行会话之外的独立只读审查会话** → 记录审查结论 `passed` / `blocked` → 用户接受后任务完成。
 - **票 10（向原任务可靠补充要求）**：执行过程中用户可以对**原任务**补充约束、纠正方向或回答执行会话提出的问题。补充投递到原任务绑定的执行会话（不新建任务、不换工作区），消息状态按证据分级显示 `saved → admitted → seen → processed`；同一 `messageId` 重复提交不产生第二条业务命令；旧尝试/重复报告只进历史，不覆盖当前状态。
 - **票 12（批准方案 → 按需进入 worktree）**：用户对具体方案版本批准后任务进入 `approved`（**此阶段不创建 worktree**）；只有显式「开始修改」动作才确认仓库身份/分支/基线提交/未提交修改处理方式，创建或复用任务 worktree 与分支，并切换到受限实施会话（`workspace-write`）；脏基线不自动 stash/提交/复制，非 Git 工作区拒绝进入实施。
 - **票 14（实施结果独立审查 + 一轮自动返工）**：实施尝试结束后，中枢记录**执行自报**、由协调层读取**实际差异**与未验证项，派发执行会话之外的**只读审查会话**；审查 `passed` 才进入 `reviewed`，`blocked` 且在原批准范围内自动把问题交回**原实施会话**返工一轮并复审；第二轮仍阻断或审查要求扩大范围 → `needs_attention`，等待用户决定。审查尝试上的写/提交动作被拒绝，审查报告声称有写入即判边界违例。
 - **票 15（验收后单独批准串行集成）**：代码任务审查通过后，用户**验收**只记录验收事实并进入 `accepted`；必须**单独**批准集成（绑定目标分支/提交范围与可信用户动作）才会合并；同一集成目标（仓库 + 目标分支）上的合并/验证**串行排队**，合并后必须用注入的验证端口**重新验证**，通过才 `completed`；冲突/验证失败进入 `integration_failed` 并保留证据、通知用户，不宣称完成、不自动回滚其他已合入任务。集成批准**不含推送、部署、删除远程分支**。
+- **票 16（满足条件后安全清理任务环境）**：集成验证成功且任务 `completed` 后，只有 **worktree 无未提交改动、任务分支无未合并提交、必要证据/产物已保存到 worktree 之外**（注入的 `artifacts` 端口确认或显式 `preservedRefs` 声明）全部满足，才删除任务专属 worktree 与**已合入**的本地 `central-agent/` 任务分支；任一条件不满足只保留环境并报告缺失条件与检查依据，不删除、不宣称成功。绝不删除原工作区/仓库根、目标分支、其他任务环境与远程分支；清理幂等（重复调用 `already-cleaned`）。跨工作区总任务逐子任务检查/清理，部分不满足时保留该子任务环境、其余可清理，总任务标记 `partially-cleaned`。清理事实写入 `task.cleanup`、任务视图与恢复包可查，完成/保留/失败产生关键事件通知。
 - **票 11（换会话恢复）**：新中枢会话可请求**恢复包**（活跃任务索引、每任务阶段与工作区、待决策项、批准引用、未交付结果摘要、最近失败/停止状态、待处理通知、记录缺口），只来自持久任务记录，不复制聊天/日志/报告正文；关键事件（待决策 / 失败 / 停止 / 交付）生成可恢复、可去重的通知记录，普通进度只落任务记录。
 - **票 13（停止任务并核实）**：用户要求停止时先**持久推进 `stopEpoch` 并把任务标记 `stopping`**（此后该任务禁止任何新派发），再尽力取消当前活动尝试、移除/取代残留输入、处置后台任务与子会话；只有拿到宿主停止证据才进入 `stopped`，否则保持 `stopping`（仍在收敛）或 `stop_failed`（无法确认）。停止不自动回滚，只报告已产生的 worktree/实施会话/基线等影响；`stopped` / `stop_failed` 产生 `stop` 类关键事件通知；用户可显式恢复（停止代次不变、批准与证据不变）。
 - **票 17（输入投递中断后恢复）**：待投递正文先写入数据目录下的投递 outbox，消息记录以 `saved` 落盘后才调用宿主；重启时对未完成消息做一次对账：确认未投递才用同一 `messageId`/`requestId` 重投，已接纳/已消费的只按宿主证据推进、绝不重放业务命令，无法核实的进入 `needs_attention` 并说明缺口。每次恢复产出可查询的报告。
@@ -20,7 +21,7 @@
 
 ## 当前边界（重要）
 
-- 实现「分析闭环 + 补充要求通道 + 方案批准/进入实施 + 实施结果独立审查/一轮返工 + 验收/单独集成批准/串行合并与合并后验证 + 换会话恢复 + 停止与停止核实 + 输入投递恢复 + 按索引最小知识背景 + 独立复盘草稿与用户确认 + 跨工作区分析/统一方案 + 按统一批准执行跨工作区实施/独立审查/联调/验收/串行集成 + 明确请求后的受控知识维护」。**不实现 worktree 清理（16）、崩溃对账与副作用核查（18）与知识复用验证（24）**。
+- 实现「分析闭环 + 补充要求通道 + 方案批准/进入实施 + 实施结果独立审查/一轮返工 + 验收/单独集成批准/串行合并与合并后验证 + 换会话恢复 + 停止与停止核实 + 输入投递恢复 + 按索引最小知识背景 + 独立复盘草稿与用户确认 + 跨工作区分析/统一方案 + 按统一批准执行跨工作区实施/独立审查/联调/验收/串行集成 + 明确请求后的受控知识维护 + 满足条件后的任务环境安全清理」。**不实现崩溃对账与副作用核查（18）与知识复用验证（24）**。
 - 复盘是**后台旁路**：登记同步完成，实际会话由宿主适配层在回合结束后/启动时触发 `runRetrospectives()`（也可用 `POST /retrospective-run` 手动触发）。复盘失败、超时或迟到只记录在复盘自身（`retrospective.status='failed'` + `failure` 通知），**不改变任务业务状态、不重试同一事件**。没有定时器 worker、没有客户端面板；进程在「复盘会话运行中」崩溃会留下 `running` 记录，需要人工/票 18 对账。
 - 投递恢复（票 17）只覆盖**补充要求通道的消息**（票 10 的四级状态机记录）。票 09/12 的分析/审查出站请求仍在 `prompt` 返回后才写 `accepted` 消息记录，**没有做投递前持久化**；恢复报告会把这类遗留记录列入 `gaps`，但不改写其尝试状态（属后续票据）。
 - 恢复**不承诺外部副作用恰好执行一次**：只有「宿主日志确认没有该请求」或「从未发起投递」才重投；无法核实时一律停在 `needs_attention`。真实宿主上 `rpcId` / `turn` 语义与 `sessionPersistence.open` 读取能力**尚未做运行态验收**。
@@ -30,6 +31,7 @@
 - 集成合并/验证端口必须由宿主注入：缺验证端口时集成批准 fail closed（500 `integration-ports-missing`），**不会先合并再无法验证**。真实 DSH 侧还没有验证命令通道，因此真实宿主上集成默认不可用（需宿主提供验证端口），这是刻意的诚实降级。
 - 集成队列是**进程内**设施：同一目标并发合并串行化，但进程重启后 `integrating` 任务不会自动续跑或对账（属票 18）；不自动重试、不自动回滚已合入任务。
 - 集成批准**不含推送、部署、删除远程分支**；请求中出现 `push` / `deploy` / `deleteRemoteBranch` / `force` / `remote` 一律 400 `integration-action-out-of-scope`。真实 git 端口只做本地合并与冲突检测。
+- **环境清理（16）需要先证明条件满足**：只有集成验证通过、任务 `completed`、worktree 干净、任务分支已合入目标分支、必要证据/产物已保存到 worktree 之外才删除；任一条不满足只保留环境并给出缺失条件（含检查依据）。自动清理只在注入 `artifacts` 端口（能程序化确认产物已保存）时尝试；未注入时必须显式调用 `cleanEnvironment()` 并给出 `preservedRefs` 声明，否则一律保留。真实 git 清理端口只删除任务记录中的 worktree 与 `central-agent/` 已合并本地分支：不 push、不删除远程分支、不碰原工作区/仓库根与其他任务环境；删除失败如实报告部分完成，不宣称成功。进程重启后不会自动重跑清理（崩溃对账属票 18），`preserved` / `partially-cleaned` 可显式重试。
 - 知识维护（23）默认**不启用**：只配置只读知识源不会获得写权限，必须显式配置维护根或注入写入端口，否则维护请求 fail closed（503 `knowledge-maintenance-unavailable`）。维护内容由调用方按真实政策/整理 Skill 准备好后传入；本实现不解释政策文本、不自动生成待写入内容、不初始化 Vault。
 - 原批准范围内自动返工**只有一轮**（`maxReworks=1`）；第二轮仍 blocked 或审查声明需要扩大范围/新增工作区时只转 `needs_attention`，不自动继续派发。
 - 批准后**不会**自动创建 worktree；worktree 只在 `startImplementation` 通过全部校验后创建或复用。失败时不会把未确认的 worktree 写成「已创建」。
@@ -61,7 +63,7 @@
    - `config.service`：宿主/测试显式注入整服务；
    - `config.deps.gateway` + `config.deps.store`（或 `config.dataDir`）：显式注入依赖；
    - 真实 DSH 服务：`sessionController` + `workspaceRegistry` + `sessionPersistence` 组成 `HostSessionGateway`。
-3. 实施/集成相关依赖：`git`（缺省 `createGitWorktreePort()`，真实 `git worktree add` / 只读 `summarizeChanges` / 票 15 本地 `merge`）、`worktreeRoot`（缺省 `<dataDir>/worktrees`）、`userActionResolver`（**无默认值；未注入则方案/集成批准一律 403**）、`implementationSandboxMode`（缺省 `workspace-write`）、`integrationVerification`（**无默认值；未注入则集成批准 500 fail closed**）、`integrationQueue`（缺省进程内按目标串行队列）。
+3. 实施/集成相关依赖：`git`（缺省 `createGitWorktreePort()`，真实 `git worktree add` / 只读 `summarizeChanges` / 票 15 本地 `merge` / 票 16 `inspectWorktree`、`removeWorktree`、`deleteMergedBranch`）、`worktreeRoot`（缺省 `<dataDir>/worktrees`）、`userActionResolver`（**无默认值；未注入则方案/集成批准一律 403**）、`implementationSandboxMode`（缺省 `workspace-write`）、`integrationVerification`（**无默认值；未注入则集成批准 500 fail closed**）、`integrationQueue`（缺省进程内按目标串行队列）、`artifacts`（**无默认值**；清理前置的产物保存校验端口，未注入时自动清理跳过、显式清理需 `preservedRefs`）。
 4. 补充通道事件：`HostSessionGateway` 订阅宿主 `session/event`，把 `user/message`（带 `source.rpcId`）上报给服务层的 `onSessionEvent`，用作消息 `seen` 证据；测试可直接调用该方法注入事件。
 5. 通知合并窗口：`notificationMergeWindowMs`（缺省 15 分钟，见 `src/notifications.js`）。
 6. 数据目录：`config.dataDir` > `<profileContext.dir>/central-agent`；不写被分析工作区。待投递正文写在 `<dataDir>/delivery-outbox/`，宿主给出接纳/拒绝结论后删除。
@@ -69,7 +71,8 @@
 8. 启动恢复：`createService` / `createHostService` 组装服务后异步执行一次 `recoverDeliveries()`；失败不阻止插件加载，报告可通过 `GET /api/central-agent/delivery-recovery` 查询，也可用 `POST /api/central-agent/delivery-recover` 手动触发。
 9. 停止端口使用宿主 `sessionController.cancel/state/updateQueue/wait` 与可选服务 `jobs`、`subagents`：未挂载后两者时后台任务/子会话核查能力如实标为不可用，停止不会凭“没看到”宣称完成。
 10. 知识维护（票 23）：`config.knowledgeMaintenance = { root, checker? }` 显式配置维护根后启用真实文件写入端口；也可用 `config.deps.knowledgeWriter` / `config.knowledgeWriter` 注入替代端口（测试/宿主适配）。只读知识源 `config.knowledge.root` **不会**自动变成维护根。
-11. 缺少宿主服务时插件仍加载，路由返回 503 并说明缺哪些服务。
+11. 环境清理（票 16）：`config.artifacts` / `config.deps.artifacts` 注入产物保存校验端口（`verify(request) → {preserved:true, refs[]}`），`config.cleanupService` / `config.deps.cleanupService` 可注入替代清理协调器；真实 git 端口缺省已带清理方法。缺 artifacts 端口时自动清理跳过，显式调用 `POST /api/central-agent/cleanup` 必须带 `preservedRefs`。
+12. 缺少宿主服务时插件仍加载，路由返回 503 并说明缺哪些服务。
 
 ## 对外 API
 
@@ -84,18 +87,19 @@ new CentralAgentService({
   crossWorkspaceService, // 票 20（可注入替代实现；缺省用内置跨工作区执行协调器）
   retrospectiveService, retrospective, // 票 22：{ enabled } 关闭后台复盘；可注入替代实现
   integrationService, integrationVerification, integrationQueue, // 票 15 / 票 20
+  artifacts, cleanupService, // 票 16：产物保存校验端口与清理协调器（可注入替代实现）
   knowledge, // 票 21：{ source, topic?, limits? }；缺省无知识来源（降级）
   knowledgeWriter, knowledgeMaintenanceChecker, knowledgeMaintenanceService, // 票 23：写入端口/一致性校验端口（显式注入）
   notificationMergeWindowMs, // 票 11（缺省 15 分钟）
 })
 ```
 
-依赖全部通过参数注入：`store`（任务存储）、`gateway`（会话网关）、`clock`（时钟）、`ids`（标识生成）、`reviewScheduler`（**分析**审查调度端口，缺省时用内置的独立只读审查派发）；`git`（worktree 端口：`inspect` / `ensureWorktree` / 只读 `summarizeChanges` / 票 15 的 `merge`）、`worktreeRoot`（任务 worktree 父目录）、`userActionResolver`（宿主真实用户动作校验端口；集成批准要求 `kind:'integration-approval'` 的注册动作）、`implementationSandboxMode`（缺省 `workspace-write`）、`integrationVerification`（集成合并后的验证端口，缺省 null → 集成批准 fail closed）。批准与实施编排住在 `src/implementation-service.js`，校验纯函数住在 `src/approval.js`，worktree 计划与真实 git 端口（含 `merge`）住在 `src/worktree.js`；补充要求通道住在 `src/followup-service.js`（状态机 `src/message-states.js`、历史 `src/history.js`、回执/提问解析 `src/followup-parser.js`）；**实施结果的审查与返工住在 `src/review-service.js`，审查结论的纯决策口径住在 `src/review-outcome.js`**；**验收绑定住在 `src/acceptance.js`，集成批准/串行合并/合并后验证住在 `src/integration-service.js`，按目标串行排队住在 `src/integration-queue.js`**；**独立复盘编排住在 `src/retrospective-service.js`，草稿的纯函数（事实打包、解析、降级、内容哈希）住在 `src/retrospective-draft.js`**；**受控知识维护编排住在 `src/knowledge-maintenance.js`，受控写入端口在 `src/knowledge-writer.js`，默认索引/双链校验在 `src/index-consistency.js`**；**跨工作区实施/独立审查/联调汇总/验收/串行集成统一住在 `src/cross-workspace-execution.js`**（与票 15 共享同一个 `integrationQueue` 实例；`integrationVerification` 同时用于逐子任务合并后验证与总任务联调验证）。测试用 fake 实现这些端口。
+依赖全部通过参数注入：`store`（任务存储）、`gateway`（会话网关）、`clock`（时钟）、`ids`（标识生成）、`reviewScheduler`（**分析**审查调度端口，缺省时用内置的独立只读审查派发）；`git`（worktree 端口：`inspect` / `ensureWorktree` / 只读 `summarizeChanges` / 票 15 的 `merge`）、`worktreeRoot`（任务 worktree 父目录）、`userActionResolver`（宿主真实用户动作校验端口；集成批准要求 `kind:'integration-approval'` 的注册动作）、`implementationSandboxMode`（缺省 `workspace-write`）、`integrationVerification`（集成合并后的验证端口，缺省 null → 集成批准 fail closed）。批准与实施编排住在 `src/implementation-service.js`，校验纯函数住在 `src/approval.js`，worktree 计划与真实 git 端口（含 `merge`）住在 `src/worktree.js`；补充要求通道住在 `src/followup-service.js`（状态机 `src/message-states.js`、历史 `src/history.js`、回执/提问解析 `src/followup-parser.js`）；**实施结果的审查与返工住在 `src/review-service.js`，审查结论的纯决策口径住在 `src/review-outcome.js`**；**验收绑定住在 `src/acceptance.js`，集成批准/串行合并/合并后验证住在 `src/integration-service.js`，按目标串行排队住在 `src/integration-queue.js`**；**独立复盘编排住在 `src/retrospective-service.js`，草稿的纯函数（事实打包、解析、降级、内容哈希）住在 `src/retrospective-draft.js`**；**受控知识维护编排住在 `src/knowledge-maintenance.js`，受控写入端口在 `src/knowledge-writer.js`，默认索引/双链校验在 `src/index-consistency.js`**；**跨工作区实施/独立审查/联调汇总/验收/串行集成统一住在 `src/cross-workspace-execution.js`**（与票 15 共享同一个 `integrationQueue` 实例；`integrationVerification` 同时用于逐子任务合并后验证与总任务联调验证）；**环境安全清理的编排住在 `src/cleanup-service.js`，清理条件/安全边界/聚合状态的纯逻辑住在 `src/cleanup-checks.js`**。测试用 fake 实现这些端口。
 
 | 方法 | 说明 |
 | --- | --- |
 | `submit({ workspace, workspaces?, description, title?, taskId?, intent?, topic? })` | 提交分析指令。单工作区（`workspace` 或只含一个路径的 `workspaces`）走既有单任务流程；**一次提交 2 个及以上不同工作区**时创建跨工作区总任务 + 每工作区子任务（票 19），并行派发独立只读分析会话。`topic` 是可选知识主题提示（缺省按项目范围从主索引选择）。返回 `{ outcome, task }`；`outcome` 为 `dispatched` / `clarification_required` / `attention_required`（全部子任务派发失败时）。 |
-| `getTask(taskId)` | 任务视图；未知返回 `null`。跨工作区总任务额外给出 `kind`、`workspaces`、`subtasks`（含实施阶段/`worktree`/审查结论字段）、`unifiedPlan`、`crossWorkspaceExecution`（逐子任务阶段、worktree、审查轮次与联调证据状态）、`pendingDecisions`。 |
+| `getTask(taskId)` | 任务视图；未知返回 `null`。跨工作区总任务额外给出 `kind`、`workspaces`、`subtasks`（含实施阶段/`worktree`/审查结论字段）、`unifiedPlan`、`crossWorkspaceExecution`（逐子任务阶段、worktree、审查轮次与联调证据状态）、`pendingDecisions`。代码任务另给 `cleanup`（票 16 环境清理事实）。 |
 | `listTasks()` | 任务侧栏摘要（按 `updatedAt` 倒序，含 `pendingQuestionCount`；总任务另含 `kind` / `workspaceCount` / `subtaskCount` / `subtaskStatusCounts` / `unifiedPlanStatus` / `crossWorkspaceExecutionStatus` / `jointVerificationStatus` / `subtaskExecutionStatusCounts`）。 |
 | `onSessionTurnEnd(sessionId, { requestId, reason, finalText })` | 接收执行/审查会话回合结束事实；只处理当前 `running` 尝试与匹配的 `requestId`，重复/迟到回报只进历史。实施尝试回合结束会记录执行自报/实际差异并派发独立审查；实施审查回合结束会记录结论并决定通过/返工/交回用户。 |
 | `onSessionEvent(sessionId, { type: 'user/message', data: { source: { rpcId }, turn } })` | 接收宿主会话事件；`user/message` 的 `rpcId` 命中补充消息时记录模型可见证据（`seen`）。 |
@@ -103,6 +107,7 @@ new CentralAgentService({
 | `getFollowups(taskId)` | 任务的补充消息与问题（含消息状态与证据历史）；未知任务 404。 |
 | `acceptResult(taskId, { by, note })` | 用户验收。只有 `reviewed` 状态可验收；纯分析任务验收即 `completed`；代码任务记录绑定任务/执行尝试/审查轮次/方案的验收事实并进入 `accepted`（**不完成、不合并**）。跨工作区总任务还要求**全部子任务独立审查通过 + 联调证据已汇总**（缺证据 409 `task-not-reviewable`，`details.reason='joint-verification-missing'`），验收记录额外绑定 `subtaskEvidence[]`（各子任务实施尝试/审查尝试/审查结论/轮次/worktree）与 `jointVerification`。重复验收幂等，不改写首次验收记录。 |
 | `approveIntegration(taskId, { targetBranch, targetCommit?, actionId, note? })` | **单独**批准集成：要求先验收、来源必须是宿主记录的用户动作（`kind:'integration-approval'`）；绑定目标分支/提交范围与来源分支，任务进入 `integrating`，按集成目标串行合并 + 合并后验证，通过才 `completed`。跨工作区总任务绑定**逐子任务来源分支**，每个子任务合并后都重新验证；部分失败 `integration_failed` 保留逐子任务证据。返回 `{ outcome, task }`；`outcome` 为 `integration_completed` / `integration_failed` / `already_integrated` / `integration_in_progress`。拒绝 `push`/`deploy`/`deleteRemoteBranch` 等越界动作。 |
+| `cleanEnvironment(taskId, { preservedRefs?, by?, note? })` | **任务环境安全清理（票 16）**：集成验证成功且任务 `completed` 后，先经注入的 git 端口检查 worktree 是否干净、任务分支是否已合入目标分支，并确认必要证据/产物已保存（`preservedRefs` 声明或 `artifacts` 端口），全部满足才删除任务 worktree 与已合并本地任务分支。返回 `{ outcome, cleanup, task }`；`outcome` 为 `cleaned` / `preserved` / `partially-cleaned` / `failed` / `already-cleaned` / `not-applicable`；`cleanup.preservedReasons[]` 给出缺失条件与检查依据。幂等、并发安全，条件不满足不删除。 |
 | `recoverDeliveries()` | 执行一次投递恢复与对账（票 17）。可重复调用；同一实例并发调用合并为一次。返回恢复报告（同时持久化为 `state.recovery.latest`）。 |
 | `getRecoveryReport()` | 最近一次恢复报告；从未恢复过返回 `null`。 |
 | `approvePlan(taskId, { planVersion, scopeSummary, workspaces?, actionId })` | 记录方案批准：绑定任务、计划版本、工作区集合、范围摘要与可信用户动作来源；任务进入 `approved`，**不创建 worktree**。跨工作区总任务从 `plan_ready` 批准，绑定统一方案覆盖的工作区集合与子任务（`subtaskIds`）；`workspaces` 缺省为整个覆盖集合，显式只能缩小到子集，集合外工作区 403 `approval-workspace-out-of-scope`；方案不完整 409 `plan-incomplete`。 |
@@ -140,6 +145,7 @@ new CentralAgentService({
 | `POST /api/central-agent/stop-verify` | 再次核实停止，body：`{ taskId, waitTimeoutMs? }`。返回 `{ outcome, task, stop }`；无停止记录 409 `task-not-stopping`。 |
 | `POST /api/central-agent/resume` | 显式恢复，body：`{ taskId, by?, note? }`。返回 `{ outcome: 'resumed', restoredStatus, task, stop }`；不在停止栅栏 409 `task-not-stopped`。 |
 | `POST /api/central-agent/integrate` | **单独**批准集成，body：`{ taskId, targetBranch, targetCommit?, actionId, note? }`。返回 `{ outcome, task }`；未验收 409 `task-not-accepted`、来源不可信 403、缺验证/合并端口 500 `integration-ports-missing`、越界动作（`push`/`deploy`/`deleteRemoteBranch`/`force`/`remote`）400 `integration-action-out-of-scope`。成功时同步完成合并与合并后验证（同目标并发请求排队）。 |
+| `POST /api/central-agent/cleanup` | 任务环境安全清理（票 16），body：`{ taskId, preservedRefs?, by?, note? }`。返回 `{ outcome, cleanup, task }`；条件不满足时 `outcome=preserved`（200，附缺失条件），缺清理 git 端口 500 `cleanup-ports-missing`，未知任务 404，`preservedRefs` 形状非法 400 `preserved-refs-invalid`。 |
 | `GET /api/central-agent/delivery-recovery` | 最近一次投递恢复报告 `{ report }`；从未恢复过为 `{ report: null }`。 |
 | `POST /api/central-agent/delivery-recover` | 手动触发一次投递恢复（可空 body）。返回 `{ report }`。 |
 | `GET /api/central-agent/retrospective?taskId=...` | 任务复盘草稿与确认状态 `{ retrospective }`（票 22）；未知任务 404，没有复盘为 `null`。 |
@@ -156,7 +162,7 @@ new CentralAgentService({
 
 数据落盘为 `<dataDir>/state.json`（版本化单文件，tmp + rename 原子替换，写入串行化），逻辑表：`tasks` / `subtasks` / `attempts` / `messages` / `reports` / `reviews` / `questions` / `history` / `approvals` / `notifications` / `recovery` / `retrospectives` / `knowledgeMaintenance`。待投递正文单独保存在 `<dataDir>/delivery-outbox/<sha256(messageId)>.json`（一消息一文件、原子替换），**不进入 `state.json`**。
 
-兼容性：`STORE_VERSION` 仍为 1；`subtasks` / `questions` / `history` / `approvals` / `notifications` / `recovery` / `retrospectives` 都是**追加表**，读取旧 `state.json` 时缺表即补空表，不需要迁移，旧实现也不会因多出的表报错。票 15 的验收/集成事实是任务上的追加字段（`acceptance` / `integrationApprovalIds` / `activeIntegrationApprovalId` / `integration`），集成批准写入既有 `approvals` 表并用 `kind:'integration-approval'` 区分，旧数据缺字段即视为未验收/未集成。票 19 的跨工作区事实同样是追加字段/追加表（总任务 `kind:'cross-workspace'`、`workspaces`、`subtaskIds`、`unifiedPlan`、`plan.workspaces` / `plan.subtaskIds` 与 `subtasks` 表），旧数据缺失即视为单工作区任务。补充消息记录另带 `version` 字段（`MESSAGE_RECORD_VERSION = 1`），只有带该版本号的记录参与补充通道状态机；票 09 的旧出站消息（`status:'accepted'`）不受影响。
+兼容性：`STORE_VERSION` 仍为 1；`subtasks` / `questions` / `history` / `approvals` / `notifications` / `recovery` / `retrospectives` 都是**追加表**，读取旧 `state.json` 时缺表即补空表，不需要迁移，旧实现也不会因多出的表报错。票 15 的验收/集成事实是任务上的追加字段（`acceptance` / `integrationApprovalIds` / `activeIntegrationApprovalId` / `integration`），集成批准写入既有 `approvals` 表并用 `kind:'integration-approval'` 区分，旧数据缺字段即视为未验收/未集成。票 16 的环境清理事实是任务上的追加字段 `cleanup`（旧数据缺失即视为未清理）。票 19 的跨工作区事实同样是追加字段/追加表（总任务 `kind:'cross-workspace'`、`workspaces`、`subtaskIds`、`unifiedPlan`、`plan.workspaces` / `plan.subtaskIds` 与 `subtasks` 表），旧数据缺失即视为单工作区任务。补充消息记录另带 `version` 字段（`MESSAGE_RECORD_VERSION = 1`），只有带该版本号的记录参与补充通道状态机；票 09 的旧出站消息（`status:'accepted'`）不受影响。
 
 分析切片状态（票 09 / 票 10，新增 `question_pending`）：
 
@@ -261,6 +267,7 @@ accepted ──单独批准集成──▶ integrating ──逐子任务合并+
 - 分析报告即「方案」：每份报告登记为新的 `plan.version`（`plan-1`、`plan-2`…）。批准绑定其中某个版本；版本推进后旧批准失效（`approval-expired`）。
 - `approvals` 记录 `id` / `taskId` / `planVersion` / `workspaces` / `scopeSummary` / `grantedBy` / `source` / `grantedAt`。任务上只保留 `activeApprovalId` 引用。
 - `task.worktree` 记录 `path` / `branch` / `baseCommit` / `repoPath` / `repoBranch` / `created` / `reused` / `dirtyAtStart` / `baselinePolicy` / `approvalId` / `planVersion`。
+- `task.cleanup` 记录环境清理事实（票 16）：`status`（`cleaned`/`partially-cleaned`/`preserved`/`failed`）、`scope`、`targetBranch`、`requestedBy`/`note`、`requestedAt`/`cleanedAt`、`units[]`（逐子任务/逐 worktree 的 outcome、是否删除 worktree/分支、保留原因与检查依据、`preservedRefs`/`artifactRefs`、错误）、`preservedReasons[]`、`evidence {preservedRefs, artifacts[]}`、`counts`。清理只依据该记录与 git 实际状态，不新增任务状态（任务仍是 `completed`）。
 - `task.handoffs` 记录分析会话 → 实施会话的交接：`from` / `to`（kind、attemptId、sessionId）、`reason`、`approvalId`、`planVersion`。
 - `task.implementation` 只在实施会话创建成功且请求被宿主接纳后写入；失败尝试只留在 `attempts` 里（不会伪造「已进入实施」）。
 - `task.stopEpoch` 是单调递增的停止代次；`task.stop` 记录停止栅栏、三种结果状态、取消/残留/核实证据与影响报告；`attempt.stopEpoch` 是派发时的停止代次——代次推进后旧尝试的迟到报告只进历史。
@@ -605,6 +612,81 @@ saved（已持久化）──宿主接纳──▶ admitted（已投递/入队�
 | 审批后方案/验收/worktree 变化 | `integration-approval-expired` | 409 |
 | 真实 git：目标分支未检出 / 目标提交移动 / 目标工作区脏 | `integration-target-not-checked-out` / `integration-target-moved` / `integration-target-dirty` | 409 |
 | 集成失败 `attention.code` | `integration-conflict` / `integration-merge-failed` / `integration-verification-failed` / `integration-verification-error` | —（HTTP 请求本身 200，outcome=`integration_failed`） |
+
+## 任务环境安全清理（票 16）
+
+任务完成后清理**任务专属** worktree 与已合并的本地任务分支。清理不是“删目录”，而是先证明条件满足、再经注入的 git 端口删除；任一条件不满足只保留环境并如实报告。
+
+### 触发方式
+
+1. **显式**：`cleanEnvironment(taskId, { preservedRefs?, by?, note? })` / `POST /api/central-agent/cleanup`。幂等，可安全重复调用。
+2. **自动**：集成（单任务或跨工作区）验证通过并 `completed` 后，`approveIntegration` 会尝试一次自动清理；**只有注入 `artifacts` 端口时才会尝试**（否则无法程序化证明产物已保存，避免产生无意义保留记录）。自动清理失败不改变集成结果，可再走显式接口。
+
+### 清理条件（全部满足才删除）
+
+| 条件 | 检查依据 | 不满足时 |
+| --- | --- | --- |
+| 集成验证成功且任务 `completed` | `task.status==='completed'`；单任务 `integration.status==='completed'` 且 `integration.verification.passed===true`；跨工作区逐子任务集成步骤 `completed` 且 `verification.passed===true` | `task-not-completed` / `integration-not-completed` / `integration-verification-not-passed` |
+| worktree 无未提交改动 | git 端口 `inspectWorktree` 的 `dirty`/`changes` | `worktree-dirty`（附改动清单） |
+| 任务分支无未合并提交 | `merge-base --is-ancestor <branch> <target>`；未合并时列出 `unmergedCommits` | `branch-not-merged` |
+| 必要证据/产物已保存到 worktree 之外 | 显式 `preservedRefs` 声明，或注入 `artifacts.verify()` 返回 `{preserved:true, refs[]}`；端口抛错/返回非 preserved 按未保留处理（fail closed） | `evidence-not-preserved`（附端口状态/缺口） |
+
+读取失败（`dirty`/`merged` 为 `null`）按未满足处理：不把“读不到”当成“干净/已合并”。
+
+### 删除动作与部分完成
+
+- 只经注入的 git 端口：`inspectWorktree` → `removeWorktree`（`git worktree remove`，**不加 `--force`**）→ `deleteMergedBranch`（`git branch -d`，**不是 `-D`**）。顺序固定、先检查后删除。
+- worktree 删除失败：不继续删分支，单元 `outcome=failed`，`error.code` 如实记录（如 `worktree-remove-failed`）。
+- worktree 已删、分支删除失败：单元 `outcome=partial`（`removedWorktree=true, deletedBranch=false`），任务状态 `failed`，**不宣称成功**；可再次显式清理重试。
+- 清理结果状态：`cleaned`（全部完成）/ `partially-cleaned`（部分单元完成）/ `preserved`（无删除，条件不满足）/ `failed`（尝试删除但未完成）。
+
+### 安全边界
+
+- **只清理任务记录中的环境**：路径与分支只从 `task.worktree` / 子任务 `execution.worktree` / 集成来源记录读取；API **不接受**调用方传入待删路径、分支或仓库，因此不存在“传任意路径删除”的入口。
+- **绝不删除原工作区/仓库根**：worktree 路径等于任务工作区、覆盖工作区或 `repoPath` 时拒绝（`worktree-path-unsafe`）。
+- **绝不删除目标分支**：任务分支等于集成目标分支时拒绝（`branch-is-target`）。
+- **绝不清理其他任务环境**：路径或分支同时登记在其他任务名下时拒绝（`worktree-not-owned` / `branch-not-owned`）；只接受 `central-agent/` 前缀的本地任务分支（`branch-not-task-branch`）。
+- **绝不操作远程**：清理端口只执行本地 `git worktree remove` / `git branch -d`，没有 push / fetch / 删除远程分支的代码路径；也不 force、不 stash、不自动 commit。
+- **幂等**：已 `cleaned` 的任务再次调用返回 `already-cleaned`，不会重复执行删除；并发调用以先落盘的第一份事实为准。
+
+### 跨工作区
+
+总任务逐子任务（每个 worktree/分支）分别检查与清理，逐单元记录 outcome 与保留原因：
+
+- 全部满足 → 总任务 `cleaned`，逐个删除子任务 worktree 与已合并分支；
+- 部分子任务不满足 → 只保留该子任务环境，其余可清理，总任务 `partially-cleaned`（不冒充完成）；不满足的子任务修好后可再次显式清理；
+- 任务级条件（未完成/验证未通过）不满足 → 所有子任务环境都保留。
+
+### 记录、查询与通知
+
+- 任务事实 `task.cleanup`：`version` / `status` / `scope`（`task` / `cross-workspace`）/ `targetBranch` / `requestedAt` / `cleanedAt` / `units[]`（子任务、工作区、worktree 路径/分支/仓库、outcome、是否删除 worktree/分支、保留原因与依据、证据引用、错误）/ `preservedReasons[]` / `evidence {preservedRefs, artifacts[]}` / `counts`。
+- 任务视图与侧栏摘要：`getTask().cleanup`、`listTasks()[].cleanupStatus`。
+- 恢复包：`capabilities.cleanup=true`；任务索引带 `cleanup`；顶层 `cleanups[]` 汇总**含已完成任务**的清理状态、保留原因、逐单元检查结果与 `evidenceRefs`、`needsAttention`；`summary.cleanups` / `summary.cleanupAttention`。
+- 关键事件通知（复用票 11）：完成 `delivery/cleanup-completed`、保留 `decision/cleanup-preserved`、部分完成 `decision/cleanup-partial`、失败 `failure/cleanup-failed`。
+- `history` 追加 `environment-cleanup` 记录。
+
+### 结果与错误码（票 16）
+
+| 情形 | 结果/错误码 | HTTP |
+| --- | --- | --- |
+| 条件满足并完成删除 | `outcome='cleaned'` | 200 |
+| 条件不满足（保留环境） | `outcome='preserved'`，`cleanup.preservedReasons[].code` 为 `task-not-completed` / `integration-not-completed` / `integration-verification-not-passed` / `worktree-dirty` / `branch-not-merged` / `evidence-not-preserved` / `worktree-path-unsafe` / `worktree-not-owned` / `branch-not-owned` / `branch-is-target` / `branch-not-task-branch` / `integration-target-branch-missing` / `worktree-record-missing` / `worktree-check-failed` 等 | 200 |
+| 部分子任务清理完成 | `outcome='partially-cleaned'` | 200 |
+| 尝试删除但未完成 | `outcome='failed'`，逐单元 `error.code` 为 `worktree-remove-failed` / `branch-delete-failed` 等 | 200 |
+| 已完成清理重复调用 | `outcome='already-cleaned'` | 200 |
+| 无 worktree 可清理（如纯分析任务） | `outcome='not-applicable'` | 200 |
+| 缺清理 git 端口 | `cleanup-ports-missing` | 500 |
+| `preservedRefs` 形状非法 | `preserved-refs-invalid` | 400 |
+| 未知任务 | `task-not-found` | 404 |
+
+### 明确未实现 / 降级（票 16）
+
+- **自动清理默认不可用**：真实宿主未注入 `artifacts` 端口时，自动触发会跳过（`skipped: artifacts-port-missing`），必须由调用方显式调用清理并声明 `preservedRefs`。这是刻意的 fail-closed 降级，避免“没证据也自动删”。
+- **不做崩溃对账**（属票 18）：进程在删除中途崩溃后不会自动补删或核对；下次显式清理会基于 git 实际状态继续（已不在的 worktree/分支按 `already-cleaned` 处理）。
+- **不做失败子任务重试**：`partially-cleaned` / `preserved` 只提供再次显式清理的入口，不自动重试、不自动修改 worktree。
+- **没有客户端面板**：只有服务函数与 HTTP 路由，无清理按钮/证据抽屉。
+- **prune 与目录残留**：只删除 git 注册的 worktree；未注册的残留目录不执行目录级 `rm`（避免越界删除），也不主动 `git worktree prune`。
+- **没有真实宿主 artifacts 端口**：本包未定义产物归档格式/位置；`preservedRefs` 是调用方对“已保存到清理之外”的显式声明，本包不验证引用内容是否存在。
 
 ## 跨工作区分析与统一方案（票 19）
 
@@ -951,16 +1033,17 @@ config.knowledge = {
 | 字段 | 内容 |
 | --- | --- |
 | `kind` / `version` / `generatedAt` | `hub-recovery` / `1` / 生成时间 |
-| `capabilities` | `{ stop:true, crossWorkspaceExecution:true, crashReconciliation:false, knowledgeContext:false }`：停止核实与跨工作区执行已实现；崩溃对账仍未实现；`knowledgeContext:false` 指恢复包不含知识背景（背景包在派发时生成，见票 21） |
-| `tasks[]` | 活跃任务索引（状态非 `completed`），按 `updatedAt` 倒序，默认最多 50 条。每项：`taskId`、`title`、`status`、`phase`（`clarification`/`analysis`/`review`/`decision`/`approved`/`implementation`/`integration`/`attention`/`stop`/`unknown`；`question_pending` 归入 `analysis`，`accepted`/`plan_ready`/`plan_incomplete` 归入 `decision`，`integration_failed` 归入 `attention`，`stopping`/`stopped` 归入 `stop`）、`kind`、`workspacePath`、`workspaceCount`、`planVersion`、`unifiedPlanStatus`、`crossWorkspace`（票 20：执行状态、联调证据状态与逐子任务阶段/worktree/审查结论/集成状态）、`activeApprovalId`、`currentAttempt`（`attemptId`/`kind`/`status`/`sessionId` 绑定）、`worktree`、`stop`（停止状态/代次/栅栏/问题数）、`latestResult`（`reportId`/`summary`/计数/审查结论）、`attentionCode`、`integrity` |
+| `capabilities` | `{ stop:true, crossWorkspaceExecution:true, cleanup:true, crashReconciliation:false, knowledgeContext:false }`：停止核实、跨工作区执行与环境安全清理已实现；崩溃对账仍未实现；`knowledgeContext:false` 指恢复包不含知识背景（背景包在派发时生成，见票 21） |
+| `tasks[]` | 活跃任务索引（状态非 `completed`），按 `updatedAt` 倒序，默认最多 50 条。每项：`taskId`、`title`、`status`、`phase`（`clarification`/`analysis`/`review`/`decision`/`approved`/`implementation`/`integration`/`attention`/`stop`/`unknown`；`question_pending` 归入 `analysis`，`accepted`/`plan_ready`/`plan_incomplete` 归入 `decision`，`integration_failed` 归入 `attention`，`stopping`/`stopped` 归入 `stop`）、`kind`、`workspacePath`、`workspaceCount`、`planVersion`、`unifiedPlanStatus`、`crossWorkspace`（票 20：执行状态、联调证据状态与逐子任务阶段/worktree/审查结论/集成状态）、`cleanup`（票 16：清理状态摘要，未清理为 null）、`activeApprovalId`、`currentAttempt`（`attemptId`/`kind`/`status`/`sessionId` 绑定）、`worktree`、`stop`（停止状态/代次/栅栏/问题数）、`latestResult`（`reportId`/`summary`/计数/审查结论）、`attentionCode`、`integrity` |
 | `pendingDecisions[]` | 待用户决策项：`kind` 为 `clarification` / `acceptance`（若存在方案，`kinds` 同时含 `plan-approval`；跨工作区总任务审查通过后只有 `acceptance`）/ `plan-approval`（跨工作区总任务统一方案就绪）/ `plan-incomplete`（方案不完整）/ `question-answer`（含 `questions[]`：问题 ID、文本、选项）/ `implementation-start` / `review-rework` / `integration-approval`（已验收、待单独批准集成）/ `integration-attention`（集成失败/冲突，待用户决定）/ `needs-attention` / `stop-verification`（`actions:['verify-stop']`）/ `stopped`（`actions:['resume-task']`）/ `stop-failed`（`actions:['retry-stop','resume-task']`）/ `execution-partial-failure`（票 20：含成功/失败/进行中范围）/ `joint-verification-missing`（票 20：缺联调证据）；含 `actions`（集成批准为 `approve-integration`，统一方案批准为 `approve-plan`，验收为 `accept-result`）、`ask`、`askedAt`、`attempt.available` |
 | `approvals[]` | 批准引用：`approvalId`、`planVersion`、`workspaces`、`scopeSummary`、`grantedAt`、`grantedBy`、`status`（`active`/`expired`/`missing`） |
 | `undeliveredResults[]` | 未交付结果摘要：`reportId`、`summary`（≤280 字）、`findingsCount`/`evidenceCount`、`planVersion`、`reviewVerdict`；不含 findings/evidence 正文 |
 | `recentFailures[]` | 最近失败（≤5）：`attemptId`、`attemptKind`、`status`、`code`、`message`（≤240 字）、`at` |
 | `recentStops[]` | 最近停止状态：`taskId`、`status`（`stopping`/`stopped`/`stop_failed`/`resumed`）、`stopEpoch`、`fence`、`attemptId`、`issueCount`、`updatedAt`；重启后仍可据此再次核实或恢复 |
+| `cleanups[]` | 环境清理状态（票 16，含**已完成**任务）：`taskId`、`title`、`status`（`cleaned`/`partially-cleaned`/`preserved`/`failed`）、`scope`、`targetBranch`、`requestedAt`/`cleanedAt`、`counts`、`preservedReasons[]`（`subtaskId`/`code`/`message`）、`checks[]`（逐单元 outcome、是否删除 worktree/分支、原因码、错误码）、`evidenceRefs[]`（`preservedRefs` + artifacts 引用）、`needsAttention` |
 | `notifications[]` | 待处理关键事件通知（≤20）：`id`、`dedupeKey`、`type`、`kind`、`count`、`detail`、`attemptAvailable` |
 | `gaps[]` | 记录缺口（见下表）；不猜测补齐、不静默丢弃 |
-| `summary` | 各列表计数，含 `omittedTaskCount` / `omittedNotifications` |
+| `summary` | 各列表计数，含 `omittedTaskCount` / `omittedNotifications` / `cleanups` / `cleanupAttention` |
 
 **不包含**：完整对话、工具日志、报告正文（findings/evidence）、任务描述正文、知识正文。单任务详情仍通过既有查询接口按需展开（`getTask` / `GET /task?taskId=` 返回描述、报告、审查与尝试细节）。
 
@@ -982,7 +1065,7 @@ config.knowledge = {
 
 ### 通知规则
 
-- **关键事件才生成通知记录**：`type` 为 `decision`（需要用户决策：`clarification-required`、`review-blocked`、`question-asked`）、`failure`（执行/实施准入/补充投递/集成合并或验证失败，`kind`=错误码，如 `execution-not-completed`、`worktree-create-failed`、`followup-delivery-failed`、`integration-conflict`、`integration-verification-failed`）、`delivery`（`report-recorded`、`review-passed`、`result-accepted`、`integration-completed`）、`stop`（停止结果：`kind` 为 `stopped` / `stop_failed`，`stopping` 不产生通知；停止后迟到到达的失败事实不发通知）。
+- **关键事件才生成通知记录**：`type` 为 `decision`（需要用户决策：`clarification-required`、`review-blocked`、`question-asked`、环境清理保留/部分完成 `cleanup-preserved` / `cleanup-partial`）、`failure`（执行/实施准入/补充投递/集成合并或验证/环境清理失败，`kind`=错误码，如 `execution-not-completed`、`worktree-create-failed`、`followup-delivery-failed`、`integration-conflict`、`integration-verification-failed`、`cleanup-failed`）、`delivery`（`report-recorded`、`review-passed`、`result-accepted`、`integration-completed`、`cleanup-completed`）、`stop`（停止结果：`kind` 为 `stopped` / `stop_failed`，`stopping` 不产生通知；停止后迟到到达的失败事实不发通知）。
 - **普通进度只落记录**：`dispatching`、`analysis_running`、`question_pending`（提问本身产生 `decision` 通知，但普通回合不产生）、`review_pending/review_running`、`implementing`、`accepted`、`integrating` 不产生通知，也不唤醒中枢。
 - **去重键** `taskId:type`：同一任务同一事件类型在合并窗口（默认 **15 分钟**，`notificationMergeWindowMs` 可配置）内合并为一条，计数累加并保留最新 `kind`/`detail`/`lastAt`；超出窗口新建记录。重复/高频事件不会逐条唤醒中枢模型。
 - 通知持久化在 `state.notifications`，重启后仍可 `listNotifications()` / `GET /notifications` 读取（默认 `pending`）。
@@ -1003,9 +1086,10 @@ node --test "tests/*.test.mjs"
 
 - 只依赖 Node 内置测试运行器（在 Node v24.22.1 上通过），无任何第三方依赖，无需 `pnpm install`。
 - 测试使用临时目录与 fake 网关/Host/git/用户动作来源/验证端口，不接触真实 profile、会话存储或工作区之外的数据。
-- `worktree.test.mjs` 在**临时 git 仓库**上验证真实 `git worktree add` / 复用 / 脏文件识别 / `summarizeChanges` 实际差异读取；`integration-git.test.mjs` 在同一类临时仓库上验证真实 `merge`（成功合入、冲突检测与本次合并撤销、目标分支/提交绑定、脏目标拒绝）；环境没有 git 时这些文件整体 skip。**不会操作本仓库或其他真实 worktree。**
+- `worktree.test.mjs` 在**临时 git 仓库**上验证真实 `git worktree add` / 复用 / 脏文件识别 / `summarizeChanges` 实际差异读取；`integration-git.test.mjs` 在同一类临时仓库上验证真实 `merge`（成功合入、冲突检测与本次合并撤销、目标分支/提交绑定、脏目标拒绝）；`cleanup-git.test.mjs` 在同一类临时仓库上验证真实清理端口（`inspectWorktree` 干净/已合并/未合并/缺目标分支、删除已合并干净 worktree、拒绝删脏 worktree/未注册路径、只删已合并 `central-agent/` 本地分支、拒绝目标分支/非任务分支/未合并分支、重复删除幂等）；环境没有 git 时这些文件整体 skip。**不会操作本仓库或其他真实 worktree。**
 - 覆盖接缝：`CentralAgentService`（提交/补充/回报/审查/验收/批准/进入实施/实施审查与返工/验收/集成/停止/核实/恢复/恢复包/通知/投递恢复/跨工作区总任务与统一方案/知识维护）、批准校验纯函数、统一方案汇总纯函数、集成串行队列、HTTP 路由映射、`HostSessionGateway` 端口映射（含取消/状态/队列移除/后台与子会话核查、`turn/end`/`user/message` 回报、`inspectDelivery` 会话日志核查）、真实 git worktree/merge 端口、知识写入端口与索引一致性纯函数、插件包形态。
 - `integration.test.mjs` 覆盖票 15：验收与集成批准分离、可信用户动作、串行合并与合并后验证、冲突/验证失败证据、端口缺失 fail closed、幂等与重试、越界动作拒绝、批准过期、HTTP 路由与恢复包待决策项。
+- `cleanup.test.mjs` 覆盖票 16：条件全满足才删除（先检查后删除的端口调用顺序）、任务未完成/验证未通过/脏 worktree/未合并提交/缺证据/缺端口时保留且不删除、artifacts 端口与 `preservedRefs` 两条证据路径、目标分支/原工作区/其他任务环境拒绝、删除失败如实报告部分完成、跨工作区逐子任务清理与 `partially-cleaned` 可重试、幂等 `already-cleaned`、无 worktree 的 `not-applicable`、任务视图/侧栏/恢复包/通知/HTTP 路由、集成完成后自动清理（注入 artifacts 端口）与未注入时跳过；`cleanup-git.test.mjs` 覆盖真实 git 清理端口。
 - 崩溃/重启模拟：`delivery-recovery.test.mjs` 让宿主 `prompt` 悬挂制造「已 saved、正文已在 outbox、宿主未返回」的真实持久状态，然后用**同一数据目录重建服务实例**模拟重启；用可控的 `inspectDelivery` 证据表达「宿主收到/未收到/已回执/无法核查」。不伪造内部状态。
 - `recovery.test.mjs` 覆盖票 11：恢复包内容与字段、重启后恢复、缺口/孤儿记录与存储版本显式报错、通知分级（含提问与补充投递失败）与窗口去重、恢复后续作（批准/开始实施/澄清补充/补充要求/回答问题）与原尝试绑定、恢复/通知路由、旧 `state.json` 兼容。
 - `retrospective.test.mjs` 覆盖票 22：审查通过/验收后的复盘登记与独立只读会话派发、三段式草稿与内容哈希、幂等与迟到结果、单并发、开关关闭、失败可查且不改变业务结果、政策缺失/读取异常降级、确认只追加任务记录（Vault/工作区/数据目录快照不变）、确认边界与路由。
@@ -1013,6 +1097,17 @@ node --test "tests/*.test.mjs"
 - `cross-workspace-execution.test.mjs` 覆盖票 20：统一批准后逐子任务确认基线/创建独立 worktree 与分支/切换 `workspace-write` 实施会话（fake git + 真实临时 git 仓库各一组）、范围外工作区/追加子任务/扩大范围 403 与未批准/方案不完整 409、脏基线逐工作区确认与取消、每个子任务独立只读审查与一轮自动返工、全部审查通过后用 `verification` 端口汇总联调证据并进入 `reviewed`、缺联调证据不得验收、验收绑定各子任务尝试/审查轮次、部分子任务实施失败进入 `needs_attention` 并展示成功/失败范围且不回滚、集成独立批准 + 按目标串行合并 + 每个子任务合并后重新验证、集成部分失败保留证据不宣称完成、总任务视图/侧栏/恢复包查询。
 - `knowledge-writer.test.mjs` / `index-consistency.test.mjs` 覆盖票 23 的端口与校验纯函数：路径限制在维护根内、无删除/建目录 API、原子写入、索引条目与双链解析（临时约定）、结构化问题码。
 - `knowledge-maintenance.test.mjs` 覆盖票 23 主链路：只读操作零写入、政策前置拒绝、成功应用与差异回传、并发编辑冲突与重试、越界/缺失目标拒绝、形状校验、一致性失败回滚、写入失败回滚、通知分级。`knowledge-maintenance-config.test.mjs` 覆盖“只读源不授予写权限”的注入配置；`knowledge-maintenance-routes.test.mjs` 覆盖 HTTP 映射。
+
+## 票 16 验收项对应
+
+| 验收项 | 落点 | 测试 |
+| --- | --- | --- |
+| 只有集成验证成功、无未提交或未合并改动、必要证据与产物已保存到不随环境清理消失的位置，才执行清理 | `taskCleanupGate`（任务 `completed` + 集成/逐子任务验证 passed）；`evaluateInspectedUnit`（`dirty`/`merged`/`unmergedCommits`）；`#checkEvidence`（`preservedRefs` 或 artifacts 端口 `preserved:true`，端口失败/缺失按未保留）；删除顺序 `inspectWorktree → removeWorktree → deleteMergedBranch` | `cleanup.test.mjs`、`cleanup-git.test.mjs` |
+| 条件不满足时保留任务环境，并明确报告缺失条件 | 任一条件不满足：不调用删除端口、`task.cleanup.status='preserved'`、`preservedReasons[]` 含稳定原因码与检查依据（改动清单/未合并提交/端口状态）、产生 `decision/cleanup-preserved` 通知 | `cleanup.test.mjs` |
+| 不删除原工作区、不删除远程分支、不清理用户未授权的其他分支 | 路径只来自任务记录；拒绝 `worktree-path-unsafe`（原工作区/仓库根）、`worktree-not-owned`/`branch-not-owned`（其他任务）、`branch-is-target`（目标分支）、`branch-not-task-branch`（非 `central-agent/` 分支）；清理端口只有本地 `worktree remove` / `branch -d`，无 push/远程分支操作 | `cleanup.test.mjs`、`cleanup-git.test.mjs` |
+| 清理后仍可追溯任务、证据引用与集成记录 | `task.cleanup`（时间、范围、逐单元结果、保留原因、`evidence.preservedRefs`/artifact 引用）、`history/environment-cleanup`、任务视图 `cleanup`、侧栏 `cleanupStatus`、恢复包 `capabilities.cleanup=true` + `cleanups[]`、通知记录；清理不改任务 `completed`/`integration`/`acceptance` 事实 | `cleanup.test.mjs`、`recovery.test.mjs` |
+| 跨工作区逐子任务清理；部分不满足时保留该子任务环境、其余可清理但总任务 `partially-cleaned` | `collectCleanupUnits` 逐子任务 + `summarizeCleanupStatus` 聚合；单子任务脏/未合并只保留该单元，其他单元照常删除；再次显式清理可补齐 | `cleanup.test.mjs` |
+| 删除失败如实报告部分完成，不宣称成功 | `removeWorktree` 失败 → 单元 `failed` 且不删分支；分支删除失败 → `partial`（`removedWorktree=true, deletedBranch=false`）；`failed`/`partially-cleaned` 通知与 `error.code` 如实记录 | `cleanup.test.mjs` |
 
 ## 票 23 验收项对应
 
@@ -1192,12 +1287,16 @@ node --test "tests/*.test.mjs"
 - **真实用户动作注册表**：`userActionResolver` 端口已定义并 fail closed，但**真实 DSH 侧尚未接入**。未注入时方案批准与集成批准一律 403；接入后应把宿主记录的按钮/菜单动作 ID 绑定到 `{ taskId, kind: 'plan-approval' }` 或 `{ taskId, kind: 'integration-approval' }`。
 - **集成验证通道与端口**：集成合并/验证端口必须由宿主注入（`integrationVerification`，测试用 fake）。真实 DSH 侧没有可用的验证命令执行/输出捕获通道，缺省 null 时集成批准 fail closed（500 `integration-ports-missing`），**不会先合并再无法验证**。本包不声称「真实宿主上已完成合并后验证」。
 - **集成队列非持久化**：同一目标串行是**进程内**保证；进程重启后 `integrating` 任务不会自动续跑或对账（属票 18），不自动重试、不自动回滚已合入任务。
-- **真实 git 合并前置条件**：要求目标分支已在仓库中检出、目标工作区干净、目标提交与批准绑定一致（否则 409 `integration-target-not-checked-out` / `integration-target-moved` / `integration-target-dirty`）；不自动 stash、不自动切分支、不创建集成专用 worktree（属票 16/18 讨论）。冲突时真实端口在记录冲突文件后撤销**本次**合并，保留已完成合并与来源/远程分支。
+- **真实 git 合并前置条件**：要求目标分支已在仓库中检出、目标工作区干净、目标提交与批准绑定一致（否则 409 `integration-target-not-checked-out` / `integration-target-moved` / `integration-target-dirty`）；不自动 stash、不自动切分支、不创建集成专用 worktree。冲突时真实端口在记录冲突文件后撤销**本次**合并，保留已完成合并与来源/远程分支。
 - **不自动推送/部署**：集成只做本地合并 + 合并后验证；push、部署、删除远程分支不在批准范围，也没有对应端口。
 - **审查验证命令通道**：契约 §8 允许审查运行已批准验证；本实现只依赖只读 sandbox 与提示词允许只读验证，**没有受限命令执行/输出捕获通道**，因此测试结果只能来自执行者自报的引用，并明确列入未验证项；不声称「审查已独立复跑测试」。
 - **返工范围校验**：自动返工只保证「同一 worktree、同一批准、同一原实施会话 + 提示词限制」；协调层不解析 diff 逐文件比对批准范围（无法可靠判定语义范围）。审查只能通过结构化 `scopeExpansion` 声明需要扩权；若审查未声明而实际改动越界，属未验证/后续票据（15/18）职责。
 - **审查结论解析**：只接受结构化 JSON；未输出/格式错误 → `needs_attention`，不推断结论。没有审查超时、重试或自动重派（属票 13/18 的恢复范围）。
-- **清理（16）、实施恢复（18）**：均未实现。停止（13）、跨工作区**分析**/统一方案（19）与跨工作区**实施/独立审查/联调/验收/串行集成**（20）已实现；worktree 失败后的 git 残留需要票 18 的核查与人工决定；本包只保证不写假状态。
+- **环境清理（16）已实现，但有明确降级**：
+  - **自动清理默认不可用**：真实宿主没有 `artifacts` 产物保存校验端口时，集成完成后的自动清理会跳过；必须显式调用清理并声明 `preservedRefs`（调用方对“证据已保存到清理之外”的声明，本包不验证引用内容）。本包不定义产物归档格式/位置。
+  - **不做崩溃对账与失败重试**（属票 18）：删除中途崩溃不会自动补删/核对；`preserved` / `partially-cleaned` / `failed` 只提供再次显式清理的入口，不自动重试、不自动修改 worktree，也不清理未注册的残留目录（不执行目录级 `rm`、不主动 `git worktree prune`）。
+  - 清理只删任务记录中的本地 worktree 与 `central-agent/` 已合并分支；不 push、不删除远程分支、不碰原工作区与其他任务环境；没有客户端清理按钮/面板。
+- **实施恢复（18）**：未实现。停止（13）、跨工作区**分析**/统一方案（19）与跨工作区**实施/独立审查/联调/验收/串行集成**（20）、环境安全清理（16）已实现；worktree 失败后的 git 残留与崩溃中窗口需要票 18 的核查与人工决定；本包只保证不写假状态。
 - **跨工作区执行的降级（票 20）**：
   - **失败子任务重试/补派未实现**：任一子任务实施/审查/合并失败或联调证据缺失时总任务停在 `needs_attention` / `integration_failed`，没有「只重跑失败子任务」的入口；用户需要按后续票（18/重试契约）决定，不能在本票内声称可自动恢复。再次调用 `startImplementation` 对已进入执行的任务返回 409 `already-implementing`（不重建 worktree）。
   - **崩溃后的在途跨工作区执行不对账**：进程重启后 `implementing` / `integrating` 的跨工作区任务不会自动续跑或重新验证；恢复包只列事实（属票 18）。
@@ -1227,7 +1326,7 @@ node --test "tests/*.test.mjs"
 9. **状态命名**：契约 §2 使用 `planning/approved/implementing`；本实现分析切片自带 `analysis_running/question_pending/review_pending/...`，实施准入从 `reviewed` 分叉出 `approved/implementing`，实施审查复用 `review_pending/review_running/reviewed/needs_attention`。两套命名需在后续票统一，当前映射见上文状态图。
 10. **批准来源接入**：契约 §3 要求「批准只来自宿主记录的用户动作」。本实现在端口层 fail closed，但宿主真实动作注册表与 HTTP 层鉴权未接；这是**进入可用前必须解决**的接入项。
 11. **`readOnlyEnforced` 字段复用**：实施会话用同一网关返回字段确认 sandbox 模式生效（值为「请求模式是否已确认」），字段名沿用 `readOnlyEnforced`，语义已超出「只读」。后续可重命名为 `sandboxEnforced`。
-12. **worktree 生命周期**：只做创建/复用与记录，不含清理（票 16）、基线产物保留、失败残留核查（票 18）。`worktreeRoot` 默认落在中枢数据目录，不写被分析仓库。
+12. **worktree 生命周期**：创建/复用与记录、满足条件后的清理（票 16）已实现；基线产物保留、失败残留核查与崩溃对账（票 18）未实现。清理只在集成验证成功且全部安全条件满足时删除任务记录中的 worktree 与已合并本地任务分支，不做目录级 `rm`、不主动 `prune`。`worktreeRoot` 默认落在中枢数据目录，不写被分析仓库。
 13. **实施会话 prompt**：只传递任务描述、批准范围、计划版本与证据引用，不含分析完整转录；票 14 起要求输出结构化实施报告，返工使用独立的返工提示词。提示词格式仍可能随客户端/审查票调整。
 14. **报告格式**：当前 JSON 契约（含 `followup-ack` / `question` / `implementation` / `review.scopeExpansion`）由本实现定义，客户端适配未做，可能随 UI 票调整。
 15. **事件关联**：`turn/end` 依赖 `user/message.source.rpcId` + turn 号关联；实施返工与原实施尝试**共用同一会话 ID**，因此 sessionId → attempt 的归属按「当前运行中的尝试」解析，迟到的旧请求回报只进历史。真实宿主的 `rpcId`/turn 语义与本适配器假设一致与否未在运行环境验证。
@@ -1262,3 +1361,4 @@ node --test "tests/*.test.mjs"
 44. **维护与复盘的关系**：契约要求复盘确认不构成 Wiki 维护许可，本实现保持该边界——维护是独立显式请求，可以引用复盘/报告作为 `basis`，但复盘确认本身不触发 `requestKnowledgeMaintenance`。若后续要求「确认后一键维护」，需要新的用户动作与批准语义。
 45. **维护通知分级**：复用票 11 的四种 `type`；本实现把成功映射为 `delivery`、冲突/一致性不通过映射为 `decision`、写入/校验失败与政策不可读映射为 `failure`。执行契约未规定知识维护事件的分级，需产品确认。
 46. **维护记录上限与清理**：`state.knowledgeMaintenance` 是追加表，当前没有条数上限/归档策略（不同于 `history` 的 500 条上限）；每个记录只含摘要与哈希，不含文章正文。长期运行需要清理策略（后续票）。
+47. **清理证据端口契约**：执行契约 §7 要求「必要产物已保存到 worktree 之外」才清理，但未规定产物归档位置/格式。本实现要求注入 `artifacts` 端口（`verify(request) → {preserved, refs[]}`）或调用方显式 `preservedRefs` 声明；两者都只是“已保存”的证据口径，不验证引用内容真实存在，也未对接真实报告/产物存储。自动清理只在注入 `artifacts` 端口时尝试（避免无证据自动删除）。真实宿主接入时需要定义产物归档目录与校验方式，否则只能依赖显式声明。

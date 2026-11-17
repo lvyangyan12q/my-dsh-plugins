@@ -270,6 +270,7 @@ export function createHarness(
     knowledge = null,
     knowledgeWriter = null,
     knowledgeMaintenanceChecker = null,
+    artifacts = null,
   } = {},
 ) {
   const workspace = mkdtempSync(join(tmpdir(), `ca-${workspaceName}-`))
@@ -294,6 +295,7 @@ export function createHarness(
     knowledge,
     knowledgeWriter,
     knowledgeMaintenanceChecker,
+    artifacts,
   }
   const service = new CentralAgentService(deps)
   return {

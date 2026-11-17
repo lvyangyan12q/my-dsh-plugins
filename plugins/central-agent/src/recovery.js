@@ -52,6 +52,7 @@ const FAILED_ATTEMPT_STATUSES = new Set(['failed', 'read_only_violation', 'stop_
 const DEFAULT_MAX_TASKS = 50
 const DEFAULT_MAX_NOTIFICATIONS = 20
 const DEFAULT_MAX_RECENT_FAILURES = 5
+const DEFAULT_MAX_CLEANUPS = 50
 const MAX_RESULT_SUMMARY = 280
 const MAX_TITLE = 120
 const MAX_MESSAGE = 240
@@ -195,6 +196,8 @@ function taskIndexView(state, task, gaps) {
     activeApprovalId: task.activeApprovalId ?? null,
     currentAttempt,
     worktree,
+    // 票 16：环境清理状态（已完成任务仍保留该字段，便于查询）。
+    cleanup: cleanupIndexView(state, task),
     stop,
     latestResult: latestResultView(state, task),
     attentionCode: task.attention?.code ?? null,
@@ -515,6 +518,49 @@ function crossWorkspaceIndexView(state, task) {
 }
 
 /**
+ * 任务环境清理索引（票 16）：状态、范围、时间、逐单元计数、保留原因与证据引用。
+ * 已完成任务也会出现在恢复包顶层 `cleanups` 里，便于换会话后确认环境是否已清理、
+ * 哪些环境因条件不满足被保留。只读事实，不含路径之外的执行日志。
+ * @param {object} state
+ * @param {object} task
+ */
+function cleanupIndexView(state, task) {
+  const fact = task?.cleanup ?? null
+  if (!fact || typeof fact !== 'object') return null
+  const preservedReasons = (fact.preservedReasons ?? []).map((item) => ({
+    subtaskId: item.subtaskId ?? null,
+    code: item.code ?? null,
+    message: truncate(item.message, MAX_MESSAGE),
+  }))
+  const evidenceRefs = [
+    ...(Array.isArray(fact.evidence?.preservedRefs) ? fact.evidence.preservedRefs : []),
+    ...(Array.isArray(fact.evidence?.artifacts) ? fact.evidence.artifacts.flatMap((entry) => entry?.refs ?? []) : []),
+  ].filter((item) => typeof item === 'string' && item.trim() !== '')
+  return {
+    taskId: task.id,
+    title: truncate(task.title, MAX_TITLE),
+    status: fact.status ?? null,
+    scope: fact.scope ?? null,
+    targetBranch: fact.targetBranch ?? null,
+    requestedAt: fact.requestedAt ?? null,
+    cleanedAt: fact.cleanedAt ?? null,
+    counts: fact.counts ? { ...fact.counts } : null,
+    preservedReasons,
+    // 保留原因对应的检查依据：只给编码/摘要与分支/提交清单，不含文件正文。
+    checks: (fact.units ?? []).map((unit) => ({
+      subtaskId: unit.subtaskId ?? null,
+      outcome: unit.outcome ?? null,
+      removedWorktree: unit.removedWorktree === true,
+      deletedBranch: unit.deletedBranch === true,
+      reasonCodes: (unit.reasons ?? []).map((reason) => reason.code).filter(Boolean),
+      errorCode: unit.error?.code ?? null,
+    })),
+    evidenceRefs,
+    needsAttention: fact.status !== 'cleaned',
+  }
+}
+
+/**
  * 生成恢复包。纯函数：不写存储、不调用会话网关、不读聊天记录。
  * @param {object} state `task-store` 快照（tasks/attempts/reports/reviews/approvals/notifications）
  * @param {{ now: string, maxTasks?: number, maxNotifications?: number, maxRecentFailures?: number }} options
@@ -573,16 +619,23 @@ export function buildRecoveryPackage(state, options = {}) {
 
   const recentFailures = collectRecentFailures(state, tasks, maxRecentFailures)
   const recentStops = collectRecentStops(tasks)
+  // 票 16：环境清理状态（含已完成任务）。按最近清理时间倒序，保留原因与证据引用可查。
+  const cleanups = tasks
+    .map((task) => cleanupIndexView(state, task))
+    .filter(Boolean)
+    .sort((a, b) => String(b.cleanedAt ?? b.requestedAt ?? '').localeCompare(String(a.cleanedAt ?? a.requestedAt ?? '')))
+  const visibleCleanups = cleanups.slice(0, DEFAULT_MAX_CLEANUPS)
 
   return {
     kind: 'hub-recovery',
     version: RECOVERY_VERSION,
     generatedAt: now,
     capabilities: {
-      // 票 13 已实现停止请求、核实与恢复；票 20 已实现跨工作区实施/联调/验收/串行集成；
-      // 崩溃对账与知识上下文仍未实现。
+      // 票 13 已实现停止请求、核实与恢复；票 16 已实现满足条件后的环境安全清理；
+      // 票 20 已实现跨工作区实施/联调/验收/串行集成；崩溃对账与知识上下文仍未实现。
       stop: true,
       crossWorkspaceExecution: true,
+      cleanup: true,
       crashReconciliation: false,
       knowledgeContext: false,
     },
@@ -594,6 +647,7 @@ export function buildRecoveryPackage(state, options = {}) {
     undeliveredResults,
     recentFailures,
     recentStops,
+    cleanups: visibleCleanups,
     notifications,
     gaps,
     summary: {
@@ -602,6 +656,8 @@ export function buildRecoveryPackage(state, options = {}) {
       activeApprovals: approvals.filter((item) => item.status === 'active').length,
       undeliveredResults: undeliveredResults.length,
       recentFailures: recentFailures.length,
+      cleanups: cleanups.length,
+      cleanupAttention: cleanups.filter((item) => item.needsAttention).length,
       pendingNotifications: notifications.length,
       pendingNotificationsTotal: allPendingNotifications.length,
       omittedNotifications: allPendingNotifications.length - notifications.length,

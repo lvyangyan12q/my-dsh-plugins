@@ -12,9 +12,10 @@
  * 「按 Wiki 索引提供最小背景包」、「审查通过/验收后的独立复盘草稿 + 用户确认只写任务记录」、
  * 「停止任务 → 禁止新派发 → 取消/处置残留 → 三态核实 → 显式恢复」、「用户验收 → 单独批准集成
  * → 按目标串行合并 → 合并后重新验证 → 完成」、「跨工作区分析 → 统一方案 → 统一批准 → 逐子任务
- * 独立 worktree 实施/审查 → 联调证据 → 验收 → 串行集成」与「明确维护请求后的受控知识维护
- * （政策前置、范围受限、并发检测、一致性校验与回滚）」十二个切片。
- * 清理（16）、崩溃对账（18）与知识复用验证（24）属后续票据，未实现。
+ * 独立 worktree 实施/审查 → 联调证据 → 验收 → 串行集成」、「明确维护请求后的受控知识维护
+ * （政策前置、范围受限、并发检测、一致性校验与回滚）」与「集成验证成功且安全条件全部满足后
+ * 清理任务 worktree 与已合并本地任务分支」十三个切片。
+ * 崩溃对账（18）与知识复用验证（24）属后续票据，未实现。
  */
 import { join } from 'node:path'
 import { createTaskStore } from './task-store.js'
@@ -41,6 +42,16 @@ export { createTaskStore }
 export { registerRoutes }
 export { createGitWorktreePort }
 export { IntegrationCoordinator } from './integration-service.js'
+export { CleanupCoordinator, hasCleanupPorts } from './cleanup-service.js'
+export {
+  CLEANUP_OUTCOME,
+  CLEANUP_REASON,
+  CLEANUP_STATUS,
+  cleanupView,
+  collectCleanupUnits,
+  normalizePreservedRefs,
+  taskCleanupGate,
+} from './cleanup-checks.js'
 export { createSerialQueue, integrationTargetKey } from './integration-queue.js'
 export { createFileKnowledgeSource }
 export { createFileKnowledgeWriter, contentHash, WRITER_CODES } from './knowledge-writer.js'
@@ -164,6 +175,9 @@ export function createService(config = {}) {
     // 集成合并后的验证端口：宿主/测试注入；缺省时集成批准 fail closed（500 integration-ports-missing）。
     integrationVerification: deps.integrationVerification ?? config.integrationVerification ?? null,
     integrationQueue: deps.integrationQueue ?? config.integrationQueue ?? null,
+    // 票 16：产物保存校验端口；缺省时显式清理必须带 preservedRefs 声明，自动清理跳过。
+    artifacts: deps.artifacts ?? config.artifacts ?? null,
+    cleanupService: deps.cleanupService ?? config.cleanupService ?? null,
     notificationMergeWindowMs: deps.notificationMergeWindowMs ?? config.notificationMergeWindowMs ?? undefined,
     knowledge: deps.knowledge ?? resolveKnowledgeConfig(config),
     knowledgeWriter: maintenance.writer,
@@ -231,6 +245,9 @@ export function createHostService(host, config = {}) {
       implementationSandboxMode: config.implementationSandboxMode ?? null,
       integrationVerification: config.integrationVerification ?? null,
       integrationQueue: config.integrationQueue ?? null,
+      // 票 16：产物保存校验端口与清理协调器（宿主/测试可注入替代实现）。
+      artifacts: config.artifacts ?? null,
+      cleanupService: config.cleanupService ?? null,
       notificationMergeWindowMs: config.notificationMergeWindowMs ?? undefined,
       knowledge: resolveKnowledgeConfig(config),
       knowledgeWriter: maintenance.writer,
