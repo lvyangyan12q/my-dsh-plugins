@@ -1,0 +1,777 @@
+/**
+ * 中枢任务协调服务（票 09 只读分析垂直切片）。
+ *
+ * 对外提供应用边界：`submit()` 接收「工作区 + 任务描述」，`getTask()/listTasks()`
+ * 提供任务视图，`onSessionTurnEnd()` 接收执行/审查会话的结束事实。
+ * 宿主会话、时钟、标识生成与存储全部通过参数注入，测试用 fake。
+ *
+ * 本票只做只读分析：不创建 worktree、不实现停止/集成/知识读取。
+ */
+import { systemClock } from './clock.js'
+import { createIdFactory } from './ids.js'
+import {
+  BadRequestError,
+  ConflictError,
+  NotFoundError,
+  ValidationError,
+} from './errors.js'
+import { inspectWorkspace, pathKey, samePath } from './workspace.js'
+import { assertActionAllowed } from './read-only-policy.js'
+import { buildAnalysisPrompt, buildReviewPrompt } from './prompts.js'
+import { parseAnalysisReport, parseReviewVerdict } from './report-parser.js'
+
+const ANALYSIS = 'analysis'
+const READ_ONLY_SANDBOX = 'read-only'
+
+const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
+
+export function taskTitle(description) {
+  const firstLine = String(description ?? '')
+    .split(/\r?\n/)[0]
+    .trim()
+  if (firstLine === '') return '未命名分析任务'
+  return firstLine.length > 60 ? `${firstLine.slice(0, 60)}…` : firstLine
+}
+
+function reviewTitle(title) {
+  const text = `审查：${String(title ?? '')}`.trim()
+  return text.length > 60 ? `${text.slice(0, 60)}…` : text
+}
+
+function collectCandidatePaths(input) {
+  const list = []
+  if (input?.workspace !== undefined && input.workspace !== null) {
+    if (typeof input.workspace !== 'string') {
+      throw new BadRequestError('workspace-invalid', 'workspace 必须是字符串路径', {
+        details: { field: 'workspace' },
+      })
+    }
+    list.push(input.workspace)
+  }
+  if (input?.workspaces !== undefined && input.workspaces !== null) {
+    if (!Array.isArray(input.workspaces)) {
+      throw new BadRequestError('workspaces-invalid', 'workspaces 必须是路径数组', {
+        details: { field: 'workspaces' },
+      })
+    }
+    list.push(...input.workspaces)
+  }
+  return list.filter((item) => typeof item === 'string' && item.trim() !== '')
+}
+
+export class CentralAgentService {
+  constructor({
+    store,
+    gateway,
+    clock = systemClock,
+    ids = createIdFactory(),
+    inspector = inspectWorkspace,
+    reviewScheduler = null,
+  } = {}) {
+    if (!store) throw new Error('CentralAgentService 需要任务存储（store）')
+    if (!gateway) throw new Error('CentralAgentService 需要会话网关（gateway）')
+    this.store = store
+    this.gateway = gateway
+    this.clock = clock
+    this.ids = ids
+    this.inspector = inspector
+    // 审查调度端口：默认派发独立只读审查会话；宿主/测试可注入替代实现。
+    this.reviewScheduler = typeof reviewScheduler === 'function' ? reviewScheduler : null
+  }
+
+  // ---------------------------------------------------------------- 用户指令
+
+  /**
+   * 提交「工作区 + 分析需求」。
+   * 结果三种：
+   * - `dispatched`：已创建只读执行会话并投递分析请求；
+   * - `clarification_required`：目标/归属歧义，已记录待澄清问题，未派发；
+   * - `attention_required`：派发过程中宿主端口失败或只读边界无法确认，未继续投递。
+   * @param {{ workspace?: string, workspaces?: string[], description?: string, title?: string, taskId?: string, intent?: string }} input
+   */
+  async submit(input = {}) {
+    const description = nonEmptyString(input.description) ? input.description.trim() : ''
+    if (description === '') {
+      throw new BadRequestError('description-required', '分析需求不能为空', { details: { field: 'description' } })
+    }
+    const intent = nonEmptyString(input.intent) ? input.intent.trim() : ANALYSIS
+    if (intent !== ANALYSIS) {
+      throw new ValidationError('implementation-not-supported', '本票只支持只读分析；实施类动作需要批准方案与任务 worktree', {
+        details: { field: 'intent', value: intent },
+      })
+    }
+
+    const state = await this.store.read()
+    let task = null
+    if (input.taskId !== undefined && input.taskId !== null) {
+      if (!nonEmptyString(input.taskId)) {
+        throw new BadRequestError('task-id-invalid', 'taskId 必须是非空字符串', { details: { field: 'taskId' } })
+      }
+      task = state.tasks[input.taskId] ?? null
+      if (!task) throw new NotFoundError('task-not-found', `未知任务：${input.taskId}`)
+    }
+
+    const candidates = collectCandidatePaths(input)
+    if (candidates.length === 0) {
+      if (task?.workspace) {
+        throw new ConflictError('task-not-clarifying', '该任务已有工作区；向已派发任务补充要求属于后续票据', {
+          details: { taskId: task.id, status: task.status },
+        })
+      }
+      return this.#clarify({ task, description, title: input.title, intent, reason: 'workspace-required', message: '请指定要分析的工作区（绝对路径）' })
+    }
+
+    const inspected = candidates.map((candidate) => this.inspector(candidate))
+    const unique = []
+    const seen = new Set()
+    for (const item of inspected) {
+      const key = pathKey(item.canonical)
+      if (seen.has(key)) continue
+      seen.add(key)
+      unique.push(item)
+    }
+    if (unique.length > 1) {
+      return this.#clarify({
+        task,
+        description,
+        title: input.title,
+        intent,
+        reason: 'multiple-workspaces',
+        message: '请求包含多个候选工作区，请确认要分析哪一个',
+        candidates: unique.map((item) => item.canonical),
+      })
+    }
+
+    const target = unique[0]
+    if (task?.workspace && !samePath(task.workspace.path, target.canonical)) {
+      // 任务归属歧义：请求把已有任务指向了另一个工作区，不自行改写归属。
+      return this.#clarify({
+        task,
+        description,
+        title: input.title,
+        intent,
+        reason: 'task-workspace-mismatch',
+        message: `任务 ${task.id} 属于工作区 ${task.workspace.path}，但本次请求指向 ${target.canonical}；请确认归属后再派发`,
+        candidates: [task.workspace.path, target.canonical],
+        keepStatus: true,
+      })
+    }
+    if (task && task.status !== 'clarification_required') {
+      throw new ConflictError('task-not-clarifying', '该任务不在待澄清状态；向已派发任务补充要求属于后续票据', {
+        details: { taskId: task.id, status: task.status },
+      })
+    }
+
+    return this.#dispatch({ task, description, title: input.title, intent, target })
+  }
+
+  /** 查询单个任务视图；不存在返回 null。 */
+  async getTask(taskId) {
+    if (!nonEmptyString(taskId)) return null
+    const state = await this.store.read()
+    return this.#taskView(state, taskId)
+  }
+
+  /** 任务侧栏列表：按更新时间倒序的摘要。 */
+  async listTasks() {
+    const state = await this.store.read()
+    return Object.values(state.tasks)
+      .map((task) => this.#summaryView(task))
+      .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
+  }
+
+  /**
+   * 用户验收：只有独立只读审查通过的分析任务可以验收；纯分析任务验收即完成。
+   * 验收不包含集成许可、推送或部署（本票不涉及）。
+   * @param {string} taskId
+   * @param {{ by?: string, note?: string }} [options]
+   */
+  async acceptResult(taskId, { by = 'user', note = null } = {}) {
+    if (!nonEmptyString(taskId)) {
+      throw new BadRequestError('task-id-required', '验收需要 taskId', { details: { field: 'taskId' } })
+    }
+    const state = await this.store.read()
+    const task = state.tasks[taskId]
+    if (!task) throw new NotFoundError('task-not-found', `未知任务：${taskId}`)
+    if (task.status !== 'reviewed') {
+      throw new ConflictError('task-not-reviewable', '只有独立审查通过的任务可以验收', {
+        details: { taskId, status: task.status },
+      })
+    }
+    const at = this.clock.now()
+    await this.store.mutate((current) => {
+      const target = current.tasks[taskId]
+      target.status = 'completed'
+      target.completedAt = at
+      target.decision = {
+        kind: 'accepted',
+        by: nonEmptyString(by) ? by.trim() : 'user',
+        note: typeof note === 'string' && note.trim() !== '' ? note.trim().slice(0, 1000) : null,
+        at,
+      }
+      target.updatedAt = at
+    })
+    const next = await this.store.read()
+    return this.#taskView(next, taskId)
+  }
+
+  /** 校验某个执行尝试上的动作是否被允许（只读尝试拒绝实施类动作）。 */
+  async assertAction(target, action) {
+    const state = await this.store.read()
+    const attempt =
+      (target ? state.attempts[target] : null) ??
+      Object.values(state.attempts).find((item) => item.sessionId === target) ??
+      null
+    if (!attempt) throw new NotFoundError('attempt-not-found', `未知执行尝试：${String(target)}`)
+    return assertActionAllowed(attempt, action)
+  }
+
+  // ---------------------------------------------------------------- 会话回报
+
+  /**
+   * 接收执行/审查会话的回合结束事实。
+   * 只处理当前 `running` 尝试，且 requestId 必须匹配：重复/迟到回报不改状态。
+   * @param {string} sessionId 宿主实际返回的会话 ID
+   * @param {{ requestId?: string, reason?: { kind?: string }, finalText?: string }} payload
+   */
+  async onSessionTurnEnd(sessionId, payload = {}) {
+    if (!nonEmptyString(sessionId)) {
+      throw new BadRequestError('session-required', 'onSessionTurnEnd 需要会话 ID', { details: { field: 'sessionId' } })
+    }
+    const state = await this.store.read()
+    const attempt = Object.values(state.attempts).find((item) => item.sessionId === sessionId) ?? null
+    if (!attempt) return { outcome: 'ignored', reason: 'unknown-session' }
+    if (nonEmptyString(payload.requestId) && attempt.requestId && payload.requestId !== attempt.requestId) {
+      return { outcome: 'ignored', reason: 'request-mismatch' }
+    }
+    // 原子认领 running 尝试：并发/重复的回合结束事实只有第一个能进入处理。
+    const claimed = await this.store.mutate((current) => {
+      const target = current.attempts[attempt.id]
+      if (!target || target.status !== 'running') return false
+      target.status = 'processing'
+      return true
+    })
+    if (!claimed) return { outcome: 'ignored', reason: 'attempt-not-running' }
+
+    try {
+      const reason = payload.reason?.kind ?? 'unknown'
+      if (reason !== 'completed') {
+        return await this.#attention(attempt.taskId, attempt.id, {
+          code: 'execution-not-completed',
+          message: `执行会话未正常结束（${reason}）；不自动重试，等待用户决定`,
+          attemptStatus: 'failed',
+        })
+      }
+      const finalText = typeof payload.finalText === 'string' ? payload.finalText : ''
+      if (attempt.kind === 'analysis') return await this.#completeAnalysis(attempt, finalText)
+      if (attempt.kind === 'review') return await this.#completeReview(attempt, finalText)
+      return { outcome: 'ignored', reason: 'unknown-attempt-kind' }
+    } catch (error) {
+      return this.#attention(attempt.taskId, attempt.id, {
+        code: 'report-processing-failed',
+        message: `处理回合结束事实失败：${String(error?.message ?? error)}`,
+        attemptStatus: 'failed',
+      })
+    }
+  }
+
+  // ---------------------------------------------------------------- 内部
+
+  async #completeAnalysis(attempt, finalText) {
+    const parsed = parseAnalysisReport(finalText)
+    if (!parsed.ok) {
+      return this.#attention(attempt.taskId, attempt.id, {
+        code: parsed.code,
+        message: parsed.message,
+        attemptStatus: parsed.code === 'read-only-violation' ? 'read_only_violation' : 'failed',
+      })
+    }
+
+    const reportId = this.ids.report()
+    const recordedAt = this.clock.now()
+    await this.store.mutate((state) => {
+      const current = state.attempts[attempt.id]
+      current.status = 'reported'
+      current.endedAt = recordedAt
+      state.reports[reportId] = {
+        id: reportId,
+        taskId: attempt.taskId,
+        attemptId: attempt.id,
+        kind: 'analysis',
+        summary: parsed.report.summary,
+        findings: parsed.report.findings,
+        evidence: parsed.report.evidence,
+        createdAt: recordedAt,
+      }
+      const task = state.tasks[attempt.taskId]
+      task.reportIds.push(reportId)
+      task.status = 'review_pending'
+      task.updatedAt = recordedAt
+    })
+
+    const reviewRequest = { taskId: attempt.taskId, analysisAttemptId: attempt.id, reportId }
+    if (this.reviewScheduler) return this.reviewScheduler(reviewRequest)
+    return this.#dispatchReview(reviewRequest)
+  }
+
+  async #dispatchReview({ taskId, analysisAttemptId }) {
+    const stateBefore = await this.store.read()
+    const task = stateBefore.tasks[taskId]
+    const report = [...task.reportIds].map((id) => stateBefore.reports[id]).filter(Boolean).at(-1) ?? null
+    const startedAt = this.clock.now()
+    const reviewAttemptId = this.ids.attempt()
+    const requestedSessionId = this.ids.session()
+    const requestId = `${taskId}:review:1`
+
+    await this.store.mutate((state) => {
+      const current = state.tasks[taskId]
+      current.status = 'review_running'
+      current.currentAttemptId = reviewAttemptId
+      current.attemptIds.push(reviewAttemptId)
+      current.updatedAt = startedAt
+      state.attempts[reviewAttemptId] = {
+        id: reviewAttemptId,
+        taskId,
+        kind: 'review',
+        parentAttemptId: analysisAttemptId,
+        status: 'dispatching',
+        requestedSessionId,
+        sessionId: null,
+        workspaceId: null,
+        sandboxMode: READ_ONLY_SANDBOX,
+        readOnlyEnforced: null,
+        requestId,
+        cwd: current.workspace?.path ?? null,
+        startedAt,
+        dispatchedAt: null,
+        endedAt: null,
+        error: null,
+      }
+    })
+
+    let created
+    try {
+      created = await this.gateway.createSession({
+        cwd: task.workspace?.path,
+        sessionId: requestedSessionId,
+        title: reviewTitle(task.title),
+        sandboxMode: READ_ONLY_SANDBOX,
+      })
+    } catch (error) {
+      return this.#attention(taskId, reviewAttemptId, {
+        code: 'review-session-create-failed',
+        message: `创建独立审查会话失败：${String(error?.message ?? error)}`,
+      })
+    }
+    const actualSessionId = nonEmptyString(created?.sessionId) ? created.sessionId.trim() : ''
+    if (actualSessionId === '') {
+      return this.#attention(taskId, reviewAttemptId, {
+        code: 'session-id-missing',
+        message: '宿主未返回审查会话身份；不假定请求值已生效',
+      })
+    }
+    if (created.readOnlyEnforced !== true) {
+      await this.store.mutate((state) => {
+        const reviewAttempt = state.attempts[reviewAttemptId]
+        reviewAttempt.sessionId = actualSessionId
+        reviewAttempt.workspaceId = created.workspaceId ?? null
+        reviewAttempt.readOnlyEnforced = false
+        reviewAttempt.error = { code: 'read-only-not-enforced', message: '宿主未确认审查会话 read-only 生效' }
+      })
+      return this.#attention(taskId, reviewAttemptId, {
+        code: 'read-only-not-enforced',
+        message: '宿主未确认独立审查会话的 read-only 沙箱生效；未投递审查请求',
+      })
+    }
+    await this.store.mutate((state) => {
+      const reviewAttempt = state.attempts[reviewAttemptId]
+      reviewAttempt.sessionId = actualSessionId
+      reviewAttempt.workspaceId = created.workspaceId ?? null
+      reviewAttempt.readOnlyEnforced = true
+    })
+
+    let accepted = false
+    let promptError = null
+    try {
+      const value = await this.gateway.prompt({
+        sessionId: actualSessionId,
+        requestId,
+        mode: 'queue',
+        content: [
+          {
+            type: 'text',
+            text: buildReviewPrompt({
+              description: task.description,
+              workspace: task.workspace?.path,
+              report,
+            }),
+          },
+        ],
+      })
+      accepted = value?.accepted === true
+    } catch (error) {
+      promptError = error
+    }
+    if (!accepted) {
+      return this.#attention(taskId, reviewAttemptId, {
+        code: 'prompt-not-accepted',
+        message: `宿主未接纳审查请求：${String(promptError?.message ?? 'accepted=false')}`,
+      })
+    }
+
+    const dispatchedAt = this.clock.now()
+    const messageId = this.ids.message()
+    await this.store.mutate((state) => {
+      const reviewAttempt = state.attempts[reviewAttemptId]
+      reviewAttempt.status = 'running'
+      reviewAttempt.dispatchedAt = dispatchedAt
+      state.messages[messageId] = {
+        id: messageId,
+        taskId,
+        attemptId: reviewAttemptId,
+        direction: 'outbound',
+        kind: 'review-prompt',
+        status: 'accepted',
+        requestId,
+        sessionId: actualSessionId,
+        createdAt: dispatchedAt,
+      }
+      const current = state.tasks[taskId]
+      current.status = 'review_running'
+      current.updatedAt = dispatchedAt
+    })
+    const state = await this.store.read()
+    return { outcome: 'review_dispatched', task: this.#taskView(state, taskId) }
+  }
+
+  async #completeReview(attempt, finalText) {
+    const parsed = parseReviewVerdict(finalText)
+    if (!parsed.ok) {
+      return this.#attention(attempt.taskId, attempt.id, {
+        code: parsed.code,
+        message: parsed.message,
+      })
+    }
+    const reviewId = this.ids.review()
+    const reviewedAt = this.clock.now()
+    await this.store.mutate((state) => {
+      const reviewAttempt = state.attempts[attempt.id]
+      reviewAttempt.status = parsed.verdict.verdict
+      reviewAttempt.endedAt = reviewedAt
+      state.reviews[reviewId] = {
+        id: reviewId,
+        taskId: attempt.taskId,
+        attemptId: attempt.id,
+        sessionId: attempt.sessionId,
+        parentAttemptId: attempt.parentAttemptId ?? null,
+        verdict: parsed.verdict.verdict,
+        summary: parsed.verdict.summary,
+        blocking: parsed.verdict.blocking,
+        reviewedAt,
+      }
+      const task = state.tasks[attempt.taskId]
+      task.reviewIds.push(reviewId)
+      task.reviewVerdict = parsed.verdict.verdict
+      task.status = parsed.verdict.verdict === 'passed' ? 'reviewed' : 'review_blocked'
+      task.updatedAt = reviewedAt
+    })
+    const state = await this.store.read()
+    return { outcome: 'review_recorded', task: this.#taskView(state, attempt.taskId) }
+  }
+
+  async #clarify({ task, description, title, intent, reason, message, candidates = [], keepStatus = false }) {
+    const now = this.clock.now()
+    const taskId = task?.id ?? this.ids.task()
+    await this.store.mutate((state) => {
+      let current = state.tasks[taskId]
+      if (!current) {
+        current = {
+          id: taskId,
+          title: taskTitle(title || description),
+          description,
+          intent,
+          readOnly: true,
+          status: 'clarification_required',
+          workspace: null,
+          clarification: null,
+          attention: null,
+          decision: null,
+          currentAttemptId: null,
+          attemptIds: [],
+          reportIds: [],
+          reviewIds: [],
+          createdAt: now,
+          updatedAt: now,
+        }
+        state.tasks[taskId] = current
+      }
+      current.clarification = { reason, message, candidates, askedAt: now }
+      if (!keepStatus) current.status = 'clarification_required'
+      current.updatedAt = now
+      return current
+    })
+    const state = await this.store.read()
+    return { outcome: 'clarification_required', task: this.#taskView(state, taskId) }
+  }
+
+  async #dispatch({ task, description, title, intent, target }) {
+    const startedAt = this.clock.now()
+    const taskId = task?.id ?? this.ids.task()
+    const attemptId = this.ids.attempt()
+    const requestedSessionId = this.ids.session()
+    const requestId = `${taskId}:analysis:1`
+    const workspace = { path: target.canonical, requestedPath: target.requested, isGit: target.isGit }
+    const prompt = buildAnalysisPrompt({ description, workspace: target.canonical })
+
+    await this.store.mutate((state) => {
+      let current = state.tasks[taskId]
+      if (!current) {
+        current = {
+          id: taskId,
+          title: taskTitle(title || description),
+          description,
+          intent,
+          readOnly: true,
+          status: 'dispatching',
+          workspace,
+          clarification: null,
+          attention: null,
+          decision: null,
+          currentAttemptId: null,
+          attemptIds: [],
+          reportIds: [],
+          reviewIds: [],
+          createdAt: startedAt,
+          updatedAt: startedAt,
+        }
+        state.tasks[taskId] = current
+      }
+      current.workspace = workspace
+      current.clarification = null
+      current.attention = null
+      current.status = 'dispatching'
+      current.currentAttemptId = attemptId
+      current.attemptIds.push(attemptId)
+      current.updatedAt = startedAt
+      state.attempts[attemptId] = {
+        id: attemptId,
+        taskId,
+        kind: ANALYSIS,
+        status: 'dispatching',
+        requestedSessionId,
+        sessionId: null,
+        workspaceId: null,
+        sandboxMode: READ_ONLY_SANDBOX,
+        readOnlyEnforced: null,
+        requestId,
+        cwd: target.canonical,
+        startedAt,
+        dispatchedAt: null,
+        endedAt: null,
+        error: null,
+      }
+    })
+
+    let created
+    try {
+      created = await this.gateway.createSession({
+        cwd: target.canonical,
+        sessionId: requestedSessionId,
+        title: taskTitle(title || description),
+        sandboxMode: READ_ONLY_SANDBOX,
+      })
+    } catch (error) {
+      return this.#attention(taskId, attemptId, {
+        code: 'session-create-failed',
+        message: `创建执行会话失败：${String(error?.message ?? error)}`,
+      })
+    }
+
+    const actualSessionId = nonEmptyString(created?.sessionId) ? created.sessionId.trim() : ''
+    if (actualSessionId === '') {
+      return this.#attention(taskId, attemptId, {
+        code: 'session-id-missing',
+        message: '宿主未返回会话身份；不假定请求值已生效',
+      })
+    }
+    if (created.readOnlyEnforced !== true) {
+      // 无法确认只读边界时 fail closed：记录宿主返回身份，但不投递任何请求。
+      await this.store.mutate((state) => {
+        const attempt = state.attempts[attemptId]
+        attempt.sessionId = actualSessionId
+        attempt.workspaceId = created.workspaceId ?? null
+        attempt.readOnlyEnforced = false
+        attempt.error = { code: 'read-only-not-enforced', message: '宿主未确认 read-only 沙箱生效' }
+      })
+      return this.#attention(taskId, attemptId, {
+        code: 'read-only-not-enforced',
+        message: '宿主未确认 read-only 沙箱生效；未投递分析请求',
+        attemptStatus: 'failed',
+      })
+    }
+
+    // 先持久化宿主实际返回的会话 ID，再投递：后续一切投递都以该身份为准。
+    await this.store.mutate((state) => {
+      const attempt = state.attempts[attemptId]
+      attempt.sessionId = actualSessionId
+      attempt.workspaceId = created.workspaceId ?? null
+      attempt.readOnlyEnforced = true
+    })
+
+    let accepted = false
+    let promptError = null
+    try {
+      const value = await this.gateway.prompt({
+        sessionId: actualSessionId,
+        requestId,
+        mode: 'queue',
+        content: [{ type: 'text', text: prompt }],
+      })
+      accepted = value?.accepted === true
+    } catch (error) {
+      promptError = error
+    }
+    if (!accepted) {
+      return this.#attention(taskId, attemptId, {
+        code: 'prompt-not-accepted',
+        message: `宿主未接纳分析请求：${String(promptError?.message ?? 'accepted=false')}`,
+      })
+    }
+
+    const completedAt = this.clock.now()
+    const messageId = this.ids.message()
+    await this.store.mutate((state) => {
+      const attempt = state.attempts[attemptId]
+      attempt.status = 'running'
+      attempt.dispatchedAt = completedAt
+      state.messages[messageId] = {
+        id: messageId,
+        taskId,
+        attemptId,
+        direction: 'outbound',
+        kind: 'analysis-prompt',
+        status: 'accepted',
+        requestId,
+        sessionId: actualSessionId,
+        createdAt: completedAt,
+      }
+      const current = state.tasks[taskId]
+      current.status = 'analysis_running'
+      current.updatedAt = completedAt
+    })
+
+    const state = await this.store.read()
+    return { outcome: 'dispatched', task: this.#taskView(state, taskId) }
+  }
+
+  async #attention(taskId, attemptId, { code, message, attemptStatus = 'failed' }) {
+    const at = this.clock.now()
+    await this.store.mutate((state) => {
+      const attempt = state.attempts[attemptId]
+      if (attempt) {
+        attempt.status = attemptStatus
+        attempt.endedAt = at
+        attempt.error = { code, message }
+      }
+      const current = state.tasks[taskId]
+      current.status = 'needs_attention'
+      current.attention = { code, message, askedAt: at }
+      current.updatedAt = at
+    })
+    const state = await this.store.read()
+    return { outcome: 'attention_required', task: this.#taskView(state, taskId) }
+  }
+
+  // ---------------------------------------------------------------- 视图
+
+  #taskView(state, taskId) {
+    const task = state.tasks[taskId]
+    if (!task) return null
+    const attempts = (task.attemptIds ?? []).map((id) => state.attempts[id]).filter(Boolean)
+    const reports = (task.reportIds ?? []).map((id) => state.reports[id]).filter(Boolean).map(reportView)
+    const reviews = (task.reviewIds ?? []).map((id) => state.reviews[id]).filter(Boolean)
+    const review = reviews.at(-1) ?? null
+    const analysisAttempt = attempts.find((item) => item.kind === ANALYSIS) ?? null
+    return {
+      id: task.id,
+      title: task.title,
+      description: task.description,
+      intent: task.intent,
+      readOnly: task.readOnly,
+      status: task.status,
+      workspace: task.workspace,
+      createdAt: task.createdAt,
+      updatedAt: task.updatedAt,
+      clarification: task.clarification ?? null,
+      attempts: attempts.map(attemptView),
+      analysis: analysisAttempt
+        ? {
+            attemptId: analysisAttempt.id,
+            sessionId: analysisAttempt.sessionId,
+            requestedSessionId: analysisAttempt.requestedSessionId,
+            status: analysisAttempt.status,
+            readOnlyEnforced: analysisAttempt.readOnlyEnforced,
+            report: reports.at(-1) ?? null,
+          }
+        : null,
+      reports,
+      review: review
+        ? {
+            id: review.id,
+            attemptId: review.attemptId,
+            sessionId: review.sessionId,
+            verdict: review.verdict,
+            summary: review.summary,
+            blocking: review.blocking ?? [],
+            reviewedAt: review.reviewedAt,
+          }
+        : null,
+      decision: task.decision ?? null,
+      attention: task.attention ?? null,
+    }
+  }
+
+  #summaryView(task) {
+    // 摘要视图只用任务上记录的最终结论，不复制报告正文或转录。
+    return {
+      id: task.id,
+      title: task.title,
+      status: task.status,
+      intent: task.intent,
+      workspacePath: task.workspace?.path ?? null,
+      isGit: task.workspace?.isGit ?? null,
+      clarificationReason: task.clarification?.reason ?? null,
+      attentionCode: task.attention?.code ?? null,
+      reviewVerdict: task.reviewVerdict ?? null,
+      updatedAt: task.updatedAt,
+      createdAt: task.createdAt,
+    }
+  }
+}
+
+function attemptView(attempt) {
+  return {
+    id: attempt.id,
+    kind: attempt.kind,
+    status: attempt.status,
+    sessionId: attempt.sessionId,
+    requestedSessionId: attempt.requestedSessionId,
+    sandboxMode: attempt.sandboxMode,
+    readOnlyEnforced: attempt.readOnlyEnforced,
+    requestId: attempt.requestId,
+    startedAt: attempt.startedAt,
+    endedAt: attempt.endedAt,
+    error: attempt.error ?? null,
+  }
+}
+
+function reportView(report) {
+  return {
+    id: report.id,
+    kind: report.kind,
+    summary: report.summary,
+    findings: report.findings ?? [],
+    evidence: report.evidence ?? [],
+    createdAt: report.createdAt,
+  }
+}

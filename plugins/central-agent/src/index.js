@@ -1,0 +1,173 @@
+/**
+ * 中枢 Agent v0.1 插件入口（Host 侧，ESM 无构建）。
+ *
+ * apply 时通过 `ctx.connection.fetch` 注册 `/api/central-agent/*`；宿主会话网关、
+ * 任务存储、时钟与标识生成按 `config` / `config.deps` 注入，缺省时用真实 DSH 服务。
+ * 缺少宿主服务或数据目录时插件仍加载，路由返回 503 并给出原因，而不是 404 或崩溃。
+ *
+ * 本票只实现「指定工作区 → 只读分析 → 独立只读审查 → 用户接受」的垂直切片：
+ * 不创建 worktree、不实现停止、集成、知识读取（属后续票据）。
+ */
+import { join } from 'node:path'
+import { createTaskStore } from './task-store.js'
+import { CentralAgentService } from './hub-service.js'
+import { systemClock } from './clock.js'
+import { createIdFactory } from './ids.js'
+import { registerRoutes } from './routes.js'
+import {
+  createHostGateway,
+  missingHostServices,
+  REQUIRED_HOST_SERVICES,
+} from './host-gateway.js'
+
+export { REQUIRED_HOST_SERVICES }
+export { missingHostServices }
+export { createHostGateway }
+export { CentralAgentService }
+export { createTaskStore }
+export { registerRoutes }
+
+export const name = 'central-agent'
+export const inject = ['connection']
+
+const DEFAULT_UNAVAILABLE = '中枢服务未配置（缺少任务存储或会话网关）'
+const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
+
+/**
+ * 用显式注入的依赖组装服务（测试/宿主显式注入）。
+ * 缺少 gateway 或 store 时返回 null（路由返回 503）。
+ * @param {object} config
+ * @returns {CentralAgentService | null}
+ */
+export function createService(config = {}) {
+  const deps = config.deps ?? {}
+  const gateway = deps.gateway ?? config.gateway ?? null
+  const store =
+    deps.store ??
+    config.store ??
+    (nonEmptyString(config.dataDir) ? createTaskStore({ dir: config.dataDir }) : null)
+  if (!gateway || !store) return null
+  return new CentralAgentService({
+    store,
+    gateway,
+    clock: deps.clock ?? config.clock ?? systemClock,
+    ids: deps.ids ?? config.ids ?? createIdFactory(),
+    reviewScheduler: deps.reviewScheduler ?? config.reviewScheduler ?? null,
+  })
+}
+
+/**
+ * 中枢数据目录：显式配置 > profile 数据目录（`<profile>/central-agent`）> null（不猜）。
+ * 不写工作区目录，避免把协调数据混进被分析仓库。
+ * @param {any} host
+ * @param {object} config
+ * @returns {string | null}
+ */
+export function resolveHostDataDir(host, config = {}) {
+  if (nonEmptyString(config.dataDir)) return config.dataDir.trim()
+  const profileDir = host?.get?.('profileContext')?.dir
+  if (nonEmptyString(profileDir)) return join(profileDir, 'central-agent')
+  return null
+}
+
+/**
+ * 用真实 Host 服务组装 { gateway, service }；缺服务/数据目录时抛错，由 apply 降级为 503。
+ * @param {any} host
+ * @param {object} [config]
+ * @returns {{ gateway: import('./host-gateway.js').HostSessionGateway, service: CentralAgentService, dataDir: string }}
+ */
+export function createHostService(host, config = {}) {
+  const missing = missingHostServices(host)
+  if (missing.length > 0) throw new Error(`缺少 Host 服务：${missing.join(', ')}`)
+  const dataDir = resolveHostDataDir(host, config)
+  if (!dataDir) throw new Error('缺少中枢数据目录（config.dataDir 或 profileContext）')
+  let service = null
+  const gateway = createHostGateway(host, {
+    config,
+    onTurnEnd: (sessionId, payload) => service?.onSessionTurnEnd(sessionId, payload),
+  })
+  try {
+    service = new CentralAgentService({
+      store: createTaskStore({ dir: dataDir }),
+      gateway,
+      clock: config.clock ?? systemClock,
+      ids: config.ids ?? createIdFactory(),
+      reviewScheduler: config.reviewScheduler ?? null,
+    })
+    return { gateway, service, dataDir }
+  } catch (error) {
+    gateway.dispose()
+    throw error
+  }
+}
+
+/**
+ * Cordis 插件入口。
+ * @param {any} ctx
+ * @param {object} [config]
+ */
+export function apply(ctx, config = {}) {
+  if (!ctx || typeof ctx.inject !== 'function') {
+    throw new Error('central-agent apply 需要 cordis 上下文')
+  }
+  ctx.inject(['connection'], (child) => {
+    /** 路由先注册：服务未就绪时返回 503，而不是 404。 */
+    const holder = {
+      service: config.service ?? null,
+      gateway: null,
+      reason: config.service ? null : DEFAULT_UNAVAILABLE,
+    }
+
+    const registry = child.connection?.fetch
+    if (registry && typeof registry.register === 'function') {
+      child.effect(
+        () => registerRoutes(registry, () => holder.service, () => holder.reason),
+        'central-agent fetch routes',
+      )
+    } else {
+      holder.reason = '缺少 connection.fetch，无法注册中枢路由'
+      child.logger?.warn?.(`central-agent: ${holder.reason}`)
+    }
+
+    if (holder.service) return
+
+    // 测试/宿主显式注入：gateway + store 直接组装。
+    const injected = createService(config)
+    if (injected) {
+      holder.service = injected
+      holder.reason = null
+      return
+    }
+
+    const attach = (host) => {
+      host.effect(() => {
+        try {
+          const built = createHostService(host, config)
+          holder.service = built.service
+          holder.gateway = built.gateway
+          holder.reason = null
+        } catch (error) {
+          holder.reason = `中枢服务不可用：${String(error?.message ?? error)}`
+          child.logger?.warn?.(`central-agent: ${holder.reason}`)
+        }
+        return () => {
+          holder.gateway?.dispose?.()
+          holder.gateway = null
+          holder.service = null
+          holder.reason = DEFAULT_UNAVAILABLE
+        }
+      }, 'central-agent host service')
+    }
+
+    const missing = missingHostServices(child)
+    if (missing.length === 0) {
+      attach(child)
+    } else {
+      holder.reason = `缺少 Host 服务：${missing.join(', ')}`
+      child.inject(REQUIRED_HOST_SERVICES, (host) => {
+        if (missingHostServices(host).length > 0) return
+        attach(host)
+      })
+    }
+  })
+}

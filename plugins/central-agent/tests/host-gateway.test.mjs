@@ -1,0 +1,129 @@
+/**
+ * 接缝：真实 DSH Host 适配器（用 fake Host 上下文验证端口映射与回报路径）。
+ * 证明：预生成会话 ID 只在请求侧，宿主返回值才是持久身份；read-only 必须在
+ * 投递前确认生效；turn/end 时把最后一条 assistant 文本交给服务层解析。
+ */
+import assert from 'node:assert/strict'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { createHostGateway } from '../src/host-gateway.js'
+import { createHostService } from '../src/index.js'
+import { analysisReportText, createTempDir, reviewVerdictText } from './helpers.mjs'
+import { createFakeHost } from './fake-host.mjs'
+
+test('createSession 以宿主返回身份为准，并在投递前确认 read-only 生效', async (t) => {
+  const workspace = createTempDir(t)
+  const host = createFakeHost()
+  const gateway = createHostGateway(host)
+  t.after(() => gateway.dispose())
+
+  const created = await gateway.createSession({
+    cwd: workspace,
+    sessionId: 'requested-1',
+    title: '分析入口文件',
+    sandboxMode: 'read-only',
+  })
+
+  assert.equal(created.sessionId, 'host-session-1', '请求 ID 不是生效身份')
+  assert.equal(created.workspaceId, 'ws-1')
+  assert.equal(created.readOnlyEnforced, true)
+  assert.equal(host.calls.create[0].sessionId, 'requested-1')
+  assert.equal(host.calls.rename[0].sessionId, 'host-session-1')
+  const session = host.sessions.get('host-session-1')
+  assert.equal(session.events.at(-1).type, 'sandbox/mode')
+  assert.equal(session.events.at(-1).data.mode, 'read-only')
+})
+
+test('宿主没有可附加 Session 时 readOnlyEnforced=false（不假装边界已生效）', async (t) => {
+  const workspace = createTempDir(t)
+  const host = createFakeHost()
+  host.behavior.exposeSession = false
+  const gateway = createHostGateway(host)
+  t.after(() => gateway.dispose())
+
+  const created = await gateway.createSession({
+    cwd: workspace,
+    sessionId: 'requested-1',
+    title: '分析',
+    sandboxMode: 'read-only',
+  })
+
+  assert.equal(created.sessionId, 'host-session-1')
+  assert.equal(created.readOnlyEnforced, false)
+})
+
+test('prompt 用宿主返回身份投递，turn/end 把最后一条 assistant 文本交给服务层', async (t) => {
+  const workspace = createTempDir(t)
+  const host = createFakeHost()
+  const reports = []
+  const gateway = createHostGateway(host, {
+    onTurnEnd: (sessionId, payload) => {
+      reports.push({ sessionId, payload })
+    },
+  })
+  t.after(() => gateway.dispose())
+
+  await gateway.createSession({ cwd: workspace, sessionId: 'requested-1', title: '分析', sandboxMode: 'read-only' })
+  await gateway.prompt({
+    sessionId: 'host-session-1',
+    requestId: 'task-1:analysis:1',
+    mode: 'queue',
+    content: [{ type: 'text', text: '分析入口文件' }],
+  })
+  assert.equal(host.calls.prompt[0].sessionId, 'host-session-1')
+
+  const finalText = '```json\n{"kind":"analysis","summary":"入口是 index.js","evidence":[]}\n```'
+  host.completeTurn('host-session-1', 'task-1:analysis:1', { finalText })
+  await gateway.whenIdle()
+
+  assert.equal(reports.length, 1)
+  assert.equal(reports[0].sessionId, 'host-session-1')
+  assert.equal(reports[0].payload.requestId, 'task-1:analysis:1')
+  assert.deepEqual(reports[0].payload.reason, { kind: 'completed' })
+  assert.equal(reports[0].payload.finalText, finalText)
+})
+
+test('createHostService 用真实适配器跑通 submit → 分析 → 独立审查 → reviewed', async (t) => {
+  const workspace = createTempDir(t)
+  const profileDir = createTempDir(t)
+  const host = createFakeHost({ profileDir })
+  const { service, gateway } = createHostService(host)
+  t.after(() => gateway.dispose())
+
+  const submitted = await service.submit({ workspace, description: '分析入口文件结构' })
+  assert.equal(submitted.outcome, 'dispatched')
+  const taskId = submitted.task.id
+  assert.equal(host.calls.create.length, 1)
+  const sandboxEvent = (sessionId) =>
+    [...host.sessions.get(sessionId).events].reverse().find((event) => event.type === 'sandbox/mode')
+  assert.equal(sandboxEvent('host-session-1').data.mode, 'read-only')
+
+  const analysisSession = host.calls.prompt[0].sessionId
+  assert.equal(analysisSession, 'host-session-1')
+  host.completeTurn(analysisSession, submitted.task.attempts[0].requestId, { finalText: analysisReportText() })
+  await gateway.whenIdle()
+
+  const mid = await service.getTask(taskId)
+  assert.equal(mid.status, 'review_running')
+  assert.equal(mid.reports.length, 1)
+  assert.equal(host.calls.create.length, 2)
+  assert.equal(sandboxEvent('host-session-2').data.mode, 'read-only')
+  const reviewSession = host.calls.prompt[1].sessionId
+  assert.equal(reviewSession, 'host-session-2')
+  assert.notEqual(reviewSession, analysisSession)
+
+  const reviewAttempt = mid.attempts.find((attempt) => attempt.kind === 'review')
+  host.completeTurn(reviewSession, reviewAttempt.requestId, { finalText: reviewVerdictText() })
+  await gateway.whenIdle()
+
+  const reviewed = await service.getTask(taskId)
+  assert.equal(reviewed.status, 'reviewed')
+  assert.equal(reviewed.review.verdict, 'passed')
+  assert.equal(reviewed.review.sessionId, 'host-session-2')
+
+  // 中枢存储写在 profile 数据目录，而不是工作区。
+  const { readFile } = await import('node:fs/promises')
+  const stored = await readFile(join(profileDir, 'central-agent', 'state.json'), 'utf8')
+  assert.ok(stored.includes('"host-session-2"'))
+  assert.ok(!stored.includes('完整命令日志'))
+})

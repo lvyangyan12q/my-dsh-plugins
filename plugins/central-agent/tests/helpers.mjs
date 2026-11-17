@@ -1,0 +1,166 @@
+/**
+ * 测试用 fake 依赖：只实现中枢服务依赖的公开端口，记录调用供断言。
+ * 不加载 cordis，不接触真实 DSH profile，也不写入工作区之外的真实数据。
+ */
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { CentralAgentService } from '../src/hub-service.js'
+import { createTaskStore } from '../src/task-store.js'
+
+const clone = (value) => structuredClone(value)
+
+export function createFakeClock(start = '2026-01-01T00:00:00.000Z') {
+  let current = Date.parse(start)
+  return {
+    now() {
+      const value = new Date(current).toISOString()
+      current += 1000
+      return value
+    },
+    set(iso) {
+      current = Date.parse(iso)
+    },
+  }
+}
+
+export function createFakeIds() {
+  const counts = {}
+  return {
+    task: () => next('task'),
+    attempt: () => next('attempt'),
+    session: () => next('session'),
+    message: () => next('message'),
+    report: () => next('report'),
+    review: () => next('review'),
+    _counts: counts,
+  }
+  function next(prefix) {
+    counts[prefix] = (counts[prefix] ?? 0) + 1
+    return `${prefix}-${counts[prefix]}`
+  }
+}
+
+/**
+ * fake 会话网关。
+ * - `behavior.actualSessionId` 模拟宿主返回与请求不同的会话身份。
+ * - `behavior.readOnlyEnforced=false` 模拟宿主无法确认 read-only 生效（服务必须 fail closed）。
+ * - `behavior.createThrows/promptThrows` 模拟派发失败。
+ */
+export function createFakeGateway({ actualSessionId = (request) => `host-${request.sessionId}` } = {}) {
+  const calls = { create: [], prompt: [] }
+  const behavior = {
+    actualSessionId,
+    readOnlyEnforced: true,
+    workspaceId: 'ws-host-1',
+    createThrows: null,
+    promptThrows: null,
+    promptAccepted: true,
+  }
+  return {
+    calls,
+    behavior,
+    async createSession(request) {
+      calls.create.push(clone(request))
+      if (behavior.createThrows) throw behavior.createThrows
+      const actual =
+        typeof behavior.actualSessionId === 'function'
+          ? behavior.actualSessionId(request, calls.create.length - 1)
+          : behavior.actualSessionId
+      return {
+        sessionId: actual ?? request.sessionId,
+        workspaceId: behavior.workspaceId,
+        sandboxMode: request.sandboxMode,
+        readOnlyEnforced: behavior.readOnlyEnforced,
+      }
+    },
+    async prompt(request) {
+      calls.prompt.push(clone(request))
+      if (behavior.promptThrows) throw behavior.promptThrows
+      return { accepted: behavior.promptAccepted }
+    },
+  }
+}
+
+export function promptText(call) {
+  const blocks = Array.isArray(call?.content) ? call.content : []
+  return blocks.map((block) => (typeof block?.text === 'string' ? block.text : '')).join('\n')
+}
+
+/** 每个测试独立临时工作区 + 数据目录 + 全套 fake 依赖。 */
+export function createHarness(t, { workspaceName = 'workspace', dataDir = null, gateway = null, reviewScheduler = null } = {}) {
+  const workspace = mkdtempSync(join(tmpdir(), `ca-${workspaceName}-`))
+  const dir = dataDir ?? mkdtempSync(join(tmpdir(), 'ca-data-'))
+  t.after(() => {
+    rmSync(workspace, { recursive: true, force: true })
+    if (!dataDir) rmSync(dir, { recursive: true, force: true })
+  })
+  const deps = {
+    store: createTaskStore({ dir }),
+    gateway: gateway ?? createFakeGateway(),
+    clock: createFakeClock(),
+    ids: createFakeIds(),
+    reviewScheduler,
+  }
+  const service = new CentralAgentService(deps)
+  return {
+    workspace,
+    dir,
+    ...deps,
+    service,
+    makeService({ gateway: nextGateway = null, ids = null } = {}) {
+      return new CentralAgentService({
+        ...deps,
+        gateway: nextGateway ?? deps.gateway,
+        ...(ids ? { ids } : {}),
+      })
+    },
+  }
+}
+
+/** 用同一数据目录重建服务，模拟进程重启（新 store 实例、新 fake gateway）。 */
+export function reopenService(harness, { gateway = createFakeGateway() } = {}) {
+  return new CentralAgentService({
+    store: createTaskStore({ dir: harness.dir }),
+    gateway,
+    clock: createFakeClock(),
+    ids: createFakeIds(),
+  })
+}
+
+export function createTempDir(t, prefix = 'ca-extra-') {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+export function makeGitWorkspace(t) {
+  const workspace = mkdtempSync(join(tmpdir(), 'ca-git-'))
+  mkdirSync(join(workspace, '.git'))
+  t.after(() => rmSync(workspace, { recursive: true, force: true }))
+  return workspace
+}
+
+/** 执行会话应输出的结构化分析报告（可覆盖字段用于失败路径）。 */
+export function analysisReportText(overrides = {}) {
+  const report = {
+    kind: 'analysis',
+    summary: '入口位于 src/index.js，配置从 config.json 读取。',
+    findings: ['入口只导出 setup 与 start。', '配置读取没有校验版本。'],
+    evidence: [{ path: 'src/index.js', lineStart: 1, lineEnd: 20, quote: 'export function setup(ctx)' }],
+    ...overrides,
+  }
+  return ['分析完成。', '```json', JSON.stringify(report), '```', '以上是结论。'].join('\n')
+}
+
+/** 独立审查会话应输出的结构化审查结论。 */
+export function reviewVerdictText(overrides = {}) {
+  const verdict = {
+    kind: 'review',
+    verdict: 'passed',
+    summary: '证据可定位，结论与证据一致。',
+    blocking: [],
+    ...overrides,
+  }
+  return ['审查完成。', '```json', JSON.stringify(verdict), '```'].join('\n')
+}
