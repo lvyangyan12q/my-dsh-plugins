@@ -1,0 +1,451 @@
+/**
+ * 中枢换会话恢复包（票 11）。
+ *
+ * 恢复包**只从持久任务记录生成**，不读取也不依赖旧会话聊天摘要：
+ * 活跃任务索引（阶段、工作区、当前尝试绑定）、待用户决策项、批准引用（版本与范围）、
+ * 未交付结果摘要、最近失败/停止状态、待处理通知与记录缺口。
+ *
+ * 约束（知识/上下文契约 §7）：
+ * - 只含索引与摘要，不复制完整对话、工具日志、报告正文或知识正文；
+ * - 单任务详情由既有查询接口（`getTask` / `GET /api/central-agent/task`）按需展开；
+ * - 记录缺失/不一致时写进 `gaps` 如实报告，不用模型推测补齐，也不静默丢弃。
+ *
+ * 崩溃后的对账与副作用核查属票 18、停止属票 13，均未实现；恢复包用
+ * `capabilities` 如实标注，不伪造“已核查”。
+ */
+import { listNotifications as listNotificationRecords } from './notifications.js'
+
+export const RECOVERY_VERSION = 1
+
+const PHASE_BY_STATUS = Object.freeze({
+  clarification_required: 'clarification',
+  dispatching: 'analysis',
+  analysis_running: 'analysis',
+  review_pending: 'review',
+  review_running: 'review',
+  reviewed: 'decision',
+  review_blocked: 'decision',
+  approved: 'approved',
+  implementing: 'implementation',
+  needs_attention: 'attention',
+  completed: 'completed',
+})
+
+const KNOWN_STATUSES = new Set(Object.keys(PHASE_BY_STATUS))
+
+const TERMINAL_STATUSES = new Set(['completed'])
+
+const FAILED_ATTEMPT_STATUSES = new Set(['failed', 'read_only_violation', 'stop_failed'])
+
+const DEFAULT_MAX_TASKS = 50
+const DEFAULT_MAX_NOTIFICATIONS = 20
+const DEFAULT_MAX_RECENT_FAILURES = 5
+const MAX_RESULT_SUMMARY = 280
+const MAX_TITLE = 120
+const MAX_MESSAGE = 240
+
+function truncate(value, max) {
+  if (typeof value !== 'string') return null
+  const text = value.trim()
+  if (text === '') return null
+  return text.length > max ? `${text.slice(0, max)}…` : text
+}
+
+function phaseOf(status) {
+  return PHASE_BY_STATUS[status] ?? 'unknown'
+}
+
+function isActiveTask(task) {
+  return !TERMINAL_STATUSES.has(task?.status)
+}
+
+/** 任务当前尝试的索引视图（只给绑定身份，不给执行日志）。 */
+function currentAttemptView(state, task) {
+  const attemptId = task?.currentAttemptId ?? null
+  if (attemptId === null) return null
+  const attempt = state.attempts?.[attemptId] ?? null
+  if (!attempt) return null
+  return {
+    attemptId: attempt.id,
+    kind: attempt.kind ?? null,
+    status: attempt.status ?? null,
+    sessionId: attempt.sessionId ?? null,
+  }
+}
+
+/** 最新分析报告的摘要索引（不复制 findings / evidence 正文）。 */
+function latestResultView(state, task) {
+  const reportId = [...(task.reportIds ?? [])].at(-1) ?? null
+  if (!reportId) return null
+  const report = state.reports?.[reportId] ?? null
+  if (!report) return null
+  const latestReview = [...(task.reviewIds ?? [])].map((id) => state.reviews?.[id]).filter(Boolean).at(-1) ?? null
+  return {
+    reportId: report.id,
+    summary: truncate(report.summary, MAX_RESULT_SUMMARY),
+    findingsCount: Array.isArray(report.findings) ? report.findings.length : 0,
+    evidenceCount: Array.isArray(report.evidence) ? report.evidence.length : 0,
+    createdAt: report.createdAt ?? null,
+    reviewVerdict: latestReview?.verdict ?? task.reviewVerdict ?? null,
+  }
+}
+
+function taskIndexView(state, task, gaps) {
+  const status = task.status ?? null
+  if (!KNOWN_STATUSES.has(status)) {
+    gaps.push({
+      code: 'task-status-unknown',
+      taskId: task.id,
+      status,
+      message: `任务状态 ${String(status)} 不在已实现状态机内；不猜测阶段`,
+    })
+  }
+  const attemptId = task.currentAttemptId ?? null
+  const currentAttempt = currentAttemptView(state, task)
+  if (attemptId !== null && currentAttempt === null) {
+    gaps.push({
+      code: 'current-attempt-missing',
+      taskId: task.id,
+      attemptId,
+      message: '任务当前尝试记录缺失；不伪造会话绑定',
+    })
+  }
+  const missingReportIds = (task.reportIds ?? []).filter((id) => !state.reports?.[id])
+  if (missingReportIds.length > 0) {
+    gaps.push({
+      code: 'report-missing',
+      taskId: task.id,
+      reportIds: missingReportIds,
+      message: '任务引用的报告记录缺失；不补齐摘要',
+    })
+  }
+  const planReportId = task.plan?.reportId ?? null
+  if (planReportId !== null && !state.reports?.[planReportId] && !missingReportIds.includes(planReportId)) {
+    gaps.push({
+      code: 'plan-report-missing',
+      taskId: task.id,
+      reportId: planReportId,
+      message: '方案引用的报告记录缺失；方案版本不可复核',
+    })
+  }
+  const missingReviewIds = (task.reviewIds ?? []).filter((id) => !state.reviews?.[id])
+  if (missingReviewIds.length > 0) {
+    gaps.push({
+      code: 'review-missing',
+      taskId: task.id,
+      reviewIds: missingReviewIds,
+      message: '任务引用的审查记录缺失；不推断审查结论',
+    })
+  }
+  const needsWorkspace = status !== null && status !== 'clarification_required'
+  if (needsWorkspace && !task.workspace?.path) {
+    gaps.push({
+      code: 'workspace-missing',
+      taskId: task.id,
+      message: '任务已进入派发/实施阶段但缺少工作区记录；不猜测目标路径',
+    })
+  }
+  return {
+    taskId: task.id,
+    title: truncate(task.title, MAX_TITLE),
+    status,
+    phase: phaseOf(status),
+    workspacePath: task.workspace?.path ?? null,
+    planVersion: task.plan?.version ?? null,
+    activeApprovalId: task.activeApprovalId ?? null,
+    currentAttempt,
+    worktree: task.worktree ? { path: task.worktree.path ?? null, branch: task.worktree.branch ?? null } : null,
+    latestResult: latestResultView(state, task),
+    attentionCode: task.attention?.code ?? null,
+    updatedAt: task.updatedAt ?? null,
+    createdAt: task.createdAt ?? null,
+  }
+}
+
+function decisionView(state, task) {
+  const attemptId = task.currentAttemptId ?? null
+  const attempt = attemptId !== null ? (state.attempts?.[attemptId] ?? null) : null
+  const base = {
+    taskId: task.id,
+    taskTitle: truncate(task.title, MAX_TITLE),
+    status: task.status ?? null,
+    attemptId,
+    attempt: attempt
+      ? { available: true, kind: attempt.kind ?? null, status: attempt.status ?? null }
+      : attemptId !== null
+        ? { available: false, kind: null, status: null }
+        : null,
+    askedAt: task.updatedAt ?? null,
+  }
+  switch (task.status) {
+    case 'clarification_required':
+      return {
+        ...base,
+        kind: 'clarification',
+        kinds: ['clarification'],
+        actions: ['submit-clarification'],
+        ask: truncate(task.clarification?.message, MAX_MESSAGE),
+        askedAt: task.clarification?.askedAt ?? base.askedAt,
+      }
+    case 'reviewed':
+      return {
+        ...base,
+        kind: 'acceptance',
+        kinds: ['acceptance', ...(task.plan?.version ? ['plan-approval'] : [])],
+        actions: ['accept-result', ...(task.plan?.version ? ['approve-plan'] : [])],
+        ask: '审查已通过：可以验收结果，或批准方案进入实施',
+      }
+    case 'review_blocked':
+      return {
+        ...base,
+        kind: 'review-rework',
+        kinds: ['review-rework'],
+        actions: [],
+        ask: '独立审查阻断：需要用户决定返工或放弃（返工闭环属票 14，未实现）',
+      }
+    case 'approved':
+      return {
+        ...base,
+        kind: 'implementation-start',
+        kinds: ['implementation-start'],
+        actions: ['start-implementation'],
+        ask: '方案已批准，等待用户显式「开始修改」',
+      }
+    case 'needs_attention':
+      return {
+        ...base,
+        kind: 'needs-attention',
+        kinds: ['needs-attention'],
+        actions: [],
+        ask: truncate(task.attention?.message, MAX_MESSAGE),
+        askedAt: task.attention?.askedAt ?? base.askedAt,
+      }
+    default:
+      return null
+  }
+}
+
+function resultView(state, task) {
+  const latest = latestResultView(state, task)
+  if (!latest) return null
+  return {
+    taskId: task.id,
+    taskStatus: task.status ?? null,
+    reportId: latest.reportId,
+    summary: latest.summary,
+    findingsCount: latest.findingsCount,
+    evidenceCount: latest.evidenceCount,
+    planVersion: task.plan?.version ?? null,
+    reviewVerdict: latest.reviewVerdict,
+    createdAt: latest.createdAt,
+  }
+}
+
+/**
+ * 批准引用视图：只给版本、范围、工作区与来源种类，不给聊天/提示词内容。
+ * 方案版本推进后旧批准即失效（`execution-contract.md` §3），这里如实标 `expired`。
+ */
+function approvalView(state, task, gaps) {
+  if (!task.activeApprovalId) return null
+  const record = state.approvals?.[task.activeApprovalId] ?? null
+  if (!record) {
+    gaps.push({
+      code: 'approval-missing',
+      taskId: task.id,
+      approvalId: task.activeApprovalId,
+      message: '任务声明了生效批准，但批准记录缺失；不推断许可范围',
+    })
+    return {
+      taskId: task.id,
+      approvalId: task.activeApprovalId,
+      status: 'missing',
+      planVersion: null,
+      workspaces: [],
+      scopeSummary: null,
+      grantedAt: null,
+      grantedBy: null,
+    }
+  }
+  const currentPlanVersion = task.plan?.version ?? null
+  const expired = record.planVersion !== currentPlanVersion
+  if (expired) {
+    gaps.push({
+      code: 'approval-plan-version-mismatch',
+      taskId: task.id,
+      approvalId: record.id,
+      approvedPlanVersion: record.planVersion ?? null,
+      currentPlanVersion,
+      message: '生效批准的方案版本与任务当前方案版本不一致；按已失效处理，需重新批准',
+    })
+  }
+  return {
+    taskId: task.id,
+    approvalId: record.id,
+    status: expired ? 'expired' : 'active',
+    planVersion: record.planVersion ?? null,
+    workspaces: Array.isArray(record.workspaces) ? [...record.workspaces] : [],
+    scopeSummary: record.scopeSummary ?? null,
+    grantedAt: record.grantedAt ?? null,
+    grantedBy: record.grantedBy
+      ? { kind: record.grantedBy.kind ?? null, actor: record.grantedBy.actor ?? null }
+      : null,
+  }
+}
+
+/** 孤儿记录：引用的任务已被删除。保留记录并报告缺口，不静默丢弃。 */
+function collectOrphanGaps(state, tasks, gaps) {
+  const taskIds = new Set(tasks.map((task) => task.id))
+  const sources = [
+    ['notifications', 'orphan-notification', '通知'],
+    ['approvals', 'orphan-approval', '批准'],
+    ['reports', 'orphan-report', '报告'],
+    ['attempts', 'orphan-attempt', '尝试'],
+    ['reviews', 'orphan-review', '审查'],
+  ]
+  for (const [table, code, label] of sources) {
+    for (const record of Object.values(state[table] ?? {})) {
+      const taskId = record?.taskId ?? null
+      if (taskId === null || taskIds.has(taskId)) continue
+      gaps.push({
+        code,
+        taskId,
+        recordId: record.id ?? null,
+        message: `${label}记录引用的任务不存在；记录保留但不可恢复为可操作任务`,
+      })
+    }
+  }
+}
+
+/**
+ * 生成恢复包。纯函数：不写存储、不调用会话网关、不读聊天记录。
+ * @param {object} state `task-store` 快照（tasks/attempts/reports/reviews/approvals/notifications）
+ * @param {{ now: string, maxTasks?: number, maxNotifications?: number, maxRecentFailures?: number }} options
+ */
+export function buildRecoveryPackage(state, options = {}) {
+  const now = options.now ?? new Date().toISOString()
+  const maxTasks = Number.isInteger(options.maxTasks) && options.maxTasks > 0 ? options.maxTasks : DEFAULT_MAX_TASKS
+  const maxNotifications =
+    Number.isInteger(options.maxNotifications) && options.maxNotifications > 0
+      ? options.maxNotifications
+      : DEFAULT_MAX_NOTIFICATIONS
+  const maxRecentFailures =
+    Number.isInteger(options.maxRecentFailures) && options.maxRecentFailures > 0
+      ? options.maxRecentFailures
+      : DEFAULT_MAX_RECENT_FAILURES
+
+  const tasks = Object.values(state.tasks ?? {}).sort(compareByUpdatedAt)
+  const activeTasks = tasks.filter(isActiveTask)
+  const visibleTasks = activeTasks.slice(0, maxTasks)
+  const gaps = []
+
+  const taskIndexes = visibleTasks.map((task) => taskIndexView(state, task, gaps))
+
+  const pendingDecisions = visibleTasks
+    .map((task) => decisionView(state, task))
+    .filter(Boolean)
+  const undeliveredResults = visibleTasks
+    .map((task) => resultView(state, task))
+    .filter(Boolean)
+  const approvals = visibleTasks.map((task) => approvalView(state, task, gaps)).filter(Boolean)
+
+  collectOrphanGaps(state, tasks, gaps)
+
+  // 待处理通知只带 id / 去重键 / 计数与摘要；引用的任务不存在时归入 orphan 缺口。
+  const availableTaskIds = new Set(tasks.map((task) => task.id))
+  const allPendingNotifications = listNotificationRecords(state, { status: 'pending' }).filter((item) =>
+    availableTaskIds.has(item.taskId),
+  )
+  const notifications = allPendingNotifications.slice(0, maxNotifications).map((item) => {
+    const attemptAvailable = item.attemptId === null || Boolean(state.attempts?.[item.attemptId])
+    if (!attemptAvailable) {
+      gaps.push({
+        code: 'attempt-missing',
+        taskId: item.taskId,
+        attemptId: item.attemptId,
+        notificationId: item.id,
+        message: '通知引用的尝试记录缺失；不推断该事件对应的执行会话',
+      })
+    }
+    return { ...item, taskAvailable: true, attemptAvailable }
+  })
+  for (const index of taskIndexes) {
+    const taskGaps = gaps.filter((gap) => gap.taskId === index.taskId)
+    index.integrity = { ok: taskGaps.length === 0, gapCount: taskGaps.length }
+  }
+
+  const recentFailures = collectRecentFailures(state, tasks, maxRecentFailures)
+  const recentStops = collectRecentStops(tasks)
+
+  return {
+    kind: 'hub-recovery',
+    version: RECOVERY_VERSION,
+    generatedAt: now,
+    capabilities: {
+      // 未实现能力如实标注；恢复包不声称已做崩溃对账或停止核查。
+      stop: false,
+      crashReconciliation: false,
+      knowledgeContext: false,
+    },
+    activeTaskCount: activeTasks.length,
+    omittedTaskCount: Math.max(0, activeTasks.length - visibleTasks.length),
+    tasks: taskIndexes,
+    pendingDecisions,
+    approvals,
+    undeliveredResults,
+    recentFailures,
+    recentStops,
+    notifications,
+    gaps,
+    summary: {
+      activeTasks: activeTasks.length,
+      pendingDecisions: pendingDecisions.length,
+      activeApprovals: approvals.filter((item) => item.status === 'active').length,
+      undeliveredResults: undeliveredResults.length,
+      recentFailures: recentFailures.length,
+      pendingNotifications: notifications.length,
+      pendingNotificationsTotal: allPendingNotifications.length,
+      omittedNotifications: allPendingNotifications.length - notifications.length,
+      gaps: gaps.length,
+    },
+  }
+}
+
+function compareByUpdatedAt(a, b) {
+  return String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? ''))
+}
+
+function collectRecentFailures(state, tasks, limit) {
+  const taskIds = new Set(tasks.map((task) => task.id))
+  const failures = []
+  for (const attempt of Object.values(state.attempts ?? {})) {
+    if (!taskIds.has(attempt.taskId)) continue
+    const failed = FAILED_ATTEMPT_STATUSES.has(attempt.status) || attempt.error
+    if (!failed) continue
+    failures.push({
+      taskId: attempt.taskId,
+      attemptId: attempt.id,
+      attemptKind: attempt.kind ?? null,
+      status: attempt.status ?? null,
+      code: attempt.error?.code ?? null,
+      message: truncate(attempt.error?.message, MAX_MESSAGE),
+      at: attempt.endedAt ?? attempt.startedAt ?? null,
+    })
+  }
+  return failures.sort((a, b) => String(b.at ?? '').localeCompare(String(a.at ?? ''))).slice(0, limit)
+}
+
+function collectRecentStops(tasks) {
+  const stops = []
+  for (const task of tasks) {
+    const stop = task.stop
+    if (!stop) continue
+    stops.push({
+      taskId: task.id,
+      status: stop.status ?? null,
+      stopEpoch: stop.stopEpoch ?? null,
+      attemptId: stop.attemptId ?? null,
+      at: stop.at ?? null,
+    })
+  }
+  return stops.sort((a, b) => String(b.at ?? '').localeCompare(String(a.at ?? '')))
+}

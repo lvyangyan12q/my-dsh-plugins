@@ -25,7 +25,7 @@ export function createFakeClock(start = '2026-01-01T00:00:00.000Z') {
   }
 }
 
-export function createFakeIds() {
+export function createFakeIds(start = 0) {
   const counts = {}
   return {
     task: () => next('task'),
@@ -35,10 +35,11 @@ export function createFakeIds() {
     report: () => next('report'),
     review: () => next('review'),
     approval: () => next('approval'),
+    notification: () => next('notification'),
     _counts: counts,
   }
   function next(prefix) {
-    counts[prefix] = (counts[prefix] ?? 0) + 1
+    counts[prefix] = (counts[prefix] ?? start) + 1
     return `${prefix}-${counts[prefix]}`
   }
 }
@@ -138,13 +139,18 @@ export function createHarness(
   }
 }
 
-/** 用同一数据目录重建服务，模拟进程重启（新 store 实例、新 fake gateway）。 */
-export function reopenService(harness, { gateway = createFakeGateway() } = {}) {
+/**
+ * 用同一数据目录重建服务，模拟进程重启（新 store 实例、新 fake gateway）。
+ * 标识从 100 起，避免与重启前已落盘的 attempt/task 等 ID 冲突；
+ * 其余依赖（批准来源、git、worktreeRoot 等）可按需覆盖。
+ */
+export function reopenService(harness, { gateway = createFakeGateway(), ids = createFakeIds(100), clock = createFakeClock(), ...overrides } = {}) {
   return new CentralAgentService({
     store: createTaskStore({ dir: harness.dir }),
     gateway,
-    clock: createFakeClock(),
-    ids: createFakeIds(),
+    clock,
+    ids,
+    ...overrides,
   })
 }
 

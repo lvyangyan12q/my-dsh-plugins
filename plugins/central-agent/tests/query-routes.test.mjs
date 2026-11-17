@@ -6,30 +6,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { CentralAgentService } from '../src/hub-service.js'
 import { registerRoutes } from '../src/routes.js'
+import { createFakeFetchRegistry } from './fake-routes.mjs'
 import { analysisReportText, createHarness, createTempDir, reopenService, reviewVerdictText } from './helpers.mjs'
-
-/** 模拟宿主 `connection.fetch.register(spec)`：收集路由并按 Request 调用。 */
-function createFakeFetchRegistry() {
-  const specs = new Map()
-  return {
-    specs,
-    register(spec) {
-      specs.set(`${spec.path} ${spec.methods.join(',')}`, spec)
-      return () => specs.delete(`${spec.path} ${spec.methods.join(',')}`)
-    },
-    async invoke(method, url, body) {
-      const parsed = new URL(url, 'http://127.0.0.1:3080')
-      const spec = [...specs.values()].find((item) => item.path === parsed.pathname && item.methods.includes(method))
-      assert.ok(spec, `没有注册路由：${method} ${url}`)
-      const init = { method, headers: {} }
-      if (body !== undefined) {
-        init.headers['content-type'] = 'application/json'
-        init.body = typeof body === 'string' ? body : JSON.stringify(body)
-      }
-      return spec.fetch(new Request(parsed, init))
-    },
-  }
-}
 
 async function driveToReviewed(h, taskId) {
   const pending = await h.service.getTask(taskId)

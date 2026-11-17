@@ -23,6 +23,15 @@ import { buildAnalysisPrompt, buildReviewPrompt } from './prompts.js'
 import { parseAnalysisReport, parseReviewVerdict } from './report-parser.js'
 import { findApproval, recordPlan } from './approval.js'
 import { ImplementationCoordinator } from './implementation-service.js'
+import { buildRecoveryPackage } from './recovery.js'
+import {
+  DEFAULT_NOTIFICATION_MERGE_WINDOW_MS,
+  NOTIFICATION_STATUS_ACKNOWLEDGED,
+  NOTIFICATION_STATUS_PENDING,
+  NOTIFICATION_TYPES,
+  listNotifications as listNotificationRecords,
+  recordNotification,
+} from './notifications.js'
 
 const ANALYSIS = 'analysis'
 const READ_ONLY_SANDBOX = 'read-only'
@@ -76,6 +85,7 @@ export class CentralAgentService {
     userActionResolver = null,
     implementationSandboxMode = null,
     implementationService = null,
+    notificationMergeWindowMs = DEFAULT_NOTIFICATION_MERGE_WINDOW_MS,
   } = {}) {
     if (!store) throw new Error('CentralAgentService 需要任务存储（store）')
     if (!gateway) throw new Error('CentralAgentService 需要会话网关（gateway）')
@@ -84,6 +94,11 @@ export class CentralAgentService {
     this.clock = clock
     this.ids = ids
     this.inspector = inspector
+    // 通知合并窗口：同一任务同一事件类型在窗口内合并，不逐条唤醒中枢。
+    this.notificationMergeWindowMs =
+      Number.isFinite(notificationMergeWindowMs) && notificationMergeWindowMs >= 0
+        ? notificationMergeWindowMs
+        : DEFAULT_NOTIFICATION_MERGE_WINDOW_MS
     // 审查调度端口：默认派发独立只读审查会话；宿主/测试可注入替代实现。
     this.reviewScheduler = typeof reviewScheduler === 'function' ? reviewScheduler : null
     // 实施编排：批准校验、基线确认、worktree 生命周期与交接（票 12）。
@@ -205,6 +220,42 @@ export class CentralAgentService {
   }
 
   /**
+   * 中枢换会话恢复包：只从持久任务记录生成活跃任务索引、待决策项、批准引用、
+   * 未交付结果摘要与最近失败/停止状态；不含聊天记录、工具日志或报告正文。
+   * 单任务详情通过 `getTask` 按需展开。
+   */
+  async recoveryPackage() {
+    const state = await this.store.read()
+    return buildRecoveryPackage(state, { now: this.clock.now() })
+  }
+
+  /**
+   * 待处理通知（关键事件记录）。普通进度不在通知表里，只留在任务记录。
+   * `status` 支持 `pending`（默认）/ `acknowledged` / `all`；`type` 为
+   * `decision` / `failure` / `delivery` / `stop`。
+   * @param {{ taskId?: string | null, type?: string | null, status?: string | null }} [filter]
+   */
+  async listNotifications(filter = {}) {
+    const state = await this.store.read()
+    const taskId = nonEmptyString(filter.taskId) ? filter.taskId.trim() : null
+    const type = nonEmptyString(filter.type) ? filter.type.trim() : null
+    if (type !== null && !NOTIFICATION_TYPES.includes(type)) {
+      throw new BadRequestError('notification-type-invalid', `不支持的通知事件类型：${type}`, {
+        details: { field: 'type', options: [...NOTIFICATION_TYPES] },
+      })
+    }
+    let status = NOTIFICATION_STATUS_PENDING
+    if (filter.status === null || filter.status === 'all') status = null
+    else if (nonEmptyString(filter.status)) status = filter.status.trim()
+    if (status !== null && status !== NOTIFICATION_STATUS_PENDING && status !== NOTIFICATION_STATUS_ACKNOWLEDGED) {
+      throw new BadRequestError('notification-status-invalid', `不支持的通知状态过滤：${status}`, {
+        details: { field: 'status', options: ['pending', 'acknowledged', 'all'] },
+      })
+    }
+    return listNotificationRecords(state, { taskId, type, status })
+  }
+
+  /**
    * 用户验收：只有独立只读审查通过的分析任务可以验收；纯分析任务验收即完成。
    * 验收不包含集成许可、推送或部署（本票不涉及）。
    * @param {string} taskId
@@ -234,6 +285,14 @@ export class CentralAgentService {
         at,
       }
       target.updatedAt = at
+      this.#notify(current, {
+        taskId,
+        type: 'delivery',
+        kind: 'result-accepted',
+        title: target.title,
+        detail: target.decision.note,
+        at,
+      })
     })
     const next = await this.store.read()
     return this.#taskView(next, taskId)
@@ -359,6 +418,15 @@ export class CentralAgentService {
       recordPlan(task, state.reports[reportId], recordedAt)
       task.status = 'review_pending'
       task.updatedAt = recordedAt
+      this.#notify(state, {
+        taskId: attempt.taskId,
+        attemptId: attempt.id,
+        type: 'delivery',
+        kind: 'report-recorded',
+        title: task.title,
+        detail: parsed.report.summary,
+        at: recordedAt,
+      })
     })
 
     const reviewRequest = { taskId: attempt.taskId, analysisAttemptId: attempt.id, reportId }
@@ -526,6 +594,16 @@ export class CentralAgentService {
       task.reviewVerdict = parsed.verdict.verdict
       task.status = parsed.verdict.verdict === 'passed' ? 'reviewed' : 'review_blocked'
       task.updatedAt = reviewedAt
+      // 审查通过 = 交付就绪（可验收/可批准）；阻断 = 需要用户决定返工或放弃。
+      this.#notify(state, {
+        taskId: attempt.taskId,
+        attemptId: attempt.id,
+        type: parsed.verdict.verdict === 'passed' ? 'delivery' : 'decision',
+        kind: parsed.verdict.verdict === 'passed' ? 'review-passed' : 'review-blocked',
+        title: task.title,
+        detail: parsed.verdict.summary,
+        at: reviewedAt,
+      })
     })
     const state = await this.store.read()
     return { outcome: 'review_recorded', task: this.#taskView(state, attempt.taskId) }
@@ -567,6 +645,14 @@ export class CentralAgentService {
       current.clarification = { reason, message, candidates, askedAt: now }
       if (!keepStatus) current.status = 'clarification_required'
       current.updatedAt = now
+      this.#notify(state, {
+        taskId,
+        type: 'decision',
+        kind: 'clarification-required',
+        title: current.title,
+        detail: message,
+        at: now,
+      })
       return current
     })
     const state = await this.store.read()
@@ -743,9 +829,33 @@ export class CentralAgentService {
       current.status = 'needs_attention'
       current.attention = { code, message, askedAt: at }
       current.updatedAt = at
+      this.#notify(state, {
+        taskId,
+        attemptId,
+        type: 'failure',
+        kind: code,
+        title: current.title,
+        detail: message,
+        at,
+      })
     })
     const state = await this.store.read()
     return { outcome: 'attention_required', task: this.#taskView(state, taskId) }
+  }
+
+  /** 把关键事件写成持久化通知（合并窗口内去重）。普通进度不得调用。 */
+  #notify(state, { taskId, attemptId = null, type, kind = null, title = null, detail = null, at }) {
+    return recordNotification(state, {
+      id: typeof this.ids.notification === 'function' ? this.ids.notification() : undefined,
+      taskId,
+      attemptId,
+      type,
+      kind,
+      title,
+      detail,
+      at,
+      mergeWindowMs: this.notificationMergeWindowMs,
+    })
   }
 
   // ---------------------------------------------------------------- 视图

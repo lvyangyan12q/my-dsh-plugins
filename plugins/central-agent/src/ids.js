@@ -15,5 +15,6 @@ export function createIdFactory() {
     report: () => `report-${token()}`,
     review: () => `review-${token()}`,
     approval: () => `approval-${token()}`,
+    notification: () => `notification-${token()}`,
   }
 }
