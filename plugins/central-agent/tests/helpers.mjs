@@ -40,6 +40,7 @@ export function createFakeIds(start = 0) {
     approval: () => next('approval'),
     acceptance: () => next('acceptance'),
     notification: () => next('notification'),
+    knowledgeMaintenance: () => next('maintenance'),
     _counts: counts,
   }
   function next(prefix) {
@@ -267,6 +268,8 @@ export function createHarness(
     userActionResolver = null,
     verification = null,
     knowledge = null,
+    knowledgeWriter = null,
+    knowledgeMaintenanceChecker = null,
   } = {},
 ) {
   const workspace = mkdtempSync(join(tmpdir(), `ca-${workspaceName}-`))
@@ -289,6 +292,8 @@ export function createHarness(
     implementationSandboxMode: 'workspace-write',
     integrationVerification: verification,
     knowledge,
+    knowledgeWriter,
+    knowledgeMaintenanceChecker,
   }
   const service = new CentralAgentService(deps)
   return {
@@ -298,12 +303,20 @@ export function createHarness(
     verification: deps.integrationVerification,
     ...deps,
     service,
-    makeService({ gateway: nextGateway = null, ids = null, knowledge: nextKnowledge = undefined } = {}) {
+    makeService({
+      gateway: nextGateway = null,
+      ids = null,
+      knowledge: nextKnowledge = undefined,
+      knowledgeWriter: nextKnowledgeWriter = undefined,
+      knowledgeMaintenanceChecker: nextChecker = undefined,
+    } = {}) {
       return new CentralAgentService({
         ...deps,
         gateway: nextGateway ?? deps.gateway,
         ...(ids ? { ids } : {}),
         ...(nextKnowledge !== undefined ? { knowledge: nextKnowledge } : {}),
+        ...(nextKnowledgeWriter !== undefined ? { knowledgeWriter: nextKnowledgeWriter } : {}),
+        ...(nextChecker !== undefined ? { knowledgeMaintenanceChecker: nextChecker } : {}),
       })
     },
   }

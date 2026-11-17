@@ -3,7 +3,7 @@
  * 写入串行化。数据目录由调用方注入（profile 数据目录或测试临时目录）。
  *
  * 逻辑表：tasks / attempts / messages / reports / reviews / questions / history /
- * approvals / notifications / retrospectives。只保存中枢事实（摘要、引用、状态），
+ * approvals / notifications / retrospectives / knowledgeMaintenance。只保存中枢事实（摘要、引用、状态），
  * 执行会话完整转录不进入本存储。
  * 新增表对旧 state.json 向后兼容：缺表按空表加载，`STORE_VERSION` 不变。
  */
@@ -32,6 +32,8 @@ export function createEmptyState() {
     recovery: { latest: null, runs: [] },
     // 票 22：任务级复盘记录（草稿、知识依据、确认状态）。追加表，旧 state.json 缺表即补空。
     retrospectives: {},
+    // 票 23：显式知识维护请求的记录（状态、前后哈希、差异、问题）。追加表，缺表即补空。
+    knowledgeMaintenance: {},
   }
 }
 
@@ -84,6 +86,7 @@ export function createTaskStore({ dir } = {}) {
       'approvals',
       'notifications',
       'retrospectives',
+      'knowledgeMaintenance',
     ]) {
       if (!parsed[table] || typeof parsed[table] !== 'object') parsed[table] = {}
     }
