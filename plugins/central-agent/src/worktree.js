@@ -110,6 +110,9 @@ function parseWorktreeList(text) {  const entries = []
 /**
  * 真实 git 端口。测试通过注入 `runGit` 断言参数，或用临时仓库验证行为；
  * 实现本身从不触碰原工作区的未提交修改。
+ *
+ * 除 worktree 生命周期外，`summarizeChanges` 为票 14 的实施审查提供**实际差异**输入；
+ * 它只执行只读 git 命令（rev-parse / diff / status），不写仓库。
  * @param {{ runGit?: (args: string[], options?: {cwd?: string}) => Promise<string> }} [options]
  */
 export function createGitWorktreePort({ runGit = defaultRunGit } = {}) {
@@ -212,6 +215,78 @@ export function createGitWorktreePort({ runGit = defaultRunGit } = {}) {
         path: worktreePath,
         branch,
         baseCommit: registered.head ?? baseCommit,
+      }
+    },
+
+    /**
+     * 读取任务 worktree 相对基线的实际差异（只读）：已跟踪改动 + 未跟踪文件。
+     * 审查会话拿它作为客观验证输入，而不是只读执行者总结。
+     * @param {{ repoPath?: string | null, worktreePath?: string | null, baseCommit?: string | null }} request
+     */
+    async summarizeChanges({ repoPath = null, worktreePath = null, baseCommit = null } = {}) {
+      const cwd = typeof worktreePath === 'string' && worktreePath.trim() !== '' ? worktreePath.trim() : repoPath
+      if (!cwd) throw new HubError('change-set-path-missing', '读取实际差异需要 worktree 或仓库路径', { status: 500 })
+      if (typeof baseCommit !== 'string' || baseCommit.trim() === '') {
+        throw new HubError('git-baseline-missing', '读取实际差异需要基线提交', { status: 409 })
+      }
+      const base = baseCommit.trim()
+      const quotePathOff = ['-c', 'core.quotepath=false']
+      let headCommit = null
+      try {
+        headCommit = (await runGit(['rev-parse', 'HEAD'], { cwd })).trim() || null
+      } catch {
+        headCommit = null
+      }
+
+      const files = new Map()
+      const numstat = await runGit([...quotePathOff, 'diff', '--numstat', base, '--'], { cwd })
+      for (const line of String(numstat).split(/\r?\n/)) {
+        if (line.trim() === '') continue
+        const match = /^(\d+|-)\t(\d+|-)\t(.+)$/.exec(line)
+        if (!match) continue
+        const path = match[3].replace(/\\/g, '/').trim()
+        if (path === '') continue
+        files.set(path, {
+          path,
+          status: 'modified',
+          additions: match[1] === '-' ? null : Number(match[1]),
+          deletions: match[2] === '-' ? null : Number(match[2]),
+        })
+      }
+
+      const porcelain = await runGit([...quotePathOff, 'status', '--porcelain', '--untracked-files=all'], { cwd })
+      for (const line of String(porcelain).split(/\r?\n/)) {
+        if (line.trim() === '') continue
+        const code = line.slice(0, 2)
+        const path = line.slice(2).trim().replace(/\\/g, '/')
+        if (path === '') continue
+        if (code === '??') {
+          if (!files.has(path)) {
+            files.set(path, { path, status: 'added', additions: null, deletions: null })
+          }
+          continue
+        }
+        const existing = files.get(path)
+        if (existing) {
+          existing.status = code.includes('D') ? 'deleted' : code.includes('A') ? 'added' : existing.status
+        } else {
+          files.set(path, {
+            path,
+            status: code.includes('D') ? 'deleted' : code.includes('A') ? 'added' : 'modified',
+            additions: null,
+            deletions: null,
+          })
+        }
+      }
+
+      const stat = await runGit([...quotePathOff, 'diff', '--stat', base, '--'], { cwd })
+      const summary = String(stat).trim()
+      return {
+        source: 'git-diff',
+        baseCommit: base,
+        headCommit,
+        files: [...files.values()].sort((a, b) => a.path.localeCompare(b.path)),
+        summary: summary.length > 6000 ? `${summary.slice(0, 6000)}…` : summary,
       }
     },
   }
