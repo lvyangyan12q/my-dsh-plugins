@@ -1,0 +1,70 @@
+/**
+ * 票 26 客户端入口接缝：插件包声明 `dsh.client`（platform web）、客户端源码入口、
+ * 纯视图模型与可选的构建脚本。本票不安装、不构建产物入库，因此这里只断言包与源码形态，
+ * 不加载 React、不渲染、不验证真实 DSH Web。
+ */
+import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+const pluginDir = join(dirname(fileURLToPath(import.meta.url)), '..')
+
+async function readText(relative) {
+  return readFile(join(pluginDir, relative), 'utf8')
+}
+
+test('插件包声明 Web 客户端入口与可选构建脚本，Host 侧仍是无构建 ESM', async () => {
+  const pkg = JSON.parse(await readText('package.json'))
+  assert.deepEqual(pkg.dsh?.client?.platform, 'web')
+  assert.equal(Array.isArray(pkg.dsh?.client?.inject), true)
+  assert.equal(pkg.exports?.['./client'], './lib/client.js')
+  assert.equal(pkg.scripts?.build, 'node build.mjs')
+  assert.equal(pkg.scripts?.test, 'node --test "tests/*.test.mjs"')
+  assert.equal(pkg.type, 'module')
+  assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml')
+  assert.ok(existsSync(join(pluginDir, 'build.mjs')), '缺少客户端构建脚本 build.mjs')
+  assert.ok(existsSync(join(pluginDir, 'src', 'index.js')), 'Host 入口必须存在')
+  assert.ok(existsSync(join(pluginDir, 'src', 'client.js')), '缺少客户端源码入口 src/client.js')
+  assert.equal(pkg.files.includes('lib'), true, '打包文件需包含构建后的客户端产物目录')
+})
+
+test('客户端入口是薄注册层：只做 slots 注册并调用纯视图模型/传输层', async () => {
+  const source = await readText('src/client.js')
+  assert.match(source, /export const inject/)
+  assert.match(source, /export function apply\(ctx\)/)
+  assert.match(source, /from '\.\/client-view\.js'/)
+  assert.match(source, /from '\.\/client-data\.js'/)
+  assert.match(source, /slots\.register/)
+  assert.doesNotMatch(source, /node:/, '客户端入口不得导入 Node 内置模块')
+  assert.doesNotMatch(source, /from 'node:/)
+})
+
+test('视图模型是纯模块，不导入 React、不联网、无第三方依赖', async () => {
+  const source = await readText('src/client-view.js')
+  assert.doesNotMatch(source, /^\s*import\s/m, '视图模型不得有 import')
+  assert.doesNotMatch(source, /\brequire\s*\(/)
+  assert.doesNotMatch(source, /\bfetch\s*\(/)
+  assert.doesNotMatch(source, /\bdocument\./)
+})
+
+test('构建脚本产出 DSH 客户端模块格式，并标注构建产物不入库', async () => {
+  const build = await readText('build.mjs')
+  assert.match(build, /esbuild/)
+  assert.match(build, /__ModuleLoader__/)
+  assert.match(build, /dsh-central-agent/)
+  assert.match(build, /src\/client\.js|'src',\s*'client\.js'|client\.js/)
+  const gitignore = await readText('.gitignore').catch(() => '')
+  assert.match(gitignore, /lib\/?/, '客户端构建产物目录应被忽略，不把产物入库')
+})
+
+test('README 记录客户端入口、数据来源路由、状态映射与未实现项', async () => {
+  const readme = await readText('README.md')
+  assert.match(readme, /## 客户端面板（票 26）/)
+  assert.match(readme, /dsh\.client/)
+  assert.match(readme, /\/api\/central-agent\/tasks/)
+  assert.match(readme, /saved.{0,8}admitted.{0,8}seen.{0,8}processed/s)
+  assert.match(readme, /未验证|未实现|限制/)
+})

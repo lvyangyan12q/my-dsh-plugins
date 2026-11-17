@@ -1,25 +1,33 @@
 {
   "name": "dsh-central-agent",
   "version": "0.1.0",
-  "description": "中枢 Agent v0.1 Host 协调层：指定工作区的只读分析、证据引用、独立只读审查、向原任务可靠补充要求、批准后 worktree 实施、实施结果的独立审查与一轮自动返工、审查通过/验收后的独立复盘草稿与用户确认、用户验收后的单独集成批准与按目标串行合并/验证，以及明确请求后的受控知识维护与后续任务知识复用验证",
+  "description": "中枢 Agent v0.1 Host 协调层：指定工作区的只读分析、证据引用、独立只读审查、向原任务可靠补充要求、批准后 worktree 实施、实施结果的独立审查与一轮自动返工、审查通过/验收后的独立复盘草稿与用户确认、用户验收后的单独集成批准与按目标串行合并/验证、明确请求后的受控知识维护与后续任务知识复用验证；含 Web 客户端面板（对话主区、任务侧栏、证据抽屉）",
   "type": "module",
   "main": "src/index.js",
   "exports": {
     ".": "./src/index.js",
+    "./client": "./lib/client.js",
     "./package.json": "./package.json",
     "./cordis.patch.yml": "./cordis.patch.yml"
   },
   "files": [
     "src/*.js",
+    "lib",
+    "build.mjs",
     "cordis.patch.yml",
     "README.md"
   ],
   "scripts": {
-    "test": "node --test \"tests/*.test.mjs\""
+    "test": "node --test \"tests/*.test.mjs\"",
+    "build": "node build.mjs"
   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": []
     }
   },
   "engines": {

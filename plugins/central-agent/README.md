@@ -1,6 +1,6 @@
-# 中枢 Agent v0.1（Host 侧协调层）
+# 中枢 Agent v0.1（Host 侧协调层 + Web 客户端面板）
 
-`dsh-central-agent` 是中枢 Agent v0.1 的 Host 侧协调层。已实现十五个垂直切片：
+`dsh-central-agent` 是中枢 Agent v0.1 的 Host 侧协调层与 DSH Web 客户端面板。已实现十五个 Host 垂直切片与票 26 客户端面板：
 
 - **票 09（只读分析）**：用户提交「工作区 + 分析需求」→ 中枢创建独立执行会话（显式 read-only）→ 执行只读分析 → 回报结构化摘要与证据引用 → 派发**执行会话之外的独立只读审查会话** → 记录审查结论 `passed` / `blocked` → 用户接受后任务完成。
 - **票 10（向原任务可靠补充要求）**：执行过程中用户可以对**原任务**补充约束、纠正方向或回答执行会话提出的问题。补充投递到原任务绑定的执行会话（不新建任务、不换工作区），消息状态按证据分级显示 `saved → admitted → seen → processed`；同一 `messageId` 重复提交不产生第二条业务命令；旧尝试/重复报告只进历史，不覆盖当前状态。
@@ -18,13 +18,14 @@
 - **票 22（独立复盘 + 用户确认）**：任务审查通过（实施审查）或纯分析任务验收后，只在任务记录里**登记**复盘待派发（同步、不建会话、不阻塞结果回传）；后台运行器单并发派发独立于执行者/审查者的只读复盘会话，依据不可变报告事件与审查结论生成草稿，区分「可确认结果 / 原因假设 / 可复用候选」；知识政策不可读时暂停知识提炼并标注「无知识依据，不可作为知识候选」；用户确认/纠正只追加任务记录中的确认状态（谁、何时、内容哈希），**不写 Vault/Wiki/索引/报告目录，不触发知识维护**。
 - **票 23（明确请求后的受控知识维护）**：只有显式维护请求入口（请求者、任务、主题范围、依据引用、受影响对象清单）会写知识文件；**政策前置**（不可读即 409 `knowledge-policy-unavailable`，零写入）、**范围受限**（只写列明对象，路径必须落在注入的维护根内，无删除/建目录动作）、**并发编辑检测**（`baseHash` 不一致即 409 `concurrent-edit`，不覆盖）、**写入后索引与双链校验**（不通过回滚原内容并报告，不静默成功）；成功回传修改文件清单、前后摘要/哈希与来源引用，产生 `delivery`/`decision`/`failure` 关键事件通知。
 - **票 24（后续任务正确复用获准更新的知识）**：分析任务派发**成功**后，把背景包里实际读到的知识条目记成可追溯的使用事实（条目标识 + 来源索引路径 + 文章路径 + 读取时间 + 适用条件），未使用知识时明确 `no-knowledge`；复用查询把「某次已应用维护」与「之后的派发使用事实」交叉比对，输出「被维护文件 → 引用它的任务/尝试/时间」映射，没有后续引用、维护未应用或知识源不可用时**不宣称复用成功**（`knowledge-source-degraded`）；效果（是否减少同类遗漏 / 是否被纠正）必须由用户或审查结果显式标注且带证据，无证据即 `unknown`，**不以新增/引用文章数代替收益**；可选提醒：维护后 N 个任务均未引用时产生 `decision` 通知，不自动重试、不改知识。
+- **票 26（客户端面板）**：在 DSH Web 注册「中枢」面板（对话主区 + 任务侧栏 + 证据抽屉）。只调用既有 `/api/central-agent/*` 路由，不新增 Host 接口：主区提交工作区分析请求、显示阶段与报告摘要、歧义时给候选工作区、补充消息按 `saved/admitted/seen/processed` 四态展示、待回答提问成卡片并绑定原任务；侧栏按工作区分组并给出阶段与待决策数量；证据抽屉默认折叠，展开才请求任务详情/报告摘要/审查结论/恢复包；审批动作区只映射已实现且服务端会校验的动作，缺可信输入时禁用并说明原因。视图模型是纯函数（`src/client-view.js`），由 `node --test` 覆盖，不依赖 React 渲染测试。
 
-本包是纯 ESM JavaScript，**无构建步骤**，测试只依赖 Node 内置 `node --test`，不需要 `pnpm install`。
+Host 侧是纯 ESM JavaScript，**无构建步骤**；客户端面板源码同为 ESM，只有安装前可选运行 `node build.mjs` 生成 `lib/client.js`（**本票未执行构建、未入库产物、未安装到 profile**）。测试只依赖 Node 内置 `node --test`，不需要 `pnpm install`。
 
 ## 当前边界（重要）
 
 - 实现「分析闭环 + 补充要求通道 + 方案批准/进入实施 + 实施结果独立审查/一轮返工 + 验收/单独集成批准/串行合并与合并后验证 + 换会话恢复 + 停止与停止核实 + 输入投递恢复 + 按索引最小知识背景 + 独立复盘草稿与用户确认 + 跨工作区分析/统一方案 + 按统一批准执行跨工作区实施/独立审查/联调/验收/串行集成 + 明确请求后的受控知识维护 + 知识使用记录与后续任务复用验证 + 满足条件后的任务环境安全清理 + 实施/集成中断对账与旧报告隔离」。
-- 复盘是**后台旁路**：登记同步完成，实际会话由宿主适配层在回合结束后/启动时触发 `runRetrospectives()`（也可用 `POST /retrospective-run` 手动触发）。复盘失败、超时或迟到只记录在复盘自身（`retrospective.status='failed'` + `failure` 通知），**不改变任务业务状态、不重试同一事件**。没有定时器 worker、没有客户端面板；进程在「复盘会话运行中」崩溃会留下 `running` 记录，需要人工处理（执行对账不接管复盘旁路，见票 18 范围）。
+- 复盘是**后台旁路**：登记同步完成，实际会话由宿主适配层在回合结束后/启动时触发 `runRetrospectives()`（也可用 `POST /retrospective-run` 手动触发）。复盘失败、超时或迟到只记录在复盘自身（`retrospective.status='failed'` + `failure` 通知），**不改变任务业务状态、不重试同一事件**。没有定时器 worker；票 26 的客户端面板只展示复盘状态与确认动作，不负责派发复盘；进程在「复盘会话运行中」崩溃会留下 `running` 记录，需要人工处理（执行对账不接管复盘旁路，见票 18 范围）。
 - 投递恢复（票 17）只覆盖**补充要求通道的消息**（票 10 的四级状态机记录）。票 09/12 的分析/审查出站请求仍在 `prompt` 返回后才写 `accepted` 消息记录，**没有做投递前持久化**；恢复报告会把这类遗留记录列入 `gaps`，但不改写其尝试状态（属后续票据）。
 - 恢复**不承诺外部副作用恰好执行一次**：只有「宿主日志确认没有该请求」或「从未发起投递」才重投；无法核实时一律停在 `needs_attention`。真实宿主上 `rpcId` / `turn` 语义与 `sessionPersistence.open` 读取能力**尚未做运行态验收**。
 - 换会话恢复只给**索引与摘要**；崩溃后的执行/集成对账（票 18）独立实现，`capabilities.crashReconciliation=true`，恢复包新增 `reconciliation` 段（最近一次对账的需人工项/隔离项/端口可用性）。执行对账只做只读核查与按证据续接，不重放合并、提交、提示或重建会话；记录缺失/不一致仍写进恢复包 `gaps`，不由模型猜测补齐；`state.json` 版本不符时恢复请求显式失败（500 `store/bad-version`），不返回空包。
@@ -44,7 +45,7 @@
 - 补充要求只投递给**原任务当前运行中的分析尝试**；任务/尝试不存在、已结束或进入不可接收状态时返回明确错误，不静默丢弃。`processed` 需要执行会话的结构化回执，宿主只返回接纳时状态停在 `admitted`。
 - 真实 DSH 宿主上的只读强制边界**尚未做运行态验收**。票 01 已记录：当前 DSH 没有开箱的只读预设；`read-only` 是 sandbox 模式，需要显式写入并验证。本适配器会写入 `sandbox/mode` 并核对；核对不了就返回 `readOnlyEnforced:false`，服务层随即 fail closed（不投递请求），不会假装边界已生效。
 - worktree 实施会话使用 `workspace-write` sandbox 模式，并核对宿主回读；无法确认时同样 fail closed（不投递实施请求）。但「cwd 指向 worktree」**不是授权根**：宿主 sandbox 的写入边界与进程可见性仍需运行态验证（票 01 缺口）。
-- 客户端面板（对话/侧栏/证据抽屉/批准按钮）未实现；本票只提供查询函数、Host HTTP 路由与批准/实施准入。
+- 客户端面板由**票 26** 提供（`dsh.client` + `src/client.js`）：对话主区、任务侧栏、证据抽屉与审批动作区；它只调用本包已有路由，未安装到任何 profile，也未在真实 DSH Web 渲染验收（见「客户端面板（票 26）」的未验证项）。
 - 未安装到任何 DSH profile、未 push、未修改 DSH 核心。
 
 ## 接入方式
@@ -773,7 +774,7 @@ saved（已持久化）──宿主接纳──▶ admitted（已投递/入队�
 - **自动清理默认不可用**：真实宿主未注入 `artifacts` 端口时，自动触发会跳过（`skipped: artifacts-port-missing`），必须由调用方显式调用清理并声明 `preservedRefs`。这是刻意的 fail-closed 降级，避免“没证据也自动删”。
 - **不做崩溃对账**（属票 18）：进程在删除中途崩溃后不会自动补删或核对；下次显式清理会基于 git 实际状态继续（已不在的 worktree/分支按 `already-cleaned` 处理）。
 - **不做失败子任务重试**：`partially-cleaned` / `preserved` 只提供再次显式清理的入口，不自动重试、不自动修改 worktree。
-- **没有客户端面板**：只有服务函数与 HTTP 路由，无清理按钮/证据抽屉。
+- **票 16 不新增清理界面**：票 26 面板只放已实现的清理路由；条件不满足时服务端返回 `preserved` 并保留环境，面板显示缺口而不是“一键清干净”的假按钮。
 - **prune 与目录残留**：只删除 git 注册的 worktree；未注册的残留目录不执行目录级 `rm`（避免越界删除），也不主动 `git worktree prune`。
 - **没有真实宿主 artifacts 端口**：本包未定义产物归档格式/位置；`preservedRefs` 是调用方对“已保存到清理之外”的显式声明，本包不验证引用内容是否存在。
 
@@ -1285,6 +1286,90 @@ config.knowledge = {
 - 停止中的任务用 `verifyStop(taskId)` 继续核实；已停止/无法停止的任务用 `resumeTask(taskId)` 显式解除栅栏（不推进 `stopEpoch`、不改批准与证据），再用任务查询/后续派发接口继续。`stop.test.mjs` 验证重启后再次核实与恢复。
 - 进程崩溃重启后先看 `reconciliation`：`needsAttention[]` 是执行/集成侧无法确认或需重新决定的事项（对应任务视图 `executionReconciliation`）；`isolated[]` 是只进历史的旧尝试。集成被标记 `integration_failed` 且代码为 `integration-not-started` / `merge-not-applied` 时，需要用户**重新批准集成动作**（旧批准动作不重复合并）；`merge-confirmed-…` 表示对账已补记合并并续跑验证。`execution-reconciliation.test.mjs` 覆盖上述路径。
 
+## 客户端面板（票 26）
+
+### 入口与构建
+
+- `package.json` 声明 `dsh.client = { platform: 'web', inject: [] }`，客户端源码入口为 `src/client.js`（ESM，React 薄层），包导出 `./client` 指向构建产物 `lib/client.js`。
+- `src/client-view.js` 是**纯视图模型**：无 React、无网络、无 `import`，`node --test` 直接覆盖。`src/client-data.js` 是传输层：把请求描述符发到 Host 路由并归一化响应/错误。
+- `build.mjs` 用 esbuild 把客户端源码打成 DSH 客户端模块加载器要求的 `window.__ModuleLoader__.load({ id: 'dsh-central-agent', factory })` 形态，`react` 等由宿主模块表提供、不重复打包。
+- **本票未安装到任何 profile、未执行 `node build.mjs`、未把 `lib/client.js` 入库**（根 `.gitignore` 与插件 `.gitignore` 均忽略 `lib/`）。安装前必须在具备 `esbuild` 的环境构建并核对产物。
+
+### 数据来源路由（全部为既有 Host 路由，未新增 Host 接口）
+
+| 界面区域 | 使用路由 | 说明 |
+| --- | --- | --- |
+| 任务侧栏 | `GET /api/central-agent/tasks` | 工作区分组、阶段、待决策计数；刷新按钮手动拉取，不轮询、不逐条刷入对话 |
+| 对话主区（选中任务） | `GET /api/central-agent/task?taskId=...` | 阶段、报告/方案摘要、审查结论、四态消息、提问、复盘状态与动作准入 |
+| 提交 / 澄清重提 | `POST /api/central-agent/tasks` | `{ workspace, description }`；澄清候选带原 `taskId` 重新提交 |
+| 补充 / 回答 | `POST /api/central-agent/follow-up` | `{ taskId, content, messageId?, kind?, questionId? }` |
+| 证据抽屉（任务分区） | `GET /api/central-agent/task?taskId=...` | 与主区共用一次任务查询；抽屉不重复请求已缓存任务 |
+| 证据抽屉（恢复包） | `GET /api/central-agent/recovery` | **默认不请求**，展开「恢复包」分区才请求；只渲染汇总/待决策/缺口 |
+| 审批动作 | `POST /accept`、`/approve`、`/implement`、`/integrate`、`/stop`、`/stop-verify`、`/resume`、`/cleanup`、`/retrospective-confirm`、`/knowledge-maintenance` | 只映射已实现且服务端校验的动作；禁用动作无请求 |
+
+补充消息的四态、结果与提问都来自任务视图里的 `followups` / `questions`，没有为客户端新增 Host 字段。
+
+### 状态映射（`src/client-view.js`）
+
+| 纯函数 | 映射 |
+| --- | --- |
+| `describeTaskStatus` | 任务状态 → 阶段/标签/是否自身需要决策/是否需关注；未知状态 → `phase:'unknown'` + `task-status-unknown` 缺口，不猜阶段 |
+| `messageStateView` / `messageTimeline` | 补充消息 → `saved → admitted → seen → processed` 固定四步、各自时间戳与证据说明；`failed`/`superseded` 单独标注，不把「已保存」显示成「已处理」 |
+| `questionCards` / `buildAnswerRequest` | 待回答卡片与已回答卡片；回答请求绑定原任务 `taskId` 与 `questionId`，空回答不提交 |
+| `decisionCount` / `buildSidebar` | 待决策数量 = 待回答问题数 + 阶段本身需要的决策（`question_pending` 不重复叠加）；按工作区分组并按更新时间倒序；未知状态标缺口；行内只有阶段/计数等摘要字段 |
+| `workspaceOptions` | 工作区下拉只来自既有任务，并允许手输绝对路径；Host 没有「已登记工作区列表」路由，这个缺口显式显示 |
+| `buildSubmitRequest` / `clarificationView` | 提交请求校验；歧义时展示服务端原因与候选工作区，候选缺失时标 `clarification-candidates-missing`，不替用户猜工作区 |
+| `submitOutcomeView` / `followupOutcomeView` | 已派发/待澄清/需处理/未知；补充重复提交明确提示“未产生第二条”，投递失败不冒充已处理 |
+| `resultSummaryView` / `mainAreaView` | 只展示服务端摘要与计数；报告缺失 → `report-missing` 缺口；主区分空态/加载/错误/就绪，任务数据缺失 → `task-data-missing`，不用占位内容 |
+| `describeApiError` | 503 → 中枢服务不可用、0/网络 → 无法连接、403/404/409/400/5xx 分类；保留服务端 `code/message`，不伪造成功数据 |
+| `actionAreaView` | 只返回 `IMPLEMENTED_ACTION_IDS` 内的动作；按状态启用；缺 `actionId`/`targetBranch`/`correction`/`maintenanceRequest` 时禁用并给出原因，禁用动作 `request:null` |
+| `createEvidenceDrawer` / `expandEvidence` / `evidenceSectionView` | 默认全部折叠；展开才生成 `GET /task`（任务详情/报告摘要/审查结论共用一个任务缓存）或 `GET /recovery` 请求；请求失败或数据缺失 → 明确错误 |
+
+### 审批动作区
+
+只呈现下列已实现、且 Host 路由会校验的动作：
+
+- `approve-plan`（需当前 `planVersion` 与宿主记录的用户动作 `actionId`，未接入时禁用）
+- `start-implementation`（需 `approved` 且方案版本存在）
+- `accept-result`（`reviewed`）
+- `approve-integration`（`accepted`，需目标分支与可信 `actionId`）
+- `stop` / `verify-stop` / `resume`（按停止状态）
+- `cleanup`（`completed`；条件不满足时服务端保留环境）
+- `retrospective-confirm`（复盘草稿 `draft_ready`；纠正需纠正内容）
+- `knowledge-maintenance`（需调用方按真实政策准备请求内容；客户端不自动生成，因此默认禁用并说明原因）
+
+不出现推送、部署、删除远程分支、回滚、重试子任务等未实现能力。
+
+### 状态与缺口约定
+
+- 面板**不使用模拟数据**：服务不可用、记录缺失、状态未知、报告缺失时显示错误或缺口标记，任务行/摘要留空并说明原因。
+- 不写入 Vault，不读取或复制完整执行日志；任务视图本身只含摘要与引用，证据抽屉也不请求日志正文。
+- 普通进度不进入对话：主区只显示阶段与结果摘要，侧栏只显示阶段/计数，刷新需要手动触发，避免逐条刷屏。
+- 通知只读展示缺口，没有通知投递/确认（ack）与面板角标（与票 11 缺口一致）。
+
+### 明确未验证 / 已知限制
+
+- **未安装、未构建产物入库、未在真实 DSH Web 渲染**：`lib/client.js` 不存在于本仓库；React 组件只有静态语法检查，没有浏览器冒烟或交互验收。
+- **浏览器可达性未验收**：Host 用 `connection.fetch.register` 注册 `/api/central-agent/*`；README 旧注记说明真实浏览器普通 `fetch` 是否需要额外 webServer exact 路由属后续接入工作。客户端用同源 `fetch`，若不可达会显示「无法连接中枢服务」错误，不会退化为模拟数据。
+- **工作区登记列表缺失**：Host 没有「已登记工作区」路由，下拉只能来自既有任务 + 手输路径（`workspace-registry-unavailable` 缺口）。
+- **真实用户动作注册表未接入**：`approve-plan` / `approve-integration` 需要可信 `actionId`，面板提供操作者输入位，但 DSH 侧尚未接线；未提供时按钮禁用并说明原因。
+- **知识维护内容不自动生成**：面板不提供维护请求编辑器，`knowledge-maintenance` 默认禁用；需调用方按真实政策准备 `changes[]` 后直接调路由。
+- **跨工作区面板能力有限**：侧栏可显示跨工作区任务分组，但客户端未提供多工作区提交表单（仅单工作区 `workspace`），跨工作区提交仍走服务层/接口。
+- **无轮询与推送**：任务阶段需要手动刷新；没有通知角标或后台唤醒。
+- 纯分析卡片未覆盖 `review_blocked` 的返工决策 UI：该状态只显示阶段与缺口，不提供“返工”假按钮（票 14 的返工由服务端自动一轮，非用户动作）。
+
+### 测试
+
+```powershell
+cd plugins/central-agent
+node --test "tests/client-view.test.mjs" "tests/client-data.test.mjs" "tests/client-entry.test.mjs"
+```
+
+- `client-view.test.mjs`：纯视图模型，覆盖空态/加载/错误、四态消息、待回答提问、待决策计数、审批动作白名单与禁用原因、证据按需展开与数据缺口。
+- `client-data.test.mjs`：fake 路由验证请求方法/URL/查询参数/JSON body、HTTP 错误与网络错误归一化。
+- `client-entry.test.mjs`：`dsh.client` 声明、客户端源码入口、纯视图模型无 React/网络、构建脚本形态与 README 记录。
+- 均不依赖 React 渲染、真实宿主、真实模型或真实 profile。
+
 ## 如何测试
 
 ```powershell
@@ -1307,6 +1392,23 @@ node --test "tests/*.test.mjs"
 - `knowledge-writer.test.mjs` / `index-consistency.test.mjs` 覆盖票 23 的端口与校验纯函数：路径限制在维护根内、无删除/建目录 API、原子写入、索引条目与双链解析（临时约定）、结构化问题码。
 - `knowledge-maintenance.test.mjs` 覆盖票 23 主链路：只读操作零写入、政策前置拒绝、成功应用与差异回传、并发编辑冲突与重试、越界/缺失目标拒绝、形状校验、一致性失败回滚、写入失败回滚、通知分级。`knowledge-maintenance-config.test.mjs` 覆盖“只读源不授予写权限”的注入配置；`knowledge-maintenance-routes.test.mjs` 覆盖 HTTP 映射。
 - `knowledge-usage.test.mjs` 覆盖票 24 使用事实：派发成功记录条目标识/来源路径/读取时间、未接入知识源明确 `no-knowledge`、背景包可用但无条目读取成功（`no-read-entries`）、派发失败不记录、跨工作区子任务各自记录。`knowledge-reuse.test.mjs` 覆盖复用查询（文件 → 任务/尝试/时间映射、维护前事实排除、跨子任务引用）、没有后续引用/维护未应用/知识源降级三种“不宣称复用成功”口径、效果标注（无证据 `unknown`、不改任务状态、关联维护记录）与复用提醒通知（窗口去重、不改知识/任务）。`knowledge-reuse-routes.test.mjs` 覆盖四个 HTTP 路由与错误码。
+- 客户端面板（票 26）：`client-view.test.mjs` 覆盖纯视图模型的空态/加载/错误、四态消息、待回答提问、待决策计数、审批动作白名单与禁用原因、证据按需展开与缺口；`client-data.test.mjs` 用 fake 路由覆盖请求方法与 JSON 形状、HTTP/网络错误归一化；`client-entry.test.mjs` 覆盖 `dsh.client` 声明、源码入口、纯视图模型约束与构建脚本形态。**不依赖 React 渲染、真实宿主或真实 profile。**
+
+## 票 26 验收项对应
+
+| 验收项 | 落点 | 测试 |
+| --- | --- | --- |
+| 提供客户端入口（`dsh.client`，platform web），可在开发/测试构建中加载；不安装到 profile | `package.json` 的 `dsh.client = {platform:'web'}` 与 `exports['./client']`；`src/client.js` 薄 React 层；`build.mjs` 生成 `lib/client.js`。本票未构建、未入库产物、未安装 | `client-entry.test.mjs`；`node --check src/client.js`（仅语法） |
+| 对话主区：选择工作区提交分析；显示阶段与结果摘要；歧义时显示澄清选项 | `buildSubmitRequest` / `submitOutcomeView` / `clarificationView` / `mainAreaView` / `resultSummaryView`；候选工作区带原 `taskId` 重提 | `client-view.test.mjs` |
+| 补充消息四态展示，不以“已发送”冒充“已处理”；重复提交明确提示 | `messageStateView` / `messageTimeline` / `followupOutcomeView`；四步固定顺序与独立时间戳；`duplicate` 提示未产生第二条 | `client-view.test.mjs` |
+| 执行会话提问以待回答卡片呈现，回答绑定原任务，卡片变为已回答 | `questionCards` / `buildAnswerRequest`；`kind:'answer'` + `questionId` + 原 `taskId`；已回答卡片显示摘要与时间 | `client-view.test.mjs` |
+| 任务侧栏：工作区分组、任务列表、当前阶段、待决策数量；普通进度不刷屏 | `buildSidebar` / `decisionCount`；行内仅阶段/计数/时间；未知状态标缺口；手动刷新不轮询 | `client-view.test.mjs` |
+| 证据抽屉按需请求任务详情、报告摘要、审查结论、恢复包；默认不加载正文与完整日志 | `createEvidenceDrawer` / `expandEvidence` / `evidenceSectionView`；默认全折叠；展开才生成 `GET /task` 或 `GET /recovery`，任务缓存复用；恢复包只渲染汇总/待决策/缺口 | `client-view.test.mjs`、`client-data.test.mjs` |
+| 审批动作区只呈现已实现且服务端会校验的动作；不放未实现能力的假按钮 | `IMPLEMENTED_ACTION_IDS` / `actionAreaView`：10 个已实现动作按状态启用；缺可信输入禁用且 `request:null`；不含推送/部署/回滚/重试子任务 | `client-view.test.mjs` |
+| 服务不可用、数据缺失、状态未知时显示明确错误或缺口，不使用模拟数据 | `describeApiError` / `buildSidebar` / `mainAreaView` / `resultSummaryView` / `evidenceSectionView` 的错误与缺口分支；无占位任务或编造摘要 | `client-view.test.mjs`、`client-data.test.mjs` |
+| 不写入 Vault，不把完整执行日志复制进对话或客户端状态 | 客户端只调用既有只读/动作路由；视图模型只使用任务视图的摘要与引用字段；证据抽屉不请求日志正文；无任何写 Vault 路径 | `client-entry.test.mjs`（无 Node/Vault 导入）、`client-view.test.mjs` |
+| 测试用 fake 路由覆盖空态、加载、错误、四态消息、待回答提问、待决策数量与证据按需展开；不依赖真实模型或宿主 | 三个客户端测试文件；`client-data.test.mjs` 的 fake 路由 | `node --test "tests/client-*.test.mjs"` |
+| 浏览器关键操作（T29）：对话、任务选择、证据展开、独立审批与恢复状态一致 | 视图模型与动作区映射已覆盖；**真实浏览器交互未验证**（未安装/未构建/未渲染），不声称已通过 T29 浏览器冒烟 | 仅静态/单元层；浏览器验收留待安装后另行执行 |
 
 ## 票 24 验收项对应
 
@@ -1508,8 +1610,8 @@ node --test "tests/*.test.mjs"
 - **复盘用户确认鉴权（票 22）**：`by` 由调用方传入，未接宿主真实用户动作注册表（与 `acceptResult` 相同缺口）；确认不触发报告保存或知识维护许可。
 - **背景包内容边界（票 21）**：只含引用与摘要，摘要取自主索引/主题索引；文章正文不进入任务记录、提示词与 `state.json`。索引没有摘要的条目只保留引用。ADR/决策没有独立解析，按主题索引条目处理。
 - **「必须依赖项目约束」判定（票 21）**：本实现没有「该任务必须依赖某项目约束」的输入或策略，因此知识缺口一律按契约降级继续（`degraded` + 提示词标注），不会自动暂停任务；若政策要求某些任务必须停等，需要新契约与输入字段。当前只保证不编造约束、不把缺口当依据。
-- **知识背景包上限与展示**：默认上限是工程选择（可配置）；无客户端知识面板/证据抽屉，只通过任务视图与提示词暴露。
-- **客户端面板与批准 UI**：无对话主区、侧栏、证据抽屉、批准按钮；批准/开始实施/补充/恢复只有服务函数与 HTTP 路由。路由层没有鉴权与 Origin 校验（由宿主连接层负责）。
+- **知识背景包上限与展示**：默认上限是工程选择（可配置）；票 26 面板不提供知识面板或知识证据分区，只通过任务视图与提示词暴露。
+- **客户端面板与批准 UI（票 26）**：面板已提供对话主区、侧栏、证据抽屉与动作区，但**未安装、未构建产物入库、未在真实 DSH Web 渲染验收**；真实浏览器能否直接访问 `connection.fetch` 路由尚未验收（见下节）。批准动作仍要求宿主注入可信用户动作校验端口（未接线时 403 `approval-source-untrusted`），面板对应按钮禁用并说明原因。路由层没有鉴权与 Origin 校验（由宿主连接层负责）。
 - **通知投递与确认**：只生成持久化通知记录并支持读取，**未实现投递状态流转（ack）、按通知唤醒宿主模型或面板角标**。待处理通知会一直保留；后续票需要定义“已投递/已确认”并清理，避免把记录当已通知。
 - **停止（13）已实现，但有明确降级**：
   - 取消是**尽力**语义：宿主 `cancel` 只保证取消已请求；没有后续宿主状态证据时任务停在 `stopping`，需要 `verifyStop` 反复核实，不会自动宣称已停止。
