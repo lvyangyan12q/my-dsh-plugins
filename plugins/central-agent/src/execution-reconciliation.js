@@ -315,13 +315,6 @@ function classifyAttemptOwnership(state, attempt) {
 
 // ---------------------------------------------------------------- 尝试核查
 
-function resumeAction(attempt) {
-  return {
-    attemptId: attempt.id,
-    previousStatus: attempt.status,
-  }
-}
-
 async function inspectOpenAttempt({ state, attempt, at, gateway, git, resumeTurn, gaps }) {
   const ownership = classifyAttemptOwnership(state, attempt)
   const kind = attempt.kind ?? null
@@ -1119,9 +1112,7 @@ export function createExecutionReconciler({
       .filter((task) => task && task.status === 'integrating')
       .sort((left, right) => String(left.updatedAt ?? '').localeCompare(String(right.updatedAt ?? '')))
     for (const task of integratingTasks) {
-      if (source !== 'startup' && typeof isIntegrationPending === 'function') {
-        // 在途集成由进程内队列守卫；inspectIntegration 内部统一判定。
-      }
+      // 在途集成由进程内队列守卫；inspectIntegration 内部统一判定（pending → waiting）。
       inspections.push(
         await inspectIntegration({
           state: snapshot,
