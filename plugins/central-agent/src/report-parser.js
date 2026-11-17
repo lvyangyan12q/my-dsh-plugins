@@ -57,7 +57,12 @@ function truncate(value, limit) {
   return text.length > limit ? `${text.slice(0, limit)}…` : text
 }
 
-function normalizePath(rawPath) {
+/**
+ * 规范化工作区相对路径（证据引用与修改范围共用）：拒绝绝对路径与 `..` 逃逸。
+ * @param {unknown} rawPath
+ * @returns {{ path: string } | { error: string }}
+ */
+export function normalizeWorkspaceRelativePath(rawPath) {
   if (typeof rawPath !== 'string' || rawPath.trim() === '') return { error: 'path-missing' }
   const raw = rawPath.trim()
   const normalized = raw.replace(/\\/g, '/')
@@ -67,6 +72,10 @@ function normalizePath(rawPath) {
   const segments = normalized.split('/')
   if (segments.some((segment) => segment === '..' || segment === '')) return { error: 'path-escapes-workspace' }
   return { path: segments.join('/') }
+}
+
+function normalizePath(rawPath) {
+  return normalizeWorkspaceRelativePath(rawPath)
 }
 
 /**

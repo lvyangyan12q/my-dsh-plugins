@@ -110,6 +110,58 @@ export function buildAnalysisPrompt({ description, workspace, knowledge = null }
 }
 
 /**
+ * 跨工作区子任务分析提示词（票 19）：只说明总任务、本子任务工作区、同批工作区与输出格式。
+ * 子任务之间不共享会话转录：接口约定、依赖、修改范围与验收条件经结构化报告交给协调层，
+ * 由统一方案汇总；会话本身只做本工作区的只读分析。
+ */
+export function buildSubtaskAnalysisPrompt({ description, workspace, subtaskId, siblings = [], knowledge = null }) {
+  return [
+    '你是中枢跨工作区总任务的独立执行会话，本子任务处于只读分析阶段。',
+    `子任务：${subtaskId}`,
+    `本子任务负责的工作区：${workspace}`,
+    `同批子任务工作区（仅用于接口/依赖协调参考，不要越界分析或修改）：${
+      siblings.length > 0 ? siblings.join('、') : '（无）'
+    }`,
+    ...knowledgeSection(knowledge),
+    '',
+    '总任务需求：',
+    description,
+    '',
+    '边界：',
+    '- 只读分析本工作区。禁止创建、修改、删除任何文件，禁止 git 提交/分支/合并等写操作。',
+    '- 不要读取或修改同批其他工作区的文件；跨工作区协作只通过结构化报告声明接口与依赖。',
+    '- 只报告能被本工作区实际文件位置支撑的结论。',
+    '- 不输出完整命令日志或长段转录；中枢只接收摘要、接口约定、依赖与证据引用。',
+    '',
+    '除标准分析结论外，如涉及与其他工作区协作，请声明：',
+    '- interfaces：本工作区对外提供或需要的接口约定（名称 + 简述）；',
+    '- dependsOn：依赖的其他工作区绝对路径或子任务标识（仅限总任务已覆盖的工作区）；',
+    '- modifications：预计需要修改的本工作区相对路径（修改范围）；',
+    '- acceptance：本工作区改动的验收条件。',
+    '',
+    '完成后输出且仅输出一个 JSON 代码块（可以附一句说明），结构：',
+    JSON_FENCE,
+    JSON.stringify(
+      {
+        kind: 'analysis',
+        summary: '不超过 200 字的结论摘要',
+        findings: ['关键发现，每条一句话'],
+        evidence: [
+          { path: '相对工作区的文件路径', lineStart: 1, lineEnd: 10, quote: '支撑该结论的短引用（可选）' },
+        ],
+        interfaces: [{ name: '接口名', description: '接口约定简述' }],
+        dependsOn: ['依赖的工作区绝对路径或子任务标识'],
+        modifications: ['预计修改的相对路径'],
+        acceptance: ['验收条件'],
+      },
+      null,
+      2,
+    ),
+    '```',
+  ].join('\n')
+}
+
+/**
  * 补充要求提示词：内容来自用户对原任务的约束/纠正/回答。
  * 要求执行会话按顺序处理，并在输出中用 followup-ack 回执 messageId（processed 的唯一证据）。
  */

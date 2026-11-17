@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
-import { analysisReportText, createHarness, createTempDir, promptText, reviewVerdictText } from './helpers.mjs'
+import { analysisReportText, createHarness, promptText, reviewVerdictText } from './helpers.mjs'
 
 const followupRequestId = (taskId, messageId) => `${taskId}:followup:${messageId}`
 
@@ -242,8 +242,7 @@ test('任务/尝试不存在、已结束或不可接收时返回明确错误，�
   })
 
   // 待澄清任务还没有绑定的执行会话。
-  const other = createTempDir(t)
-  const clarifying = await h.service.submit({ workspaces: [h.workspace, other], description: '分析入口' })
+  const clarifying = await h.service.submit({ description: '分析入口' })
   assert.equal(clarifying.outcome, 'clarification_required')
   await assert.rejects(h.service.addFollowup(clarifying.task.id, { content: '补充' }), (error) => {
     assert.equal(error.code, 'task-has-no-attempt')

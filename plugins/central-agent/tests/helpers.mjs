@@ -29,6 +29,7 @@ export function createFakeIds(start = 0) {
   const counts = {}
   return {
     task: () => next('task'),
+    subtask: () => next('subtask'),
     attempt: () => next('attempt'),
     session: () => next('session'),
     message: () => next('message'),

@@ -1,6 +1,7 @@
 /**
  * 中枢任务协调服务（票 09 只读分析 + 票 10 补充要求 + 票 12 方案批准/进入实施
- * + 票 14 实施结果独立审查与一轮自动返工 + 票 15 验收与串行集成 + 票 22 独立复盘草稿与用户确认）。
+ * + 票 13 停止与核实 + 票 14 实施结果独立审查与一轮自动返工 + 票 15 验收与串行集成
+ * + 票 19 跨工作区分析/统一方案 + 票 22 独立复盘草稿与用户确认）。
  *
  * 对外提供应用边界：`submit()` 接收「工作区 + 任务描述」，`getTask()/listTasks()`
  * 提供任务视图，`onSessionTurnEnd()/onSessionEvent()` 接收执行/审查/复盘会话的回合结束与
@@ -13,9 +14,12 @@
  * 实施编排在 implementation-service.js、实施审查/返工在 review-service.js、
  * 独立复盘在 retrospective-service.js（草稿纯函数在 retrospective-draft.js）、
  * 补充通道在 followup-service.js、验收与集成在 integration-service.js；
+ * 停止/核实/恢复在 stop-service.js（栅栏与代次在 stop-epoch.js）；
+ * 跨工作区总任务/子任务在 subtasks.js（统一方案汇总纯函数在 plan-aggregation.js）；
  * 知识背景包在 context-pack.js（派发前按索引构建，票 21）；
  * 投递恢复（票 17）在 delivery-recovery.js，待投递正文的持久化在 delivery-outbox.js。
- * 本类只做应用边界与视图组装。停止/清理/崩溃对账/跨工作区属后续票据，未实现。
+ * 本类只做应用边界与视图组装。清理（票 16）、崩溃对账与副作用核查（票 18）、
+ * 跨工作区实施/联调/验收（票 20）属后续票据，未实现。
  */
 import { join } from 'node:path'
 import { systemClock } from './clock.js'
@@ -41,6 +45,8 @@ import { appendHistory, taskHistoryView } from './history.js'
 import { findApproval, recordPlan } from './approval.js'
 import { ImplementationCoordinator } from './implementation-service.js'
 import { ImplementationReviewCoordinator } from './review-service.js'
+import { SubtaskCoordinator, collectTaskSubtasks, isCrossWorkspaceTask, subtaskView } from './subtasks.js'
+import { unifiedPlanView } from './plan-aggregation.js'
 import { RetrospectiveCoordinator } from './retrospective-service.js'
 import { retrospectiveView } from './retrospective-draft.js'
 import { IntegrationCoordinator } from './integration-service.js'
@@ -151,6 +157,7 @@ export class CentralAgentService {
     implementationSandboxMode = null,
     implementationService = null,
     implementationReviewService = null,
+    subtaskCoordinator = null,
     retrospectiveService = null,
     retrospective = null,
     integrationService = null,
@@ -216,6 +223,18 @@ export class CentralAgentService {
             at,
             mergeWindowMs: this.notificationMergeWindowMs,
           }),
+      })
+    // 跨工作区子任务协调（票 19）：多工作区提交拆成总任务 + 每工作区子任务并行分析。
+    this.subtasks =
+      subtaskCoordinator ??
+      new SubtaskCoordinator({
+        store,
+        gateway,
+        clock,
+        ids,
+        knowledge: this.knowledge,
+        notificationMergeWindowMs: this.notificationMergeWindowMs,
+        notify: (state, event) => this.#notify(state, event),
       })
     // 实施编排：批准校验、基线确认、worktree 生命周期与交接（票 12）。
     const resolvedImplementationSandbox =
@@ -336,15 +355,31 @@ export class CentralAgentService {
       unique.push(item)
     }
     if (unique.length > 1) {
-      return this.#clarify({
-        task,
+      // 已有任务仍保持单工作区归属语义：不把补充提交改写成另一个总任务。
+      if (task) {
+        return this.#clarify({
+          task,
+          description,
+          title: input.title,
+          intent,
+          reason: 'multiple-workspaces',
+          message: '该任务已绑定单一工作区；多工作区需求应作为新任务提交（跨工作区总任务）',
+          candidates: unique.map((item) => item.canonical),
+          keepStatus: true,
+        })
+      }
+      // 票 19：一次提交多个工作区 → 总任务 + 每工作区子任务，各自独立只读分析会话。
+      const dispatched = await this.subtasks.submit({
         description,
-        title: input.title,
+        title: taskTitle(input.title || description),
         intent,
-        reason: 'multiple-workspaces',
-        message: '请求包含多个候选工作区，请确认要分析哪一个',
-        candidates: unique.map((item) => item.canonical),
+        targets: unique,
+        topic: input.topic,
       })
+      const state = await this.store.read()
+      const taskView = this.#taskView(state, dispatched.taskId)
+      // 全部子任务派发失败时与单工作区语义一致：返回待处理而不是假装已派发。
+      return { outcome: taskView?.status === 'needs_attention' ? 'attention_required' : 'dispatched', task: taskView }
     }
 
     const target = unique[0]
@@ -426,10 +461,24 @@ export class CentralAgentService {
    * - 纯分析任务：验收即 `completed`；
    * - 代码任务：验收记录绑定任务/尝试/审查轮次并进入 `accepted`，**仍需单独集成批准**
    *   与集成验证后才能完成；重复验收幂等，不改写首次验收记录。
+   * - 跨工作区总任务（票 19）：执行、联调与验收属票 20，未实现；这里 fail closed，
+   *   不按单任务验收口径把总任务标成完成。
    * @param {string} taskId
    * @param {{ by?: string, note?: string }} [options]
    */
   async acceptResult(taskId, { by = 'user', note = null } = {}) {
+    if (nonEmptyString(taskId)) {
+      const state = await this.store.read()
+      const task = state.tasks[taskId.trim()] ?? null
+      // 票 19：跨工作区总任务需要先按统一方案执行并汇总联调证据，验收属票 20，未实现。
+      if (task?.kind === 'cross-workspace') {
+        throw new ConflictError(
+          'cross-workspace-acceptance-not-supported',
+          '跨工作区总任务需按统一方案执行并汇总联调证据后才可验收（票 20，未实现）',
+          { details: { taskId: task.id, status: task.status } },
+        )
+      }
+    }
     const result = await this.integration.acceptResult(taskId, { by, note })
     // 票 22：纯分析任务验收后只登记复盘待派发（幂等、同步、不阻塞结果回传）。
     // 代码任务验收只进入 `accepted`，仍需独立集成批准与验证，这里不生成复盘。
@@ -687,6 +736,10 @@ export class CentralAgentService {
         summary: this.#reportSummary(attempt, payload.finalText),
       })
       return { outcome: 'ignored', reason: 'request-mismatch' }
+    }
+    // 子任务分析回合结束：交给跨工作区协调器（失败只影响该子任务，全部终态才汇总方案）。
+    if (attempt.subtaskId) {
+      return this.#withTaskView(await this.subtasks.onTurnEnd(attempt, payload))
     }
     // 原子认领 running 尝试：并发/重复的回合结束事实只有第一个能进入处理；
     // 停止代次推进或停止栅栏生效后，迟到报告只进历史（契约 §4/§6）。
@@ -1501,7 +1554,7 @@ export class CentralAgentService {
     const reports = (task.reportIds ?? []).map((id) => state.reports[id]).filter(Boolean).map(reportView)
     const reviews = (task.reviewIds ?? []).map((id) => state.reviews[id]).filter(Boolean)
     const reviewViews = reviews.map(reviewView)
-    const analysisAttempt = attempts.find((item) => item.kind === ANALYSIS) ?? null
+    const analysisAttempt = attempts.find((item) => item.kind === ANALYSIS && !item.subtaskId) ?? null
     const followups = collectTaskFollowups(state, task)
     const approval = findApproval(state, task)
     const implementationReviewFact = task.implementationReview ?? null
@@ -1521,9 +1574,21 @@ export class CentralAgentService {
       title: task.title,
       description: task.description,
       intent: task.intent,
+      kind: task.kind ?? null,
       readOnly: task.readOnly,
       status: task.status,
       workspace: task.workspace,
+      // 票 19：总任务覆盖集合、子任务状态与统一方案（单工作区任务为空数组/null）。
+      workspaces: isCrossWorkspaceTask(task)
+        ? (task.workspaces ?? []).map((item) => item.path)
+        : task.workspace?.path
+          ? [task.workspace.path]
+          : [],
+      subtasks: isCrossWorkspaceTask(task)
+        ? collectTaskSubtasks(state, task).map((subtask) => subtaskView(state, subtask))
+        : [],
+      unifiedPlan: isCrossWorkspaceTask(task) ? unifiedPlanView(task.unifiedPlan) : null,
+      pendingDecisions: isCrossWorkspaceTask(task) ? crossWorkspaceDecisions(task) : [],
       knowledge: task.knowledge ?? null,
       plan: task.plan ?? null,
       currentAttemptId: task.currentAttemptId ?? null,
@@ -1588,8 +1653,18 @@ export class CentralAgentService {
       title: task.title,
       status: task.status,
       intent: task.intent,
+      kind: task.kind ?? null,
       workspacePath: task.workspace?.path ?? null,
       isGit: task.workspace?.isGit ?? null,
+      // 票 19：总任务在侧栏给出覆盖工作区数量与子任务状态计数，不复制子任务转录。
+      workspaceCount: isCrossWorkspaceTask(task)
+        ? (task.workspaces ?? []).length
+        : task.workspace?.path
+          ? 1
+          : 0,
+      subtaskCount: isCrossWorkspaceTask(task) ? (task.subtaskIds ?? []).length : 0,
+      subtaskStatusCounts: isCrossWorkspaceTask(task) ? subtaskStatusCounts(state, task) : null,
+      unifiedPlanStatus: task.unifiedPlan?.status ?? null,
       knowledgeStatus: task.knowledge?.status ?? null,
       knowledgeGapCodes: (task.knowledge?.gaps ?? []).map((gap) => gap.code),
       planVersion: task.plan?.version ?? null,
@@ -1649,10 +1724,30 @@ function deliveryRecoveryView(messages, latestRun) {
   }
 }
 
+/**
+ * 子任务状态计数（侧栏摘要用）：只给状态 → 数量，不含子任务内容。
+ * @param {object} state
+ * @param {object} task
+ */
+function subtaskStatusCounts(state, task) {
+  const counts = {}
+  for (const subtask of collectTaskSubtasks(state, task)) {
+    counts[subtask.status] = (counts[subtask.status] ?? 0) + 1
+  }
+  return counts
+}
+
+/** 总任务待决策项：来自统一方案的汇总结论；未生成方案时为空。 */
+function crossWorkspaceDecisions(task) {
+  const decisions = task?.unifiedPlan?.decisions
+  return Array.isArray(decisions) ? decisions.map((item) => ({ ...item })) : []
+}
+
 function attemptView(attempt) {
   return {
     id: attempt.id,
     kind: attempt.kind,
+    subtaskId: attempt.subtaskId ?? null,
     phase: attempt.phase ?? null,
     reviewRound: attempt.reviewRound ?? null,
     reworkRound: attempt.reworkRound ?? null,
@@ -1836,6 +1931,7 @@ function approvalView(approval) {
   return {
     id: approval.id,
     taskId: approval.taskId,
+    subtaskIds: [...(approval.subtaskIds ?? [])],
     planVersion: approval.planVersion,
     workspaces: [...(approval.workspaces ?? [])],
     scopeSummary: approval.scopeSummary,

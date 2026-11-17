@@ -7,7 +7,7 @@ import { test } from 'node:test'
 import { CentralAgentService } from '../src/hub-service.js'
 import { registerRoutes } from '../src/routes.js'
 import { createFakeFetchRegistry } from './fake-routes.mjs'
-import { analysisReportText, createHarness, createTempDir, reopenService, reviewVerdictText } from './helpers.mjs'
+import { analysisReportText, createHarness, reopenService, reviewVerdictText } from './helpers.mjs'
 
 async function driveToReviewed(h, taskId) {
   const pending = await h.service.getTask(taskId)
@@ -98,15 +98,13 @@ test('connection.fetch 路由可提交任务、查询列表与详情、验收通
   assert.equal(accepted.task.decision.by, 'user-test')
 })
 
-test('歧义请求经路由返回待澄清状态且不派发', async (t) => {
+test('缺少工作区的请求经路由返回待澄清状态且不派发', async (t) => {
   const h = createHarness(t)
   const registry = createFakeFetchRegistry()
   const dispose = registerRoutes(registry, h.service)
   t.after(() => dispose())
-  const other = createTempDir(t)
 
   const response = await registry.invoke('POST', '/api/central-agent/tasks', {
-    workspaces: [h.workspace, other],
     description: '分析入口文件结构',
   })
 
@@ -114,7 +112,7 @@ test('歧义请求经路由返回待澄清状态且不派发', async (t) => {
   const body = await response.json()
   assert.equal(body.outcome, 'clarification_required')
   assert.equal(body.task.status, 'clarification_required')
-  assert.equal(body.task.clarification.reason, 'multiple-workspaces')
+  assert.equal(body.task.clarification.reason, 'workspace-required')
   assert.equal(h.gateway.calls.create.length, 0)
 })
 

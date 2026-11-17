@@ -9,6 +9,7 @@ const token = () => randomUUID().replace(/-/g, '').slice(0, 12)
 export function createIdFactory() {
   return {
     task: () => `task-${token()}`,
+    subtask: () => `subtask-${token()}`,
     attempt: () => `attempt-${token()}`,
     session: () => `hub-analysis-${token()}`,
     message: () => `msg-${token()}`,

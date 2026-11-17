@@ -20,6 +20,7 @@ export function createEmptyState() {
   return {
     version: STORE_VERSION,
     tasks: {},
+    subtasks: {},
     attempts: {},
     messages: {},
     reports: {},
@@ -74,6 +75,7 @@ export function createTaskStore({ dir } = {}) {
       throw new HubError('store/corrupt', `任务存储缺少 tasks 对象：${file}`, { status: 500 })
     }
     for (const table of [
+      'subtasks',
       'attempts',
       'messages',
       'reports',

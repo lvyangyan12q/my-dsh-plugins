@@ -11,7 +11,7 @@ import assert from 'node:assert/strict'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { createHarness, createTempDir, driveToReviewed, reopenService } from './helpers.mjs'
+import { createHarness, driveToReviewed, reopenService } from './helpers.mjs'
 import { createFakeFetchRegistry } from './fake-routes.mjs'
 import { registerRoutes } from '../src/routes.js'
 
@@ -214,8 +214,7 @@ test('交付事件生成通知，重启后仍可恢复；同一任务同一事�
 
 test('同一任务同一事件类型超出合并窗口后重新生成通知', async (t) => {
   const h = createHarness(t)
-  const other = createTempDir(t)
-  const first = await h.service.submit({ workspaces: [h.workspace, other], description: '需要澄清目标工作区' })
+  const first = await h.service.submit({ description: '需要澄清目标工作区' })
 
   let decisions = await h.service.listNotifications({ type: 'decision' })
   assert.equal(decisions.length, 1)
@@ -223,14 +222,14 @@ test('同一任务同一事件类型超出合并窗口后重新生成通知', as
   assert.equal(decisions[0].count, 1)
 
   // 仍在窗口内：同一任务同一事件类型合并，不新增通知记录。
-  await h.service.submit({ taskId: first.task.id, workspaces: [h.workspace, other], description: '仍然不明确' })
+  await h.service.submit({ taskId: first.task.id, description: '仍然不明确' })
   decisions = await h.service.listNotifications({ type: 'decision' })
   assert.equal(decisions.length, 1)
   assert.equal(decisions[0].count, 2)
 
   // 超过合并窗口：重新生成一条记录。
   h.clock.set('2026-01-01T01:00:00.000Z')
-  await h.service.submit({ taskId: first.task.id, workspaces: [h.workspace, other], description: '仍不明确' })
+  await h.service.submit({ taskId: first.task.id, description: '仍不明确' })
   decisions = await h.service.listNotifications({ type: 'decision' })
   assert.equal(decisions.length, 2)
   assert.equal(decisions.filter((item) => item.dedupeKey === `${first.task.id}:decision`).length, 2)
@@ -285,8 +284,7 @@ test('恢复后继续批准与开始实施，作用于原任务与原分析尝�
 
 test('恢复后可继续补充澄清信息并派发到原任务', async (t) => {
   const h = createHarness(t)
-  const other = createTempDir(t)
-  const pending = await h.service.submit({ workspaces: [h.workspace, other], description: '目标不明确的分析' })
+  const pending = await h.service.submit({ description: '目标不明确的分析' })
   assert.equal(pending.outcome, 'clarification_required')
 
   const reopened = reopenService(h)
