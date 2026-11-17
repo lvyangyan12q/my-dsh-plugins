@@ -7,9 +7,9 @@
  *
  * 本包已实现「指定工作区 → 只读分析 → 独立只读审查 → 用户接受」、「向原任务可靠补充
  * 要求/回答问题」、「方案批准 → 显式开始修改 → 确认基线、创建/复用 worktree → 受限实施
- * 会话 → 实施结果独立只读审查 → 原批准范围内自动返工一轮并复审」与
- * 「换中枢会话 → 恢复包 + 通知分级」五个切片。停止（13）、验收/集成（15）、清理（16）、
- * 投递恢复（17）、崩溃对账（18）、跨工作区（19/20）属后续票据，未实现。
+ * 会话 → 实施结果独立只读审查 → 原批准范围内自动返工一轮并复审」、「换中枢会话 →
+ * 恢复包 + 通知分级」与「输入投递中断后的恢复对账（重启时自动跑一次）」五个切片。
+ * 停止（13）、验收/集成（15）、清理（16）、崩溃对账（18）、跨工作区（19/20）属后续票据，未实现。
  */
 import { join } from 'node:path'
 import { createTaskStore } from './task-store.js'
@@ -62,7 +62,7 @@ export function createService(config = {}) {
     config.store ??
     (nonEmptyString(config.dataDir) ? createTaskStore({ dir: config.dataDir }) : null)
   if (!gateway || !store) return null
-  return new CentralAgentService({
+  const service = new CentralAgentService({
     store,
     gateway,
     clock: deps.clock ?? config.clock ?? systemClock,
@@ -74,6 +74,9 @@ export function createService(config = {}) {
     implementationSandboxMode: deps.implementationSandboxMode ?? config.implementationSandboxMode ?? null,
     notificationMergeWindowMs: deps.notificationMergeWindowMs ?? config.notificationMergeWindowMs ?? undefined,
   })
+  // 票 17：启动后异步执行一次投递恢复；失败不阻塞插件加载，也不影响对外可用。
+  void service.recoverDeliveries().catch(() => {})
+  return service
 }
 
 /**
@@ -121,6 +124,9 @@ export function createHostService(host, config = {}) {
       implementationSandboxMode: config.implementationSandboxMode ?? null,
       notificationMergeWindowMs: config.notificationMergeWindowMs ?? undefined,
     })
+    // 票 17：用真实 Host 服务组装后先做一次投递恢复（与创建会话等动作不并发冲突：
+    // 恢复完成前不会自动开启新的派发，新派发由调用方显式触发）。
+    void service.recoverDeliveries().catch(() => {})
     return { gateway, service, dataDir }
   } catch (error) {
     gateway.dispose()
