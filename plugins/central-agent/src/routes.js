@@ -21,6 +21,7 @@ export const ROUTES = [
   { name: 'stop', method: 'POST', path: '/api/central-agent/stop' },
   { name: 'stop-verify', method: 'POST', path: '/api/central-agent/stop-verify' },
   { name: 'resume', method: 'POST', path: '/api/central-agent/resume' },
+  { name: 'integrate', method: 'POST', path: '/api/central-agent/integrate' },
   // 票 17：投递恢复报告与显式恢复（重启后由插件自动跑一次，这里也可手动触发）。
   // 注意与票 11 的换会话恢复包（`/recovery`）区分：这里是消息投递对账。
   { name: 'delivery-recovery', method: 'GET', path: '/api/central-agent/delivery-recovery' },
@@ -40,6 +41,7 @@ const POST_ROUTES = new Set([
   'follow-up',
   'approve',
   'implement',
+  'integrate',
   'delivery-recover',
   'retrospective-confirm',
   'retrospective-run',
@@ -171,6 +173,21 @@ export async function handleRoute(name, service, request, unavailableReason = nu
         }
         case 'resume': {
           const result = await service.resumeTask(requireTaskId(body), { by: body.by, note: body.note })
+          return json(200, result)
+        }
+        case 'integrate': {
+          const result = await service.approveIntegration(requireTaskId(body), {
+            targetBranch: body.targetBranch,
+            targetCommit: body.targetCommit,
+            actionId: body.actionId ?? body.grantedBy?.actionId,
+            note: body.note,
+            // 越界动作由服务层显式拒绝（400 integration-action-out-of-scope），不静默忽略。
+            push: body.push,
+            deploy: body.deploy,
+            deleteRemoteBranch: body.deleteRemoteBranch,
+            force: body.force,
+            remote: body.remote,
+          })
           return json(200, result)
         }
         case 'delivery-recover': {

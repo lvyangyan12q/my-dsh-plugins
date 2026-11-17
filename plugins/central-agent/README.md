@@ -6,9 +6,11 @@
 - **票 10（向原任务可靠补充要求）**：执行过程中用户可以对**原任务**补充约束、纠正方向或回答执行会话提出的问题。补充投递到原任务绑定的执行会话（不新建任务、不换工作区），消息状态按证据分级显示 `saved → admitted → seen → processed`；同一 `messageId` 重复提交不产生第二条业务命令；旧尝试/重复报告只进历史，不覆盖当前状态。
 - **票 12（批准方案 → 按需进入 worktree）**：用户对具体方案版本批准后任务进入 `approved`（**此阶段不创建 worktree**）；只有显式「开始修改」动作才确认仓库身份/分支/基线提交/未提交修改处理方式，创建或复用任务 worktree 与分支，并切换到受限实施会话（`workspace-write`）；脏基线不自动 stash/提交/复制，非 Git 工作区拒绝进入实施。
 - **票 14（实施结果独立审查 + 一轮自动返工）**：实施尝试结束后，中枢记录**执行自报**、由协调层读取**实际差异**与未验证项，派发执行会话之外的**只读审查会话**；审查 `passed` 才进入 `reviewed`，`blocked` 且在原批准范围内自动把问题交回**原实施会话**返工一轮并复审；第二轮仍阻断或审查要求扩大范围 → `needs_attention`，等待用户决定。审查尝试上的写/提交动作被拒绝，审查报告声称有写入即判边界违例。
+- **票 15（验收后单独批准串行集成）**：代码任务审查通过后，用户**验收**只记录验收事实并进入 `accepted`；必须**单独**批准集成（绑定目标分支/提交范围与可信用户动作）才会合并；同一集成目标（仓库 + 目标分支）上的合并/验证**串行排队**，合并后必须用注入的验证端口**重新验证**，通过才 `completed`；冲突/验证失败进入 `integration_failed` 并保留证据、通知用户，不宣称完成、不自动回滚其他已合入任务。集成批准**不含推送、部署、删除远程分支**。
 - **票 11（换会话恢复）**：新中枢会话可请求**恢复包**（活跃任务索引、每任务阶段与工作区、待决策项、批准引用、未交付结果摘要、最近失败/停止状态、待处理通知、记录缺口），只来自持久任务记录，不复制聊天/日志/报告正文；关键事件（待决策 / 失败 / 停止 / 交付）生成可恢复、可去重的通知记录，普通进度只落任务记录。
 - **票 13（停止任务并核实）**：用户要求停止时先**持久推进 `stopEpoch` 并把任务标记 `stopping`**（此后该任务禁止任何新派发），再尽力取消当前活动尝试、移除/取代残留输入、处置后台任务与子会话；只有拿到宿主停止证据才进入 `stopped`，否则保持 `stopping`（仍在收敛）或 `stop_failed`（无法确认）。停止不自动回滚，只报告已产生的 worktree/实施会话/基线等影响；`stopped` / `stop_failed` 产生 `stop` 类关键事件通知；用户可显式恢复（停止代次不变、批准与证据不变）。
 - **票 17（输入投递中断后恢复）**：待投递正文先写入数据目录下的投递 outbox，消息记录以 `saved` 落盘后才调用宿主；重启时对未完成消息做一次对账：确认未投递才用同一 `messageId`/`requestId` 重投，已接纳/已消费的只按宿主证据推进、绝不重放业务命令，无法核实的进入 `needs_attention` 并说明缺口。每次恢复产出可查询的报告。
+- **票 21（按索引最小知识背景）**：分析任务派发前按 `政策 → 主索引 → 主题索引 → 文章` 顺序读取，构建只含来源引用与摘要的**最小背景包**，随任务记录与提示词下发；项目范围隔离、上限截断、政策/索引缺失时显式降级标注「无知识依据」，任务照常派发；读取全程只读，不写回 Vault。
 - **票 22（独立复盘 + 用户确认）**：任务审查通过（实施审查）或纯分析任务验收后，只在任务记录里**登记**复盘待派发（同步、不建会话、不阻塞结果回传）；后台运行器单并发派发独立于执行者/审查者的只读复盘会话，依据不可变报告事件与审查结论生成草稿，区分「可确认结果 / 原因假设 / 可复用候选」；知识政策不可读时暂停知识提炼并标注「无知识依据，不可作为知识候选」；用户确认/纠正只追加任务记录中的确认状态（谁、何时、内容哈希），**不写 Vault/Wiki/索引/报告目录，不触发知识维护**。
 - **票 23（明确请求后的受控知识维护）**：只有显式维护请求入口（请求者、任务、主题范围、依据引用、受影响对象清单）会写知识文件；**政策前置**（不可读即 409 `knowledge-policy-unavailable`，零写入）、**范围受限**（只写列明对象，路径必须落在注入的维护根内，无删除/建目录动作）、**并发编辑检测**（`baseHash` 不一致即 409 `concurrent-edit`，不覆盖）、**写入后索引与双链校验**（不通过回滚原内容并报告，不静默成功）；成功回传修改文件清单、前后摘要/哈希与来源引用，产生 `delivery`/`decision`/`failure` 关键事件通知。
 
@@ -16,14 +18,17 @@
 
 ## 当前边界（重要）
 
-- 实现「分析闭环 + 补充要求通道 + 方案批准/进入实施 + 实施结果独立审查/一轮返工 + 换会话恢复 + 输入投递恢复 + 按索引最小知识背景 + 独立复盘草稿与用户确认 + 明确请求后的受控知识维护」。**不实现验收/串行集成（15）、worktree 清理（16）、崩溃对账与副作用核查（18）、跨工作区（19/20）与知识复用验证（24）**。
+- 实现「分析闭环 + 补充要求通道 + 方案批准/进入实施 + 实施结果独立审查/一轮返工 + 验收/单独集成批准/串行合并与合并后验证 + 换会话恢复 + 输入投递恢复 + 按索引最小知识背景 + 独立复盘草稿与用户确认 + 明确请求后的受控知识维护」。**不实现 worktree 清理（16）、崩溃对账与副作用核查（18）、跨工作区（19/20）与知识复用验证（24）**。
 - 复盘是**后台旁路**：登记同步完成，实际会话由宿主适配层在回合结束后/启动时触发 `runRetrospectives()`（也可用 `POST /retrospective-run` 手动触发）。复盘失败、超时或迟到只记录在复盘自身（`retrospective.status='failed'` + `failure` 通知），**不改变任务业务状态、不重试同一事件**。没有定时器 worker、没有客户端面板；进程在「复盘会话运行中」崩溃会留下 `running` 记录，需要人工/票 18 对账。
 - 投递恢复（票 17）只覆盖**补充要求通道的消息**（票 10 的四级状态机记录）。票 09/12 的分析/审查出站请求仍在 `prompt` 返回后才写 `accepted` 消息记录，**没有做投递前持久化**；恢复报告会把这类遗留记录列入 `gaps`，但不改写其尝试状态（属后续票据）。
 - 恢复**不承诺外部副作用恰好执行一次**：只有「宿主日志确认没有该请求」或「从未发起投递」才重投；无法核实时一律停在 `needs_attention`。真实宿主上 `rpcId` / `turn` 语义与 `sessionPersistence.open` 读取能力**尚未做运行态验收**。
 - 换会话恢复只给**索引与摘要**，不做崩溃后的对账与副作用核查（票 18）：`capabilities.crashReconciliation=false`。记录缺失/不一致只写进恢复包 `gaps`，不由模型猜测补齐；`state.json` 版本不符时恢复请求显式失败（500 `store/bad-version`），不返回空包。
 - 通知只生成**持久化记录**，尚未实现通知投递/确认（ack）与真实唤醒宿主模型；待处理通知会保留到后续票据处理，不能把“有通知记录”当成“用户已收到”。
+- 代码任务审查通过后**不能直接完成**：`acceptResult` 只记录验收并进入 `accepted`；必须**单独**调用 `approveIntegration` 绑定目标分支/提交范围，经同一目标串行合并 + 合并后验证通过后才 `completed`。未验收申请集成返回 409 `task-not-accepted`。
+- 集成合并/验证端口必须由宿主注入：缺验证端口时集成批准 fail closed（500 `integration-ports-missing`），**不会先合并再无法验证**。真实 DSH 侧还没有验证命令通道，因此真实宿主上集成默认不可用（需宿主提供验证端口），这是刻意的诚实降级。
+- 集成队列是**进程内**设施：同一目标并发合并串行化，但进程重启后 `integrating` 任务不会自动续跑或对账（属票 18）；不自动重试、不自动回滚已合入任务。
+- 集成批准**不含推送、部署、删除远程分支**；请求中出现 `push` / `deploy` / `deleteRemoteBranch` / `force` / `remote` 一律 400 `integration-action-out-of-scope`。真实 git 端口只做本地合并与冲突检测。
 - 知识维护（23）默认**不启用**：只配置只读知识源不会获得写权限，必须显式配置维护根或注入写入端口，否则维护请求 fail closed（503 `knowledge-maintenance-unavailable`）。维护内容由调用方按真实政策/整理 Skill 准备好后传入；本实现不解释政策文本、不自动生成待写入内容、不初始化 Vault。
-- 代码任务审查通过后**不能直接验收完成**：`acceptResult` 对存在 worktree 的任务返回 409 `integration-required`，验收后续的集成批准与集成验证属票 15。
 - 原批准范围内自动返工**只有一轮**（`maxReworks=1`）；第二轮仍 blocked 或审查声明需要扩大范围/新增工作区时只转 `needs_attention`，不自动继续派发。
 - 批准后**不会**自动创建 worktree；worktree 只在 `startImplementation` 通过全部校验后创建或复用。失败时不会把未确认的 worktree 写成「已创建」。
 - **批准来源必须由宿主记录的真实用户动作校验**。本包通过注入端口 `userActionResolver` 校验；真实 DSH 的用户动作注册表**尚未接入**，默认未注入时所有批准请求 fail closed（403 `approval-source-untrusted`）。模型输出、聊天文本、调用参数中的「用户已批准」都不产生许可。
@@ -51,7 +56,7 @@
    - `config.service`：宿主/测试显式注入整服务；
    - `config.deps.gateway` + `config.deps.store`（或 `config.dataDir`）：显式注入依赖；
    - 真实 DSH 服务：`sessionController` + `workspaceRegistry` + `sessionPersistence` 组成 `HostSessionGateway`。
-3. 实施相关依赖：`git`（缺省 `createGitWorktreePort()`，真实 `git worktree add`；票 14 另用其只读 `summarizeChanges` 读取实际差异）、`worktreeRoot`（缺省 `<dataDir>/worktrees`）、`userActionResolver`（**无默认值；未注入则批准一律 403**）、`implementationSandboxMode`（缺省 `workspace-write`）。
+3. 实施/集成相关依赖：`git`（缺省 `createGitWorktreePort()`，真实 `git worktree add` / 只读 `summarizeChanges` / 票 15 本地 `merge`）、`worktreeRoot`（缺省 `<dataDir>/worktrees`）、`userActionResolver`（**无默认值；未注入则方案/集成批准一律 403**）、`implementationSandboxMode`（缺省 `workspace-write`）、`integrationVerification`（**无默认值；未注入则集成批准 500 fail closed**）、`integrationQueue`（缺省进程内按目标串行队列）。
 4. 补充通道事件：`HostSessionGateway` 订阅宿主 `session/event`，把 `user/message`（带 `source.rpcId`）上报给服务层的 `onSessionEvent`，用作消息 `seen` 证据；测试可直接调用该方法注入事件。
 5. 通知合并窗口：`notificationMergeWindowMs`（缺省 15 分钟，见 `src/notifications.js`）。
 6. 数据目录：`config.dataDir` > `<profileContext.dir>/central-agent`；不写被分析工作区。待投递正文写在 `<dataDir>/delivery-outbox/`，宿主给出接纳/拒绝结论后删除。
@@ -71,13 +76,14 @@ new CentralAgentService({
   git, worktreeRoot, userActionResolver, implementationSandboxMode, implementationService, // 票 12
   implementationReviewService, // 票 14（可注入替代实现）
   retrospectiveService, retrospective, // 票 22：{ enabled } 关闭后台复盘；可注入替代实现
+  integrationService, integrationVerification, integrationQueue, // 票 15
   knowledge, // 票 21：{ source, topic?, limits? }；缺省无知识来源（降级）
   knowledgeWriter, knowledgeMaintenanceChecker, knowledgeMaintenanceService, // 票 23：写入端口/一致性校验端口（显式注入）
   notificationMergeWindowMs, // 票 11（缺省 15 分钟）
 })
 ```
 
-依赖全部通过参数注入：`store`（任务存储）、`gateway`（会话网关）、`clock`（时钟）、`ids`（标识生成）、`reviewScheduler`（**分析**审查调度端口，缺省时用内置的独立只读审查派发）；`git`（worktree 端口：`inspect` / `ensureWorktree` / 只读 `summarizeChanges`）、`worktreeRoot`（任务 worktree 父目录）、`userActionResolver`（宿主真实用户动作校验端口）、`implementationSandboxMode`（缺省 `workspace-write`）。批准与实施编排住在 `src/implementation-service.js`，校验纯函数住在 `src/approval.js`，worktree 计划与真实 git 端口住在 `src/worktree.js`；补充要求通道住在 `src/followup-service.js`（状态机 `src/message-states.js`、历史 `src/history.js`、回执/提问解析 `src/followup-parser.js`）；**实施结果的审查与返工住在 `src/review-service.js`，审查结论的纯决策口径住在 `src/review-outcome.js`**；**独立复盘编排住在 `src/retrospective-service.js`，草稿的纯函数（事实打包、解析、降级、内容哈希）住在 `src/retrospective-draft.js`**；**受控知识维护编排住在 `src/knowledge-maintenance.js`，受控写入端口在 `src/knowledge-writer.js`，默认索引/双链校验在 `src/index-consistency.js`**。测试用 fake 实现这些端口。
+依赖全部通过参数注入：`store`（任务存储）、`gateway`（会话网关）、`clock`（时钟）、`ids`（标识生成）、`reviewScheduler`（**分析**审查调度端口，缺省时用内置的独立只读审查派发）；`git`（worktree 端口：`inspect` / `ensureWorktree` / 只读 `summarizeChanges` / 票 15 的 `merge`）、`worktreeRoot`（任务 worktree 父目录）、`userActionResolver`（宿主真实用户动作校验端口；集成批准要求 `kind:'integration-approval'` 的注册动作）、`implementationSandboxMode`（缺省 `workspace-write`）、`integrationVerification`（集成合并后的验证端口，缺省 null → 集成批准 fail closed）。批准与实施编排住在 `src/implementation-service.js`，校验纯函数住在 `src/approval.js`，worktree 计划与真实 git 端口（含 `merge`）住在 `src/worktree.js`；补充要求通道住在 `src/followup-service.js`（状态机 `src/message-states.js`、历史 `src/history.js`、回执/提问解析 `src/followup-parser.js`）；**实施结果的审查与返工住在 `src/review-service.js`，审查结论的纯决策口径住在 `src/review-outcome.js`**；**验收绑定住在 `src/acceptance.js`，集成批准/串行合并/合并后验证住在 `src/integration-service.js`，按目标串行排队住在 `src/integration-queue.js`**；**独立复盘编排住在 `src/retrospective-service.js`，草稿的纯函数（事实打包、解析、降级、内容哈希）住在 `src/retrospective-draft.js`**；**受控知识维护编排住在 `src/knowledge-maintenance.js`，受控写入端口在 `src/knowledge-writer.js`，默认索引/双链校验在 `src/index-consistency.js`**。测试用 fake 实现这些端口。
 
 | 方法 | 说明 |
 | --- | --- |
@@ -88,9 +94,10 @@ new CentralAgentService({
 | `onSessionEvent(sessionId, { type: 'user/message', data: { source: { rpcId }, turn } })` | 接收宿主会话事件；`user/message` 的 `rpcId` 命中补充消息时记录模型可见证据（`seen`）。 |
 | `addFollowup(taskId, { messageId?, content, kind?, questionId? })` | 对原任务补充要求/纠正/回答问题。返回 `{ outcome, message, task }`；`outcome` 为 `admitted` / `duplicate` / `delivery_failed`。`kind` 为 `supplement`（默认）/ `correction` / `answer`。 |
 | `getFollowups(taskId)` | 任务的补充消息与问题（含消息状态与证据历史）；未知任务 404。 |
+| `acceptResult(taskId, { by, note })` | 用户验收。只有 `reviewed` 状态可验收；纯分析任务验收即 `completed`；代码任务记录绑定任务/执行尝试/审查轮次/方案的验收事实并进入 `accepted`（**不完成、不合并**）。重复验收幂等，不改写首次验收记录。 |
+| `approveIntegration(taskId, { targetBranch, targetCommit?, actionId, note? })` | **单独**批准集成：要求先验收、来源必须是宿主记录的用户动作（`kind:'integration-approval'`）；绑定目标分支/提交范围与来源分支，任务进入 `integrating`，按集成目标串行合并 + 合并后验证，通过才 `completed`。返回 `{ outcome, task }`；`outcome` 为 `integration_completed` / `integration_failed` / `already_integrated` / `integration_in_progress`。拒绝 `push`/`deploy`/`deleteRemoteBranch` 等越界动作。 |
 | `recoverDeliveries()` | 执行一次投递恢复与对账（票 17）。可重复调用；同一实例并发调用合并为一次。返回恢复报告（同时持久化为 `state.recovery.latest`）。 |
 | `getRecoveryReport()` | 最近一次恢复报告；从未恢复过返回 `null`。 |
-| `acceptResult(taskId, { by, note })` | 用户验收。只有 `reviewed` 状态可验收；纯分析任务验收即 `completed`；代码任务（存在 worktree）返回 409 `integration-required`（集成属票 15）。 |
 | `approvePlan(taskId, { planVersion, scopeSummary, workspaces?, actionId })` | 记录方案批准：绑定任务、计划版本、工作区集合、范围摘要与可信用户动作来源；任务进入 `approved`，**不创建 worktree**。 |
 | `startImplementation(taskId, { planVersion?, workspace?, scopeSummary?, baselinePolicy?, handoffReason? })` | 显式「开始修改」：校验批准 → 确认基线 → 创建/复用 worktree → 切到受限实施会话并记录交接。`baselinePolicy` 为 `head-only`（保留原工作区未提交修改、以 HEAD 为基线）或 `cancel`。`outcome` 可为 `implementation_started` / `baseline_confirmation_required` / `implementation_cancelled` / `dispatch_blocked_by_stop` / `attention_required`。 |
 | `stopTask(taskId, { reason?, by?, waitTimeoutMs? })` | 停止任务：先持久推进 `stopEpoch`、标记 `stopping` 并禁止后续派发，再取消活动会话、处置残留输入/后台任务/子会话，按证据返回 `stopped` / `stopping` / `stop_failed`。已 `stopped` 时幂等（不推进代次）；已完成任务 409 `task-not-stoppable`。 |
@@ -125,6 +132,7 @@ new CentralAgentService({
 | `POST /api/central-agent/stop` | 停止任务，body：`{ taskId, reason?, by?, waitTimeoutMs? }`。返回 `{ outcome, task, stop }`；`outcome` 为 `stopped` / `stopping` / `stop_failed`。未知任务 404、已完成任务 409 `task-not-stoppable`。 |
 | `POST /api/central-agent/stop-verify` | 再次核实停止，body：`{ taskId, waitTimeoutMs? }`。返回 `{ outcome, task, stop }`；无停止记录 409 `task-not-stopping`。 |
 | `POST /api/central-agent/resume` | 显式恢复，body：`{ taskId, by?, note? }`。返回 `{ outcome: 'resumed', restoredStatus, task, stop }`；不在停止栅栏 409 `task-not-stopped`。 |
+| `POST /api/central-agent/integrate` | **单独**批准集成，body：`{ taskId, targetBranch, targetCommit?, actionId, note? }`。返回 `{ outcome, task }`；未验收 409 `task-not-accepted`、来源不可信 403、缺验证/合并端口 500 `integration-ports-missing`、越界动作（`push`/`deploy`/`deleteRemoteBranch`/`force`/`remote`）400 `integration-action-out-of-scope`。成功时同步完成合并与合并后验证（同目标并发请求排队）。 |
 | `GET /api/central-agent/delivery-recovery` | 最近一次投递恢复报告 `{ report }`；从未恢复过为 `{ report: null }`。 |
 | `POST /api/central-agent/delivery-recover` | 手动触发一次投递恢复（可空 body）。返回 `{ report }`。 |
 | `GET /api/central-agent/retrospective?taskId=...` | 任务复盘草稿与确认状态 `{ retrospective }`（票 22）；未知任务 404，没有复盘为 `null`。 |
@@ -133,7 +141,7 @@ new CentralAgentService({
 | `POST /api/central-agent/knowledge-maintenance` | 显式知识维护请求（票 23），body 即维护请求（`taskId` / `requester` / `scope` / `basis` / `changes`）。返回 `{ outcome, maintenance }`；错误码见下文「受控知识维护（票 23）」。 |
 | `GET /api/central-agent/knowledge-maintenance?taskId=...` | 任务的知识维护记录 `{ maintenances }`；未知任务 404，缺 `taskId` 400。 |
 
-错误体统一为 `{ code, message, details? }`：400（输入形状）、403（只读违例/来源不可信/越界批准）、404（未知任务/尝试/问题）、409（状态冲突：任务/尝试不接收补充、messageId 冲突、问题已回答、批准冲突等）、415（非 JSON）、422（路径/意图/内容校验）、500（内部）、503（服务未就绪）。
+错误体统一为 `{ code, message, details? }`：400（输入形状/越界集成动作）、403（只读违例/来源不可信/越界批准）、404（未知任务/尝试/问题）、409（状态冲突：任务/尝试不接收补充、messageId 冲突、问题已回答、批准冲突、未验收即集成、集成进行中、集成批准过期、目标分支未检出/已移动/有未提交修改等）、415（非 JSON）、422（路径/意图/内容校验）、500（内部/端口缺失）、503（服务未就绪）。
 
 > 说明：`connection.fetch` 是宿主 RPC 通道；真实浏览器普通 `fetch` 若需要 webServer exact 路由，属后续接入工作，本票未实现也不声称已完成。
 
@@ -141,7 +149,7 @@ new CentralAgentService({
 
 数据落盘为 `<dataDir>/state.json`（版本化单文件，tmp + rename 原子替换，写入串行化），逻辑表：`tasks` / `attempts` / `messages` / `reports` / `reviews` / `questions` / `history` / `approvals` / `notifications` / `recovery` / `retrospectives` / `knowledgeMaintenance`。待投递正文单独保存在 `<dataDir>/delivery-outbox/<sha256(messageId)>.json`（一消息一文件、原子替换），**不进入 `state.json`**。
 
-兼容性：`STORE_VERSION` 仍为 1；`questions` / `history` / `approvals` / `notifications` / `recovery` / `retrospectives` 都是**追加表**，读取旧 `state.json` 时缺表即补空表，不需要迁移，旧实现也不会因多出的表报错。补充消息记录另带 `version` 字段（`MESSAGE_RECORD_VERSION = 1`），只有带该版本号的记录参与补充通道状态机；票 09 的旧出站消息（`status:'accepted'`）不受影响。
+兼容性：`STORE_VERSION` 仍为 1；`questions` / `history` / `approvals` / `notifications` / `recovery` / `retrospectives` 都是**追加表**，读取旧 `state.json` 时缺表即补空表，不需要迁移，旧实现也不会因多出的表报错。票 15 的验收/集成事实是任务上的追加字段（`acceptance` / `integrationApprovalIds` / `activeIntegrationApprovalId` / `integration`），集成批准写入既有 `approvals` 表并用 `kind:'integration-approval'` 区分，旧数据缺字段即视为未验收/未集成。补充消息记录另带 `version` 字段（`MESSAGE_RECORD_VERSION = 1`），只有带该版本号的记录参与补充通道状态机；票 09 的旧出站消息（`status:'accepted'`）不受影响。
 
 分析切片状态（票 09 / 票 10，新增 `question_pending`）：
 
@@ -185,6 +193,26 @@ implementing ──实施会话回合结束──▶ review_pending ──▶ re
                                                                 └─ 第二轮仍 blocked / scopeExpansion=true
                                                                    └─▶ needs_attention（等用户决定）
 ```
+
+验收与集成状态（票 15），从 `reviewed` 继续：
+
+```
+reviewed ──用户验收──▶ accepted ──单独批准集成──▶ integrating ──合并→重新验证通过──▶ completed
+   │                        │                          │
+   │（纯分析任务验收即完成）│                          ├─ 冲突 ──────────────▶ integration_failed
+   │                        └─ 未批准不得合并           └─ 合并/验证失败 ─────▶ integration_failed
+   └──────────────────────────────────────────────▶ completed（仅纯分析任务，不经集成）
+
+integration_failed ──新的可信用户动作再次批准──▶ integrating（保留旧失败证据；不自动重试/回滚）
+```
+
+验收与集成关键事实（票 15）：
+
+- `task.acceptance` 是独立的验收记录：`id` / `taskId` / `executionAttemptId` / `reviewAttemptId` / `reviewId` / `reviewRound` / `planVersion` / `approvalId` / `by` / `note` / `acceptedAt`。它**不是**集成许可。
+- 集成批准写入既有 `approvals` 表，`kind:'integration-approval'`，绑定 `acceptanceId` / `target {repoPath,branch,commit}` / `source {branch,baseCommit,worktreePath}` / `grantedBy`（可信用户动作）/ `limits {push:false,deploy:false,deleteRemoteBranch:false}` / `expiresWhen`；任务上保留 `integrationApprovalIds` / `activeIntegrationApprovalId`。
+- `task.integration` 记录集成事实：`status`（`queued`/`merging`/`verifying`/`completed`/`failed`）、`approvalId`、`target`、`source`、`runs[]`（每次批准的合并/验证结果与错误）、`evidence`（失败证据）、`completedAt`。**运行事实与批准记录分开保存**。
+- 同一集成目标 = 仓库根路径 + 目标分支；该键上的合并/验证串行排队，不同目标可并行。目标分支必须已在仓库中检出，否则真实 git 端口拒绝合并（409 `integration-target-not-checked-out`）。
+- 合并只调用注入的 git 端口 `merge`：不 push、不部署、不删除远程分支；真实端口冲突时记录冲突文件后撤销**本次**合并，目标分支停在合入前提交（不撤销已完成的合并）。
 
 关键事实：
 
@@ -458,7 +486,7 @@ saved（已持久化）──宿主接纳──▶ admitted（已投递/入队�
 | `implementationReview` | 审查轮次总览：`round` / `maxReworks` / `status` / `rounds[]` / `rework` |
 | `rework` | 自动返工轮次、原实施会话、阻断问题与派发时间 |
 
-错误码：403 `read-only-violation`；409 `integration-required`（代码任务不能直接验收完成）；`attention.code` 见 `rework-exhausted` / `review-scope-expansion-required` / `review-write-violation` / `review-unstructured` / `change-inspector-missing` 等。
+错误码：403 `read-only-violation`；409 `task-not-reviewable`（票 15 起代码任务验收进入 `accepted`，不直接完成，见下节）；`attention.code` 见 `rework-exhausted` / `review-scope-expansion-required` / `review-write-violation` / `review-unstructured` / `change-inspector-missing` 等。
 
 ## 只读边界（分层）
 
@@ -470,6 +498,77 @@ saved（已持久化）──宿主接纳──▶ admitted（已投递/入队�
 6. **补充通道不扩权**：补充只是文本输入，复用原执行会话与原有 sandbox；不会因补充内容创建实施会话或提升权限。
 7. **批准来源**：批准只认宿主记录的用户动作（注入 `userActionResolver`）；提示词、聊天摘要与模型输出不是许可。
 8. **提示词**：只说明任务、批准范围与输出格式，不作为权限边界。
+
+## 验收与串行集成（票 15）
+
+### 验收（`acceptResult` / `POST /api/central-agent/accept`）
+
+- 只有 `reviewed` 状态可以验收；`task-not-reviewable`（409）用于其他状态。
+- **纯分析任务**：验收即 `completed`（保持票 09 行为），同时写入 `task.acceptance`，并产生 `delivery`（`result-accepted`）通知。
+- **代码任务**：只记录 `task.acceptance` 并进入 `accepted`，**不完成、不合并**。验收记录绑定：
+  `executionAttemptId`（最近一轮 passed 实施审查对应的实施尝试）、`reviewAttemptId`、`reviewId`、`reviewRound`、
+  `planVersion`、`approvalId`、`by` / `note` / `acceptedAt`。找不到审查通过证据时拒绝（409 `acceptance-evidence-missing`），不凭状态猜测。
+- 验收来源（`by`）仍由调用方传入，**尚未接入宿主真实用户事件**（与批准来源不同；见「明确未实现」）。
+- 重复验收幂等：已有 `acceptance` 时直接返回任务视图，不改写首次记录、不重复通知。
+
+### 单独批准集成（`approveIntegration` / `POST /api/central-agent/integrate`）
+
+校验顺序（任何一步不满足都不合并）：
+
+1. 任务状态必须是 `accepted`（或 `integration_failed` 后的重试），否则 409 `task-not-accepted`；`integrating` 中返回 409 `integration-in-progress`。
+2. 请求不得含 `push` / `deploy` / `deleteRemoteBranch` / `force` / `remote`，否则 400 `integration-action-out-of-scope`；`targetBranch` 必填（400 `integration-target-required`），且不能等于任务来源分支（400 `integration-target-invalid`）。
+3. 任务必须有 worktree 与来源分支（409 `integration-source-missing`）；仓库路径取 worktree 的 `repoPath`。
+4. 集成合并端口（`git.merge`）与验证端口（`integrationVerification`）都必须已注入，否则 500 `integration-ports-missing`（fail closed，不先合并再无法验证）。
+5. 批准来源必须是宿主记录的用户动作（`userActionResolver.resolve({kind:'integration-approval'})`），缺失/未注册/跨任务复用一律 403 `approval-source-untrusted`。
+6. 通过后写入 `approvals`（`kind:'integration-approval'`，含 `limits` 与 `expiresWhen`），任务进入 `integrating`，按目标键（仓库 + 目标分支）排队执行。
+
+### 串行合并与合并后验证
+
+- 同一目标键上的 `merge + verify` 用进程内串行队列执行：并发批准不会并发合并，先入队的先合并；不同目标可并行。合并与验证成对执行，不交叉。
+- 合并端口入参：`{ repoPath, targetBranch, targetCommit, sourceBranch, sourceCommit, worktreePath, taskId, approvalId }`；返回 `{ status: 'merged'|'conflict'|'failed', commit, previousCommit, summary, conflicts }`。只允许本地合并/冲突检测，**不得 push / 部署 / 删除远程分支**。
+- 合并成功后以 `verification.verify({ taskId, approvalId, worktree, target, source, merge })` 重新验证；只有显式 `passed:true` / `status:'passed'` 才算通过，无法判定按失败处理。
+- 验证通过 → 任务 `completed`、`task.completedAt`、`integration.status='completed'`，产生 `delivery`（`integration-completed`）通知。
+- 合并前会重新校验批准未过期：方案版本、验收记录、worktree 来源分支/基线任一变化都按 409 `integration-approval-expired` 处理，不合并。
+
+### 冲突与失败
+
+- 合并冲突 → `integration_failed`，`attention.code='integration-conflict'`；`integration.merge` 保留冲突文件清单；**不进入验证**、不宣称完成。
+- 合并失败 → `integration_failed`，`attention.code` 为端口错误码或 `integration-merge-failed`。
+- 验证失败 → `integration_failed`，`attention.code='integration-verification-failed'`；`integration.merge` 与 `integration.verification`（含验证证据）都保留；验证执行抛错 → `integration-verification-error`。
+- 失败时任务进入 `integration_failed`，产生 `failure` 通知（`kind`=错误码），并在 `history` 记录 `integration-failed`；不自动重试、不自动回滚其他已合入任务（真实 git 端口只撤销**本次**冲突合并）。
+- 用户决定后可带**新的可信用户动作**再次 `approveIntegration`：新的批准与运行记录追加到 `integration.runs`，旧失败证据保留；成功后 `attention` 清空。
+
+### 幂等与状态
+
+- 重复验收：只保留首次 `acceptance`。
+- 重复集成批准：同一 `actionId` 重放返回当前状态（`already_integrated` / `integration_failed` / `integration_in_progress`），不重复合并；不同 `actionId` 在已完成任务上同样返回 `already_integrated`，不重复合并；不会产生第二条集成批准记录。
+- 完成后再请求集成 → `already_integrated`（200，明确状态），不是 409。
+
+### 任务视图字段
+
+| 字段 | 含义 |
+| --- | --- |
+| `acceptance` | 验收记录：绑定任务、执行尝试、审查尝试/结论/轮次、方案版本、批准引用、验收人/备注/时间 |
+| `integrationApproval` | 生效的集成批准：目标分支/提交、来源分支/基线、`limits`（push/deploy/deleteRemoteBranch 全 false）、`grantedBy`、`expiresWhen` |
+| `integration` | 集成事实：`status`、`target`、`source`、`runs[]`（每次批准的合并/验证/错误）、`evidence`（最近失败证据；成功后清空，历史失败证据仍在 `runs`）、`completedAt` |
+| `completedAt` | 完成时间（纯分析验收完成或集成验证通过后） |
+
+### 错误码（票 15）
+
+| 情形 | 错误码 | HTTP |
+| --- | --- | --- |
+| 非 `reviewed` 状态验收 | `task-not-reviewable` | 409 |
+| 找不到实施审查通过证据 | `acceptance-evidence-missing` | 409 |
+| 未验收就申请集成 | `task-not-accepted` | 409 |
+| 同任务集成进行中 | `integration-in-progress` | 409 |
+| 缺目标分支 / 目标等于来源分支 | `integration-target-required` / `integration-target-invalid` | 400 |
+| 缺 worktree / 来源分支 | `integration-source-missing` | 409 |
+| 缺合并/验证端口 | `integration-ports-missing` | 500 |
+| 集成批准来源不可信 | `approval-source-untrusted` | 403 |
+| 越界动作（push/deploy/deleteRemoteBranch/force/remote） | `integration-action-out-of-scope` | 400 |
+| 审批后方案/验收/worktree 变化 | `integration-approval-expired` | 409 |
+| 真实 git：目标分支未检出 / 目标提交移动 / 目标工作区脏 | `integration-target-not-checked-out` / `integration-target-moved` / `integration-target-dirty` | 409 |
+| 集成失败 `attention.code` | `integration-conflict` / `integration-merge-failed` / `integration-verification-failed` / `integration-verification-error` | —（HTTP 请求本身 200，outcome=`integration_failed`） |
 
 ## 知识背景包（票 21）
 
@@ -710,8 +809,8 @@ config.knowledge = {
 | --- | --- |
 | `kind` / `version` / `generatedAt` | `hub-recovery` / `1` / 生成时间 |
 | `capabilities` | `{ stop:true, crashReconciliation:false, knowledgeContext:false }`：停止核实已实现；崩溃对账仍未实现；`knowledgeContext:false` 指恢复包不含知识背景（背景包在派发时生成，见票 21） |
-| `tasks[]` | 活跃任务索引（状态非 `completed`），按 `updatedAt` 倒序，默认最多 50 条。每项：`taskId`、`title`、`status`、`phase`（`clarification`/`analysis`/`review`/`decision`/`approved`/`implementation`/`attention`/`stop`/`unknown`；`question_pending` 归入 `analysis`，`stopping`/`stopped` 归入 `stop`）、`workspacePath`、`planVersion`、`activeApprovalId`、`currentAttempt`（`attemptId`/`kind`/`status`/`sessionId` 绑定）、`worktree`、`stop`（停止状态/代次/栅栏/问题数）、`latestResult`（`reportId`/`summary`/计数/审查结论）、`attentionCode`、`integrity` |
-| `pendingDecisions[]` | 待用户决策项：`kind` 为 `clarification` / `acceptance`（若存在方案，`kinds` 同时含 `plan-approval`）/ `question-answer`（含 `questions[]`：问题 ID、文本、选项）/ `implementation-start` / `review-rework` / `needs-attention` / `stop-verification`（`actions:['verify-stop']`）/ `stopped`（`actions:['resume-task']`）/ `stop-failed`（`actions:['retry-stop','resume-task']`）；含 `actions`、`ask`、`askedAt`、`attempt.available` |
+| `tasks[]` | 活跃任务索引（状态非 `completed`），按 `updatedAt` 倒序，默认最多 50 条。每项：`taskId`、`title`、`status`、`phase`（`clarification`/`analysis`/`review`/`decision`/`approved`/`implementation`/`integration`/`attention`/`stop`/`unknown`；`question_pending` 归入 `analysis`，`accepted` 归入 `decision`，`integration_failed` 归入 `attention`，`stopping`/`stopped` 归入 `stop`）、`workspacePath`、`planVersion`、`activeApprovalId`、`currentAttempt`（`attemptId`/`kind`/`status`/`sessionId` 绑定）、`worktree`、`stop`（停止状态/代次/栅栏/问题数）、`latestResult`（`reportId`/`summary`/计数/审查结论）、`attentionCode`、`integrity` |
+| `pendingDecisions[]` | 待用户决策项：`kind` 为 `clarification` / `acceptance`（若存在方案，`kinds` 同时含 `plan-approval`）/ `question-answer`（含 `questions[]`：问题 ID、文本、选项）/ `implementation-start` / `review-rework` / `integration-approval`（已验收、待单独批准集成）/ `integration-attention`（集成失败/冲突，待用户决定）/ `needs-attention` / `stop-verification`（`actions:['verify-stop']`）/ `stopped`（`actions:['resume-task']`）/ `stop-failed`（`actions:['retry-stop','resume-task']`）；含 `actions`（集成批准为 `approve-integration`）、`ask`、`askedAt`、`attempt.available` |
 | `approvals[]` | 批准引用：`approvalId`、`planVersion`、`workspaces`、`scopeSummary`、`grantedAt`、`grantedBy`、`status`（`active`/`expired`/`missing`） |
 | `undeliveredResults[]` | 未交付结果摘要：`reportId`、`summary`（≤280 字）、`findingsCount`/`evidenceCount`、`planVersion`、`reviewVerdict`；不含 findings/evidence 正文 |
 | `recentFailures[]` | 最近失败（≤5）：`attemptId`、`attemptKind`、`status`、`code`、`message`（≤240 字）、`at` |
@@ -740,14 +839,14 @@ config.knowledge = {
 
 ### 通知规则
 
-- **关键事件才生成通知记录**：`type` 为 `decision`（需要用户决策：`clarification-required`、`review-blocked`、`question-asked`）、`failure`（执行/实施准入/补充投递失败，`kind`=错误码，如 `execution-not-completed`、`worktree-create-failed`、`followup-delivery-failed`）、`delivery`（`report-recorded`、`review-passed`、`result-accepted`）、`stop`（停止结果：`kind` 为 `stopped` / `stop_failed`，`stopping` 不产生通知；停止后迟到到达的失败事实不发通知）。
-- **普通进度只落记录**：`dispatching`、`analysis_running`、`question_pending`（提问本身产生 `decision` 通知，但普通回合不产生）、`review_pending/review_running`、`implementing` 不产生通知，也不唤醒中枢。
+- **关键事件才生成通知记录**：`type` 为 `decision`（需要用户决策：`clarification-required`、`review-blocked`、`question-asked`）、`failure`（执行/实施准入/补充投递/集成合并或验证失败，`kind`=错误码，如 `execution-not-completed`、`worktree-create-failed`、`followup-delivery-failed`、`integration-conflict`、`integration-verification-failed`）、`delivery`（`report-recorded`、`review-passed`、`result-accepted`、`integration-completed`）、`stop`（停止结果：`kind` 为 `stopped` / `stop_failed`，`stopping` 不产生通知；停止后迟到到达的失败事实不发通知）。
+- **普通进度只落记录**：`dispatching`、`analysis_running`、`question_pending`（提问本身产生 `decision` 通知，但普通回合不产生）、`review_pending/review_running`、`implementing`、`accepted`、`integrating` 不产生通知，也不唤醒中枢。
 - **去重键** `taskId:type`：同一任务同一事件类型在合并窗口（默认 **15 分钟**，`notificationMergeWindowMs` 可配置）内合并为一条，计数累加并保留最新 `kind`/`detail`/`lastAt`；超出窗口新建记录。重复/高频事件不会逐条唤醒中枢模型。
 - 通知持久化在 `state.notifications`，重启后仍可 `listNotifications()` / `GET /notifications` 读取（默认 `pending`）。
 
 ### 恢复后继续操作
 
-- 恢复包只给 `taskId` 作为续作入口：补充澄清信息（带 `taskId` 重新 `submit`）、补充要求/回答问题（`addFollowup`）、批准方案、开始实施、验收、查询都作用于**原任务**。
+- 恢复包只给 `taskId` 作为续作入口：补充澄清信息（带 `taskId` 重新 `submit`）、补充要求/回答问题（`addFollowup`）、批准方案、开始实施、验收、**批准集成**、查询都作用于**原任务**。
 - 分析 → 审查 → 实施尝试全部挂在原任务的 `attemptIds` 上；`startImplementation` 的 `handoff.from.attemptId` 仍是原分析尝试，**不产生影子任务**。
 - 待回答的执行会话问题带 `questionId`；换会话后用 `addFollowup({ kind:'answer', questionId, content })` 回复原尝试绑定会话。`recovery.test.mjs` 验证问题记录、决策通知与恢复后回答。
 - 停止中的任务用 `verifyStop(taskId)` 继续核实；已停止/无法停止的任务用 `resumeTask(taskId)` 显式解除栅栏（不推进 `stopEpoch`、不改批准与证据），再用任务查询/后续派发接口继续。`stop.test.mjs` 验证重启后再次核实与恢复。
@@ -760,9 +859,10 @@ node --test "tests/*.test.mjs"
 ```
 
 - 只依赖 Node 内置测试运行器（在 Node v24.22.1 上通过），无任何第三方依赖，无需 `pnpm install`。
-- 测试使用临时目录与 fake 网关/Host/git/用户动作来源，不接触真实 profile、会话存储或工作区之外的数据。
-- `worktree.test.mjs` 在**临时 git 仓库**上验证真实 `git worktree add` / 复用 / 脏文件识别 / `summarizeChanges` 实际差异读取；环境没有 git 时该文件整体 skip。**不会操作本仓库或其他真实 worktree。**
-- 覆盖接缝：`CentralAgentService`（提交/补充/回报/审查/验收/批准/进入实施/实施审查与返工/停止/核实/恢复/恢复包/通知/投递恢复/知识维护）、批准校验纯函数、HTTP 路由映射、`HostSessionGateway` 端口映射（含取消/状态/队列移除/后台与子会话核查、`turn/end`/`user/message` 回报、`inspectDelivery` 会话日志核查）、真实 git worktree 端口、知识写入端口与索引一致性纯函数、插件包形态。
+- 测试使用临时目录与 fake 网关/Host/git/用户动作来源/验证端口，不接触真实 profile、会话存储或工作区之外的数据。
+- `worktree.test.mjs` 在**临时 git 仓库**上验证真实 `git worktree add` / 复用 / 脏文件识别 / `summarizeChanges` 实际差异读取；`integration-git.test.mjs` 在同一类临时仓库上验证真实 `merge`（成功合入、冲突检测与本次合并撤销、目标分支/提交绑定、脏目标拒绝）；环境没有 git 时这些文件整体 skip。**不会操作本仓库或其他真实 worktree。**
+- 覆盖接缝：`CentralAgentService`（提交/补充/回报/审查/验收/批准/进入实施/实施审查与返工/验收/集成/停止/核实/恢复/恢复包/通知/投递恢复/知识维护）、批准校验纯函数、集成串行队列、HTTP 路由映射、`HostSessionGateway` 端口映射（含取消/状态/队列移除/后台与子会话核查、`turn/end`/`user/message` 回报、`inspectDelivery` 会话日志核查）、真实 git worktree/merge 端口、知识写入端口与索引一致性纯函数、插件包形态。
+- `integration.test.mjs` 覆盖票 15：验收与集成批准分离、可信用户动作、串行合并与合并后验证、冲突/验证失败证据、端口缺失 fail closed、幂等与重试、越界动作拒绝、批准过期、HTTP 路由与恢复包待决策项。
 - 崩溃/重启模拟：`delivery-recovery.test.mjs` 让宿主 `prompt` 悬挂制造「已 saved、正文已在 outbox、宿主未返回」的真实持久状态，然后用**同一数据目录重建服务实例**模拟重启；用可控的 `inspectDelivery` 证据表达「宿主收到/未收到/已回执/无法核查」。不伪造内部状态。
 - `recovery.test.mjs` 覆盖票 11：恢复包内容与字段、重启后恢复、缺口/孤儿记录与存储版本显式报错、通知分级（含提问与补充投递失败）与窗口去重、恢复后续作（批准/开始实施/澄清补充/补充要求/回答问题）与原尝试绑定、恢复/通知路由、旧 `state.json` 兼容。
 - `retrospective.test.mjs` 覆盖票 22：审查通过/验收后的复盘登记与独立只读会话派发、三段式草稿与内容哈希、幂等与迟到结果、单并发、开关关闭、失败可查且不改变业务结果、政策缺失/读取异常降级、确认只追加任务记录（Vault/工作区/数据目录快照不变）、确认边界与路由。
@@ -791,6 +891,15 @@ node --test "tests/*.test.mjs"
 | 同一任务同一报告事件最多一次默认复盘；重复/迟到结果只入历史 | `scheduleInDraft` 幂等 + 每任务一份复盘；重复审查/复盘回报只写 `history`，不覆盖草稿 | `retrospective.test.mjs` |
 | 复盘就绪、复盘失败产生关键事件通知 | `delivery/retrospective-ready`、`failure/retrospective-failed`（复用票 11 通知模块） | `retrospective.test.mjs` |
 
+## 票 15 验收项对应
+
+| 验收项 | 落点 | 测试 |
+| --- | --- | --- |
+| 用户验收与集成批准分别记录，互不替代，也不因审查通过自动视为验收 | `acceptResult` 只写 `task.acceptance` 并进入 `accepted`；`approveIntegration` 是独立动作，写 `kind:'integration-approval'` 并绑定 `acceptanceId`；未验收 409 `task-not-accepted` | `integration.test.mjs` |
+| 未获集成批准不执行合并；批准集成不含推送、部署或远程分支操作 | 合并只在 `approveIntegration` 通过可信用户动作后排队执行；越界动作 400；真实/ fake git 端口只暴露 `merge`，测试断言 push/deploy/deleteRemoteBranch/rollback 端口零调用 | `integration.test.mjs`、`integration-git.test.mjs` |
+| 同一集成目标串行合并，每个任务合并后重新验证，不并发覆盖 | `integration-queue.js` 按仓库+目标分支串行；每轮 `merge` 后调用 `integrationVerification.verify`，只有显式通过才 `completed`；并发测试断言 `maxActiveMerges=1` 且 merge/verify 成对 | `integration.test.mjs`、`integration-queue.test.mjs` |
+| 集成验证通过后才标记完成；失败保留证据并回到用户决定 | 验证失败/冲突 → `integration_failed` + `attention.code` + `integration.evidence`/`integration.merge`/`integration.verification` 保留 + `failure` 通知 + `history`；不自动回滚其他已完成任务 | `integration.test.mjs`、`integration-git.test.mjs` |
+
 ## 票 21 验收项对应
 
 | 验收项 | 落点 | 测试 |
@@ -807,7 +916,7 @@ node --test "tests/*.test.mjs"
 | --- | --- | --- |
 | 审查在执行会话之外的上下文进行，读取实际差异、验证证据与基线 | 实施回合结束创建新的 `read-only` 审查会话（cwd=worktree）；协调层 `git.summarizeChanges` 读取实际差异作为输入 | `implementation-review.test.mjs`、`worktree.test.mjs` |
 | 审查不得修改实现代码；额外副作用须另行授权 | 审查尝试 `read-only` + `assertAction` 403；报告声称写入判 `review-write-violation` | `implementation-review.test.mjs` |
-| 执行者自报成功但检查失败时，任务不得进入用户验收 | 审查 `blocked` → 返工/`needs_attention`，`acceptResult` 409；代码任务 `reviewed` 后仍有 `integration-required` | `implementation-review.test.mjs` |
+| 执行者自报成功但检查失败时，任务不得进入用户验收 | 审查 `blocked` → 返工/`needs_attention`，`acceptResult` 409；代码任务 `reviewed` 后验收只进入 `accepted`（票 15），不直接完成 | `implementation-review.test.mjs` |
 | 原批准范围内允许返工一轮并复审；仍阻断或需扩大范围时通知用户，不无限循环 | `decideImplementationReviewOutcome` + `review-outcome.js`；返工复用原实施会话；第二轮 blocked / `scopeExpansion` → `needs_attention` | `implementation-review.test.mjs` |
 | 任务视图分别展示执行自报、客观验证、独立审查结论与未验证项 | `task.selfReport` / `objectiveVerification` / `review` / `unverifiedItems` 独立字段 | `implementation-review.test.mjs` |
 | 重复/迟到审查结果只处理一次，旧尝试结果只入历史 | 原子认领 + `history`；返工会话与实施会话共用 sessionId 时按当前运行尝试归属 | `implementation-review.test.mjs` |
@@ -816,11 +925,11 @@ node --test "tests/*.test.mjs"
 
 | 验收项 | 落点 | 测试 |
 | --- | --- | --- |
-| 保存后未投递、已投递未消费、已消费未回报时中断并重启，状态与证据一致 | `delivery-outbox` + `delivery-recovery.js`：`saved` 有认领时按宿主日志判定；`admitted`/`seen` 只按证据推进 | `delivery-recovery.test.mjs` |
-| 已保存未投递可继续投递；已消费不重复派发 | `redeliverSaved` 用同一 `messageId`/`requestId` 重投；`admitted`/`seen` 永不重投（`prompt` 调用数断言为 0） | `delivery-recovery.test.mjs` |
-| 无法确认时等待核查并说明，不承诺恰好一次 | `needs_attention`（`cannot-confirm-delivery` / `session-ended` / `invalid-target`）+ 恢复报告 + 任务视图 + 票 11 通知 | `delivery-recovery.test.mjs` |
-| 不创建重复任务、不覆盖其他任务状态 | 守卫式写入（状态/认领未变才应用）；不调用 `createSession` | `delivery-recovery.test.mjs` |
-| 任务/尝试/会话失效如实标注、不丢消息 | `attempt-ended` / `task-missing` / `session-missing` / `session-ended`，消息记录保留 | `delivery-recovery.test.mjs` |
+| 在保存后未投递、已投递未消费、已消费未回报等时点中断并重启，恢复后消息状态与证据一致 | `delivery-outbox` + `delivery-recovery.js`：`saved` 有认领时按宿主日志判定；`admitted`/`seen` 只按证据推进 | `delivery-recovery.test.mjs` |
+| 已保存未投递的输入可继续投递；已消费输入不重复派发为新业务命令 | `redeliverSaved` 用同一 `messageId`/`requestId` 重投；`admitted`/`seen` 永不重投（`restarted.calls.prompt` 断言为 0） | `delivery-recovery.test.mjs` |
+| 无法确认结果时进入等待核查并向用户说明，不承诺外部副作用恰好执行一次 | `needs_attention`（`cannot-confirm-delivery` / `session-ended` / `invalid-target` 等；核查失败原因写在 `detail`/`basis`）+ 恢复报告 + 任务视图 `deliveryRecovery.needsAttention` + 票 11 待处理通知 | `delivery-recovery.test.mjs` |
+| 恢复过程中不创建重复任务、不覆盖其他任务状态 | 恢复只读旧事实 + 守卫式写入（状态/认领未变才应用）；不调用 `createSession`；另一任务事实逐字段不变 | `delivery-recovery.test.mjs` |
+| 任务/尝试/会话失效时如实标注、不静默丢弃 | `invalid-target` / `attempt-ended` / `task-missing` / `session-missing` / `session-ended`，消息记录保留 | `delivery-recovery.test.mjs` |
 | 恢复报告可查询 | `state.recovery.latest` + `getRecoveryReport()` + `GET /api/central-agent/delivery-recovery` + `POST /api/central-agent/delivery-recover` | `delivery-recovery.test.mjs` |
 | 真实宿主可提供核查证据 | `HostSessionGateway.inspectDelivery`（只读会话持久化日志，不调用模型） | `host-gateway.test.mjs` |
 
@@ -911,12 +1020,15 @@ node --test "tests/*.test.mjs"
   - 后台任务/子会话的处置依赖宿主 `ctx.jobs.kill` / `ctx.subagents.interrupt` 的可用性与权限，失败项如实进 `verification.issues`，不宣称已停止。
 - **崩溃对账与副作用核查（18）**：未实现；恢复包只给记录视图，不判定 in-flight 尝试存活、不核查提交/合并等副作用，`capabilities.crashReconciliation=false`。旧尝试迟到结果处理仍依赖既有 `requestId`/`running` 校验与历史表。
 - **恢复包上限**：任务 50 条、通知 20 条、失败 5 条为 v0.1 默认；任务/通知省略数量在 `summary.omittedTaskCount` / `summary.omittedNotifications` 报告，最近失败只保留最近 5 条。
-- **真实用户动作注册表**：`userActionResolver` 端口已定义并 fail closed，但**真实 DSH 侧尚未接入**。未注入时批准一律 403；接入后应把宿主记录的按钮/菜单动作 ID 绑定到 `{ taskId, kind: 'plan-approval' }`。
-- **验收与集成（15）**：代码任务审查通过后停在 `reviewed`，`acceptResult` 返回 409 `integration-required`；不实现集成批准、串行合并与集成验证。**不将代码任务标记完成**是刻意选择，避免跳过集成验证。
+- **真实用户动作注册表**：`userActionResolver` 端口已定义并 fail closed，但**真实 DSH 侧尚未接入**。未注入时方案批准与集成批准一律 403；接入后应把宿主记录的按钮/菜单动作 ID 绑定到 `{ taskId, kind: 'plan-approval' }` 或 `{ taskId, kind: 'integration-approval' }`。
+- **集成验证通道与端口**：集成合并/验证端口必须由宿主注入（`integrationVerification`，测试用 fake）。真实 DSH 侧没有可用的验证命令执行/输出捕获通道，缺省 null 时集成批准 fail closed（500 `integration-ports-missing`），**不会先合并再无法验证**。本包不声称「真实宿主上已完成合并后验证」。
+- **集成队列非持久化**：同一目标串行是**进程内**保证；进程重启后 `integrating` 任务不会自动续跑或对账（属票 18），不自动重试、不自动回滚已合入任务。
+- **真实 git 合并前置条件**：要求目标分支已在仓库中检出、目标工作区干净、目标提交与批准绑定一致（否则 409 `integration-target-not-checked-out` / `integration-target-moved` / `integration-target-dirty`）；不自动 stash、不自动切分支、不创建集成专用 worktree（属票 16/18 讨论）。冲突时真实端口在记录冲突文件后撤销**本次**合并，保留已完成合并与来源/远程分支。
+- **不自动推送/部署**：集成只做本地合并 + 合并后验证；push、部署、删除远程分支不在批准范围，也没有对应端口。
 - **审查验证命令通道**：契约 §8 允许审查运行已批准验证；本实现只依赖只读 sandbox 与提示词允许只读验证，**没有受限命令执行/输出捕获通道**，因此测试结果只能来自执行者自报的引用，并明确列入未验证项；不声称「审查已独立复跑测试」。
 - **返工范围校验**：自动返工只保证「同一 worktree、同一批准、同一原实施会话 + 提示词限制」；协调层不解析 diff 逐文件比对批准范围（无法可靠判定语义范围）。审查只能通过结构化 `scopeExpansion` 声明需要扩权；若审查未声明而实际改动越界，属未验证/后续票据（15/18）职责。
 - **审查结论解析**：只接受结构化 JSON；未输出/格式错误 → `needs_attention`，不推断结论。没有审查超时、重试或自动重派（属票 13/18 的恢复范围）。
-- **停止（13）、清理（16）、实施恢复（18）、跨工作区（19/20）**：均未实现。worktree 失败后的 git 残留需要票 18 的核查与人工决定；本票只保证不写假状态。
+- **清理（16）、实施恢复（18）、跨工作区（19/20）**：均未实现。worktree 失败后的 git 残留需要票 18 的核查与人工决定；本票只保证不写假状态。
 - **投递恢复的边界（票 17）**：只覆盖补充要求通道（票 10 消息）；票 09/12 的分析/审查出站请求没有投递前持久化，恢复报告只把这些遗留记录记入 `gaps`，不改写尝试状态。真实宿主上的 `inspectDelivery`（读会话日志、`rpcId`/`turn` 语义）未做运行态验收，适配器不支持时恢复一律进入 `needs_attention`，不猜测重投。不承诺外部副作用「恰好执行一次」：崩溃窗口内「已发出但宿主日志尚未落盘」的请求判为无法确认、不重投，等人工核查。outbox 正文是**明文**暂存在中枢数据目录，宿主接纳/拒绝后删除；进程在「正文已写、消息记录未写」窗口崩溃会留下孤儿文件，下次恢复清理并计入报告。
 - **恢复后派发栅栏**：启动时异步跑一次恢复，但 `submit`/`addFollowup` 不等待恢复完成；启动窗口内并发派发依赖 `messageId` 去重与宿主 `requestId` 关联兜底，全局闸门属后续票据。
 - **`processed` 证据来源**：要求执行会话输出 `followup-ack`；真实模型是否稳定遵守该提示词未在运行环境验证。没有回执时消息停在 `seen`，不会显示为已处理。
@@ -924,7 +1036,7 @@ node --test "tests/*.test.mjs"
 - **浏览器普通 fetch 路由**：只实现注入的 `connection.fetch` 形态；webServer exact 路由未接。
 - **单文件存储**：未做迁移框架、并发多进程写入、审计导出；追加表对旧 state.json 向后兼容（`STORE_VERSION` 未变），`history` 最多保留 500 条（超出丢最旧），`recovery.runs` 最多保留 20 次摘要、报告最多列出 500 条消息判定。
 - **工作区仓库根校验**：进入实施要求已批准工作区就是 Git 仓库根；仓库子目录暂不支持（避免 worktree 覆盖批准范围外文件）。
-- **授权来源（验收）**：`accept` 的 `by` 由调用方传入，不代表宿主真实用户事件鉴权；契约 §3「批准只来自宿主记录的用户动作」在批准端口层已 fail closed，但验收动作尚未接入真实用户事件。
+- **授权来源（验收）**：`accept` 的 `by` 由调用方传入，不代表宿主真实用户事件鉴权；契约 §3「批准只来自宿主记录的用户动作」在方案批准与**集成批准**端口层已 fail closed，但验收动作本身尚未接入真实用户事件（集成批准必须来自 `kind:'integration-approval'` 的可信动作，因此验收被改写的风险由批准侧兜底）。
 
 ## 与执行契约的差异 / 待裁决
 
@@ -947,20 +1059,24 @@ node --test "tests/*.test.mjs"
 17. **通知投递状态**：契约 §10 的 `notifications` 含“已投递状态”；本实现只记录 `pending`，没有 ack/投递状态流转与唤醒机制。属后续票（与票 17 的消息消费证据相邻）。
 18. **恢复包范围与上限**：契约只列恢复内容，未规定条数/排序。本实现按 `updatedAt` 倒序、任务 50 / 通知 20 / 最近失败 5，省略数量在 `summary` 报告；已完成任务不进入活跃索引，用查询接口读取详情。
 19. **恢复包不等价于对账**：契约 §6 的恢复顺序包含 in-flight 核查与副作用核查；票 11 只做“记录视图 + 缺口报告”，票 18 才做对账。`capabilities` 明确标注，避免把“能恢复任务索引”当成“已确认执行结果”。
-20. **存储版本**：`state.json` 顶层版本保持 1，通过追加表与记录级 `version` 兼容旧数据；`implementationReview`、`selfReport`/`objectiveVerification` 与停止字段都是追加字段，旧数据缺失即视为未审查/未停止。正式的 schema 迁移策略仍未定（票 11 恢复需要载入这些事实）。
-21. **背景包上限**：契约要求上限按模型上下文窗口确定、不凭空固定。本实现给工程默认值（主题 3 / 条目 8 / 摘要总字符 2000 / 单条摘要 240）并允许配置，但具体数值仍需模型侧确认。
-22. **索引格式**：`parseMarkdownIndex` 的链接条目与 `## 全局` / `## 项目：<key>` 范围约定是临时约定，不是真实政策；真实入口就绪后必须替换解析器并回归，否则只能维持降级。
-23. **项目归属匹配**：当前按工作区目录名或路径后缀（忽略大小写）匹配 `项目：<key>`；多项目别名、同一仓库子目录、多工作区总任务的项目归属尚无契约，需后续确认。
-24. **主题选择**：显式 `topic` 优先；未指定时取主索引中与当前项目匹配的主题（最多 `maxTopics`）。真实索引若按任务关键词/标签路由，需要新契约补充。
-25. **知识条目摘要来源**：只使用索引提供的摘要，不从文章正文摘录；索引条目无摘要时只有引用。是否允许从正文生成摘要需政策确认（避免把摘录当摘要）。
-26. **复盘记录表**：契约 §10 把 `reviews` / `retrospectives` 都写成任务级记录，未拆表；本实现新增 `retrospectives` 追加表（按事件键保存草稿、知识依据与确认），任务只保留 `retrospectiveId` 引用，`STORE_VERSION` 不变。
-27. **复盘触发口径**：契约只说「completed 后仍可有异步复盘」。本实现把登记点放在**实施审查 passed** 与**纯分析验收 completed**，分析阶段审查通过但未验收不生成；每任务默认只保留一份复盘。若后续契约要求每轮审查/每次交付都生成独立复盘，需要调整（当前选择是为避免分析→实施任务产生过早复盘）。
-28. **复盘后台触发方式**：契约 §8 要求「异步、单并发、可关闭」；单并发与开关在服务内保证，但后台运行器由宿主适配层在回合结束/启动时触发（或手动路由），**没有内建定时器**；多进程/多实例没有分布式锁（单文件存储本身按单进程设计）。
-29. **复盘确认语义与鉴权**：契约 §3 要求总结确认只记录确认结果、不构成报告保存或 Wiki 维护许可。本实现确认记录 `by` / `at` / `contentHash` / 纠正内容，但 `by` 未接宿主真实用户动作鉴权；「确认后如何进入知识维护」属票 23，本实现不提供入口。
-30. **复盘内容哈希**：契约未规定算法与覆盖范围。本实现用 sha256 覆盖三段草稿文本、知识依据状态与降级标注；草稿文本变化或知识状态变化都会改变哈希，便于用户确认“确认的是哪一版草稿”。
-31. **复盘草稿 JSON 契约**：`kind:'retrospective'` 的三段式结构由本实现定义（与 `analysis`/`implementation`/`review` 报告同属当前实现契约），客户端与真实模型适配未做，可能随 UI/复盘票调整。
-32. **知识维护请求契约**：政策与 Skill 未确认，本实现把「维护请求」定义为调用方准备好的 `changes[]`（路径 + `baseHash` + 新内容 + article 的 `index` 引用），并用显式 `scope.topics` / 可选 `scope.paths` 表达授权范围。真实政策若要求由模型按 Skill 生成内容、或按主题目录自动定位索引/文章，需要新增生成与定位端口，不能把本契约当成政策。
-33. **维护范围判定**：`scope.topics` 只记录授权主题，**不做主题→目录映射校验**（真实映射未知）；实际写入授权以 `changes` 路径与可选 `scope.paths` 白名单为准。若政策要求「只能改主题目录下的文件」，需在政策可读后补映射规则。
-34. **维护与复盘的关系**：契约要求复盘确认不构成 Wiki 维护许可，本实现保持该边界——维护是独立显式请求，可以引用复盘/报告作为 `basis`，但复盘确认本身不触发 `requestKnowledgeMaintenance`。若后续要求「确认后一键维护」，需要新的用户动作与批准语义。
-35. **维护通知分级**：复用票 11 的四种 `type`；本实现把成功映射为 `delivery`、冲突/一致性不通过映射为 `decision`、写入/校验失败与政策不可读映射为 `failure`。执行契约未规定知识维护事件的分级，需产品确认。
-36. **维护记录上限与清理**：`state.knowledgeMaintenance` 是追加表，当前没有条数上限/归档策略（不同于 `history` 的 500 条上限）；每个记录只含摘要与哈希，不含文章正文。长期运行需要清理策略（后续票）。
+20. **存储版本**：`state.json` 顶层版本保持 1，通过追加表与记录级 `version` 兼容旧数据；`implementationReview`、`selfReport`/`objectiveVerification`、停止字段、票 15 的 `acceptance`/`integrationApprovalIds`/`activeIntegrationApprovalId`/`integration` 与票 23 的 `knowledgeMaintenance` 都是追加字段/表，旧数据缺失即视为未审查/未停止/未验收/未集成/未维护。正式的 schema 迁移策略仍未定（票 11 恢复需要载入这些事实）。
+21. **集成批准记录**：契约 §3 要求批准记录含 `subtask_ids` / `workspace_ids` / `plan_version` / `scope_summary` / `expires_when`。本实现的集成批准复用 `approvals` 表（`kind:'integration-approval'`），带 `task_id` / `acceptance_id` / `plan_version` / `workspaces`（路径集合，v0.1 单工作区）/ `target` / `source` / `limits` / `expires_when`；`subtask_ids` 因跨工作区/子任务未实现（票 19/20）为空，需裁决是否补字段占位。
+22. **集成状态命名**：契约 §2 只画到 `accepted → integrating → completed`；本实现额外使用 `integration_failed`（保留失败证据、等待用户决定）并允许新的可信批准重试。是否把失败并入 `needs_attention` 而不新增状态，待契约裁决。
+23. **冲突撤销口径**：契约 §11 要求「集成一半成功：标记部分成功，不宣称完成，不擅自回滚」。本实现不撤销任何已成功合并，但真实 git 端口会对**本次冲突合并**执行 `git merge --abort`（否则目标仓库停在未完成的合并态、后续排队任务无法合并）。这是否算「擅自回滚」需裁决；若要保留冲突现场，需要改成独立集成 worktree 方案。
+24. **串行队列与验证通道**：契约 §7 只要求「同一集成目标串行合并，每次合并后重新验证」，未规定队列是否持久化、验证如何执行。本实现用进程内队列 + 注入验证端口，真实宿主验证通道缺失时 fail closed（见「明确未实现」）；重启后的在途集成对账属票 18。
+25. **背景包上限**：契约要求上限按模型上下文窗口确定、不凭空固定。本实现给工程默认值（主题 3 / 条目 8 / 摘要总字符 2000 / 单条摘要 240）并允许配置，但具体数值仍需模型侧确认。
+26. **索引格式**：`parseMarkdownIndex` 的链接条目与 `## 全局` / `## 项目：<key>` 范围约定是临时约定，不是真实政策；真实入口就绪后必须替换解析器并回归，否则只能维持降级。
+27. **项目归属匹配**：当前按工作区目录名或路径后缀（忽略大小写）匹配 `项目：<key>`；多项目别名、同一仓库子目录、多工作区总任务的项目归属尚无契约，需后续确认。
+28. **主题选择**：显式 `topic` 优先；未指定时取主索引中与当前项目匹配的主题（最多 `maxTopics`）。真实索引若按任务关键词/标签路由，需要新契约补充。
+29. **知识条目摘要来源**：只使用索引提供的摘要，不从文章正文摘录；索引条目无摘要时只有引用。是否允许从正文生成摘要需政策确认（避免把摘录当摘要）。
+30. **复盘记录表**：契约 §10 把 `reviews` / `retrospectives` 都写成任务级记录，未拆表；本实现新增 `retrospectives` 追加表（按事件键保存草稿、知识依据与确认），任务只保留 `retrospectiveId` 引用，`STORE_VERSION` 不变。
+31. **复盘触发口径**：契约只说「completed 后仍可有异步复盘」。本实现把登记点放在**实施审查 passed** 与**纯分析验收 completed**，分析阶段审查通过但未验收不生成；每任务默认只保留一份复盘。若后续契约要求每轮审查/每次交付都生成独立复盘，需要调整（当前选择是为避免分析→实施任务产生过早复盘）。
+32. **复盘后台触发方式**：契约 §8 要求「异步、单并发、可关闭」；单并发与开关在服务内保证，但后台运行器由宿主适配层在回合结束/启动时触发（或手动路由），**没有内建定时器**；多进程/多实例没有分布式锁（单文件存储本身按单进程设计）。
+33. **复盘确认语义与鉴权**：契约 §3 要求总结确认只记录确认结果、不构成报告保存或 Wiki 维护许可。本实现确认记录 `by` / `at` / `contentHash` / 纠正内容，但 `by` 未接宿主真实用户动作鉴权；复盘确认本身**不触发**知识维护，维护需要独立的显式请求（票 23）。
+34. **复盘内容哈希**：契约未规定算法与覆盖范围。本实现用 sha256 覆盖三段草稿文本、知识依据状态与降级标注；草稿文本变化或知识状态变化都会改变哈希，便于用户确认“确认的是哪一版草稿”。
+35. **复盘草稿 JSON 契约**：`kind:'retrospective'` 的三段式结构由本实现定义（与 `analysis`/`implementation`/`review` 报告同属当前实现契约），客户端与真实模型适配未做，可能随 UI/复盘票调整。
+36. **知识维护请求契约**：政策与 Skill 未确认，本实现把「维护请求」定义为调用方准备好的 `changes[]`（路径 + `baseHash` + 新内容 + article 的 `index` 引用），并用显式 `scope.topics` / 可选 `scope.paths` 表达授权范围。真实政策若要求由模型按 Skill 生成内容、或按主题目录自动定位索引/文章，需要新增生成与定位端口，不能把本契约当成政策。
+37. **维护范围判定**：`scope.topics` 只记录授权主题，**不做主题→目录映射校验**（真实映射未知）；实际写入授权以 `changes` 路径与可选 `scope.paths` 白名单为准。若政策要求「只能改主题目录下的文件」，需在政策可读后补映射规则。
+38. **维护与复盘的关系**：契约要求复盘确认不构成 Wiki 维护许可，本实现保持该边界——维护是独立显式请求，可以引用复盘/报告作为 `basis`，但复盘确认本身不触发 `requestKnowledgeMaintenance`。若后续要求「确认后一键维护」，需要新的用户动作与批准语义。
+39. **维护通知分级**：复用票 11 的四种 `type`；本实现把成功映射为 `delivery`、冲突/一致性不通过映射为 `decision`、写入/校验失败与政策不可读映射为 `failure`。执行契约未规定知识维护事件的分级，需产品确认。
+40. **维护记录上限与清理**：`state.knowledgeMaintenance` 是追加表，当前没有条数上限/归档策略（不同于 `history` 的 500 条上限）；每个记录只含摘要与哈希，不含文章正文。长期运行需要清理策略（后续票）。

@@ -1,0 +1,815 @@
+/**
+ * 验收后的独立集成批准与串行集成执行（票 15）。
+ *
+ * 边界（执行契约 §2/§3/§7/§11）：
+ * - `acceptResult` 只记录用户验收并进入 `accepted`，不合并、不代表集成许可；
+ * - `approveIntegration` 是**单独**的批准：绑定任务验收、目标分支/提交范围与可信用户动作，
+ *   未获批准绝不合并；批准不含 push / 部署 / 删除远程分支；
+ * - 合并只调用注入的 git 端口 `merge`，合并后必须用注入的验证端口重新验证，通过才 `completed`；
+ * - 同一集成目标（仓库 + 目标分支）上的合并/验证串行排队，不并发覆盖；
+ * - 冲突/验证失败 → `integration_failed`，保留合并与验证证据并通知用户，不宣称完成、
+ *   不自动回滚其他已合并任务；
+ * - 重复验收/重复集成批准幂等，已合入的任务重复请求返回明确状态而不是重复合并。
+ *
+ * 清理（16）、崩溃后的在途集成恢复与对账（18）未实现：队列是进程内设施，重启后
+ * `integrating` 任务需要人工/后续票处理。
+ */
+import { appendHistory } from './history.js'
+import { resolveUserActionSource } from './approval.js'
+import {
+  BadRequestError,
+  ConflictError,
+  HubError,
+  NotFoundError,
+} from './errors.js'
+import { pathKey } from './workspace.js'
+import {
+  analysisAcceptanceEvidence,
+  buildAcceptance,
+  codeTaskAcceptanceEvidence,
+  isCodeTask,
+} from './acceptance.js'
+import { createSerialQueue, integrationTargetKey } from './integration-queue.js'
+
+export const INTEGRATION_APPROVAL_KIND = 'integration-approval'
+export const TRUSTED_SOURCE_KIND = 'user-action'
+export const INTEGRATION_APPROVAL_STATUS_QUEUED = 'queued'
+export const INTEGRATION_APPROVAL_STATUS_MERGING = 'merging'
+export const INTEGRATION_APPROVAL_STATUS_VERIFYING = 'verifying'
+export const INTEGRATION_APPROVAL_STATUS_COMPLETED = 'completed'
+export const INTEGRATION_APPROVAL_STATUS_FAILED = 'failed'
+
+/** 集成批准不包含的动作：出现即拒绝，不静默忽略。 */
+export const FORBIDDEN_INTEGRATION_ACTIONS = Object.freeze(['push', 'deploy', 'deleteRemoteBranch', 'force', 'remote'])
+export const INTEGRATION_LIMITS = Object.freeze({ push: false, deploy: false, deleteRemoteBranch: false })
+export const MAX_CONFLICTS = 50
+const MAX_SUMMARY = 1000
+const MAX_MESSAGE = 1000
+
+const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
+
+function requireTaskId(taskId) {
+  if (!nonEmptyString(taskId)) {
+    throw new BadRequestError('task-id-required', '需要 taskId', { details: { field: 'taskId' } })
+  }
+  return taskId.trim()
+}
+
+function requireTask(state, taskId) {
+  const task = state?.tasks?.[taskId]
+  if (!task) throw new NotFoundError('task-not-found', `未知任务：${taskId}`)
+  return task
+}
+
+function truncate(value, max) {
+  if (typeof value !== 'string') return null
+  const text = value.trim()
+  if (text === '') return null
+  return text.length > max ? `${text.slice(0, max)}…` : text
+}
+
+function normalizeConflict(item) {
+  if (typeof item === 'string') return { path: item.trim() }
+  if (!item || typeof item !== 'object') return { path: null }
+  return {
+    path: nonEmptyString(item.path) ? item.path.trim().replace(/\\/g, '/') : null,
+    message: truncate(item.message, 300),
+  }
+}
+
+/**
+ * 归一化合并端口结果：成功只保留合入事实，冲突保留冲突文件清单；其余按失败处理。
+ * @param {object | null | undefined} value
+ */
+export function normalizeMergeResult(value) {
+  if (!value || typeof value !== 'object') {
+    return { status: 'failed', conflicts: [], message: '合并端口没有返回可判定的结果' }
+  }
+  const rawConflicts = Array.isArray(value.conflicts) ? value.conflicts : []
+  const conflicts = rawConflicts.slice(0, MAX_CONFLICTS).map(normalizeConflict)
+  if (value.status === 'conflict' || conflicts.length > 0) {
+    return {
+      status: 'conflict',
+      conflicts,
+      message: truncate(value.message, MAX_MESSAGE) ?? `合入目标分支产生 ${conflicts.length} 处冲突`,
+    }
+  }
+  if (value.status === 'merged' || value.merged === true) {
+    return {
+      status: 'merged',
+      commit: nonEmptyString(value.commit) ? value.commit.trim() : null,
+      previousCommit: nonEmptyString(value.previousCommit) ? value.previousCommit.trim() : null,
+      summary: truncate(value.summary, MAX_SUMMARY),
+      conflicts: [],
+    }
+  }
+  return {
+    status: 'failed',
+    conflicts,
+    message: truncate(value.message, MAX_MESSAGE) ?? '合并端口返回失败',
+    code: nonEmptyString(value.code) ? value.code.trim() : null,
+  }
+}
+
+/**
+ * 归一化验证端口结果：只有显式 `passed:true` / `status:'passed'` 才算通过。
+ * @param {object | null | undefined} value
+ */
+export function normalizeVerification(value) {
+  if (!value || typeof value !== 'object') {
+    return {
+      passed: false,
+      summary: null,
+      evidence: [],
+      code: 'verification-unstructured',
+      message: '验证端口没有返回可判定的结果',
+    }
+  }
+  const passed = value.passed === true || value.status === 'passed'
+  return {
+    passed,
+    summary: truncate(value.summary, MAX_SUMMARY),
+    evidence: Array.isArray(value.evidence) ? structuredClone(value.evidence).slice(0, MAX_CONFLICTS) : [],
+    code: nonEmptyString(value.code) ? value.code.trim() : null,
+    message: truncate(value.message, MAX_MESSAGE),
+  }
+}
+
+/** 验证端口可以是函数，也可以是带 `verify` 方法的对象。 */
+function resolveVerificationPort(verification) {
+  if (typeof verification === 'function') return { verify: verification }
+  if (verification && typeof verification.verify === 'function') return verification
+  return null
+}
+
+/**
+ * 构造集成批准记录（未持久化）：绑定任务、验收、目标分支/提交范围、来源分支与可信用户动作。
+ * 明确声明不含推送/部署/删除远程分支。
+ */
+export function buildIntegrationApproval({ id, task, acceptance, request, target, source, grantedBy, at }) {
+  return {
+    id,
+    kind: INTEGRATION_APPROVAL_KIND,
+    taskId: task.id,
+    acceptanceId: acceptance.id,
+    planVersion: task.plan?.version ?? null,
+    workspaces: task.workspace?.path ? [task.workspace.path] : [],
+    target: { ...target },
+    source: { ...source },
+    scopeSummary: `合入 ${source.branch} → ${target.branch}`,
+    limits: { ...INTEGRATION_LIMITS },
+    grantedBy: { ...grantedBy },
+    sourceOfApproval: { kind: grantedBy.kind, actionId: grantedBy.actionId, actor: grantedBy.actor ?? null },
+    note: truncate(request.note, 1000),
+    grantedAt: at,
+    expiresWhen: {
+      planVersionChanges: true,
+      acceptanceChanges: true,
+      targetChanges: true,
+      worktreeChanges: true,
+    },
+  }
+}
+
+/**
+ * 校验已记录的集成批准在合并前仍然有效：来源可信、验收未变、方案版本未变、
+ * 任务 worktree（来源分支/基线）未变。任何变化都按过期处理（fail closed）。
+ */
+export function assertIntegrationApprovalUsable(approval, task) {
+  if (!approval || approval.kind !== INTEGRATION_APPROVAL_KIND) {
+    throw new ConflictError('integration-approval-missing', '任务没有生效中的集成批准；不得合并', {
+      details: { taskId: task?.id ?? null },
+    })
+  }
+  if (
+    approval.grantedBy?.kind !== TRUSTED_SOURCE_KIND ||
+    !nonEmptyString(approval.grantedBy?.actionId) ||
+    approval.sourceOfApproval?.kind !== TRUSTED_SOURCE_KIND
+  ) {
+    throw new HubError('approval-source-untrusted', '集成批准记录缺少可信用户动作来源；按伪造处理', {
+      status: 403,
+      details: { reason: 'stored-source-untrusted' },
+    })
+  }
+  const currentPlanVersion = task?.plan?.version ?? null
+  if ((approval.planVersion ?? null) !== currentPlanVersion) {
+    throw new ConflictError('integration-approval-expired', '方案版本已变化；集成批准失效，需要重新批准', {
+      details: { approvedPlanVersion: approval.planVersion ?? null, currentPlanVersion },
+    })
+  }
+  if (!task?.acceptance || task.acceptance.id !== approval.acceptanceId) {
+    throw new ConflictError('integration-approval-expired', '用户验收记录已变化；集成批准失效，需要重新批准', {
+      details: { approvedAcceptanceId: approval.acceptanceId ?? null, currentAcceptanceId: task?.acceptance?.id ?? null },
+    })
+  }
+  const worktree = task.worktree ?? null
+  if (
+    !worktree ||
+    !nonEmptyString(worktree.branch) ||
+    worktree.branch !== approval.source?.branch ||
+    (worktree.baseCommit ?? null) !== (approval.source?.baseCommit ?? null)
+  ) {
+    throw new ConflictError('integration-approval-expired', '任务 worktree 或基线已变化；集成批准失效，需要重新批准', {
+      details: {
+        approvedSource: approval.source ?? null,
+        currentSource: worktree ? { branch: worktree.branch ?? null, baseCommit: worktree.baseCommit ?? null } : null,
+      },
+    })
+  }
+  if (pathKey(approval.target?.repoPath ?? '') !== pathKey(worktree.repoPath ?? '') && worktree.repoPath) {
+    throw new ConflictError('integration-approval-expired', '集成批准绑定的仓库与任务 worktree 不一致；按过期处理', {
+      details: { approvedRepoPath: approval.target?.repoPath ?? null, currentRepoPath: worktree.repoPath },
+    })
+  }
+  const integration = task?.integration ?? null
+  const sameTarget =
+    integration &&
+    integration.approvalId === approval.id &&
+    pathKey(integration.target?.repoPath ?? '') === pathKey(approval.target?.repoPath ?? '') &&
+    integration.target?.branch === approval.target?.branch &&
+    (integration.target?.commit ?? null) === (approval.target?.commit ?? null)
+  if (!sameTarget) {
+    throw new ConflictError('integration-approval-expired', '集成批准与任务当前待执行的集成目标不一致；按过期处理', {
+      details: {
+        approvedTarget: approval.target ?? null,
+        currentTarget: integration?.target ?? null,
+        currentApprovalId: integration?.approvalId ?? null,
+      },
+    })
+  }
+  return approval
+}
+
+/** 规范化集成批准请求（含拒绝 push/部署/删除远程分支等越界动作）。 */
+export function normalizeIntegrationRequest(input = {}) {
+  const forbidden = FORBIDDEN_INTEGRATION_ACTIONS.filter((key) => input?.[key] === true)
+  if (forbidden.length > 0) {
+    throw new BadRequestError('integration-action-out-of-scope', '集成批准不包含推送、部署或删除远程分支等动作', {
+      details: { field: forbidden[0], forbidden },
+    })
+  }
+  if (!nonEmptyString(input.targetBranch)) {
+    throw new BadRequestError('integration-target-required', '集成批准需要目标分支（targetBranch）', {
+      details: { field: 'targetBranch' },
+    })
+  }
+  let targetCommit = null
+  if (input.targetCommit !== undefined && input.targetCommit !== null) {
+    if (!nonEmptyString(input.targetCommit)) {
+      throw new BadRequestError('integration-target-commit-invalid', 'targetCommit 必须是非空字符串', {
+        details: { field: 'targetCommit' },
+      })
+    }
+    targetCommit = input.targetCommit.trim()
+  }
+  const actionId = nonEmptyString(input.actionId)
+    ? input.actionId.trim()
+    : nonEmptyString(input.grantedBy?.actionId)
+      ? input.grantedBy.actionId.trim()
+      : null
+  return {
+    targetBranch: input.targetBranch.trim(),
+    targetCommit,
+    actionId,
+    note: input.note,
+  }
+}
+
+export class IntegrationCoordinator {
+  /**
+   * @param {object} options
+   * @param {object} options.store 任务存储
+   * @param {object} options.clock 时钟
+   * @param {object} options.ids 标识生成（需要 acceptance/approval/history/notification）
+   * @param {object | null} [options.git] git 端口；需要 `merge({repoPath,targetBranch,targetCommit,sourceBranch,...})`
+   * @param {object | Function | null} [options.verification] 合并后验证端口：`verify(request)`，fail closed
+   * @param {object | null} [options.userActionResolver] 宿主真实用户动作校验端口
+   * @param {Function | null} [options.notify] 关键事件通知端口：(stateDraft, event) => void
+   * @param {object | null} [options.queue] 串行队列（缺省按目标串行的进程内队列）
+   */
+  constructor({
+    store,
+    clock,
+    ids,
+    git = null,
+    verification = null,
+    userActionResolver = null,
+    notify = null,
+    queue = null,
+  } = {}) {
+    if (!store) throw new Error('IntegrationCoordinator 需要任务存储（store）')
+    this.store = store
+    this.clock = clock
+    this.ids = ids
+    this.git = git
+    this.verification = verification
+    this.userActionResolver = userActionResolver
+    this.notify = typeof notify === 'function' ? notify : null
+    this.queue = queue ?? createSerialQueue()
+  }
+
+  // ---------------------------------------------------------------- 用户验收
+
+  /**
+   * 记录用户验收。代码任务进入 `accepted`（仍需单独集成批准）；纯分析任务直接 `completed`。
+   * 重复验收幂等：已有验收记录时不改写、不重复通知。
+   * @param {string} taskId
+   * @param {{ by?: string, note?: string | null }} [options]
+   */
+  async acceptResult(taskId, { by = 'user', note = null } = {}) {
+    const id = requireTaskId(taskId)
+    const state = await this.store.read()
+    const task = requireTask(state, id)
+    if (task.acceptance) {
+      return { outcome: 'already_accepted', taskId: id, acceptanceId: task.acceptance.id ?? null }
+    }
+    if (task.status !== 'reviewed') {
+      throw new ConflictError('task-not-reviewable', '只有独立审查通过的任务可以验收', {
+        details: { taskId: id, status: task.status },
+      })
+    }
+
+    const at = this.clock.now()
+    const acceptanceId = this.#newId('acceptance', 'acceptance')
+    const acceptance = isCodeTask(task)
+      ? buildAcceptance({ id: acceptanceId, task, evidence: codeTaskAcceptanceEvidence(task), by, note, at })
+      : buildAcceptance({ id: acceptanceId, task, evidence: analysisAcceptanceEvidence(state, task), by, note, at })
+    const codeTask = isCodeTask(task)
+
+    const recorded = await this.store.mutate((draft) => {
+      const current = requireTask(draft, id)
+      if (current.acceptance) return false
+      if (current.status !== 'reviewed') return false
+      current.acceptance = acceptance
+      current.decision = { kind: 'accepted', by: acceptance.by, note: acceptance.note, at }
+      current.attention = null
+      current.updatedAt = at
+      this.#history(draft, {
+        kind: 'result-accepted',
+        taskId: id,
+        at,
+        summary: codeTask ? '用户验收代码任务结果；集成仍需单独批准' : '用户验收分析结果',
+      })
+      if (!codeTask) {
+        current.status = 'completed'
+        current.completedAt = at
+        this.#notify(draft, {
+          taskId: id,
+          type: 'delivery',
+          kind: 'result-accepted',
+          title: current.title,
+          detail: acceptance.note,
+          at,
+        })
+      } else {
+        current.status = 'accepted'
+      }
+      return true
+    })
+    if (!recorded) {
+      // 并发验收：只保留第一份验收事实。
+      const next = await this.store.read()
+      return { outcome: 'already_accepted', taskId: id, acceptanceId: next.tasks[id]?.acceptance?.id ?? null }
+    }
+    return { outcome: codeTask ? 'accepted' : 'completed', taskId: id, acceptanceId }
+  }
+
+  // ---------------------------------------------------------------- 集成批准与会话
+
+  /**
+   * 单独批准集成：校验验收与可信用户动作后记录批准，并把「合并 + 合并后验证」交给串行队列。
+   * @param {string} taskId
+   * @param {{ targetBranch?: string, targetCommit?: string, actionId?: string, note?: string,
+   *   push?: boolean, deploy?: boolean, deleteRemoteBranch?: boolean, force?: boolean, remote?: boolean }} input
+   */
+  async approveIntegration(taskId, input = {}) {
+    const id = requireTaskId(taskId)
+    const request = normalizeIntegrationRequest(input)
+    const state = await this.store.read()
+    const task = requireTask(state, id)
+
+    if (task.status === 'completed' && task.integration?.status === INTEGRATION_APPROVAL_STATUS_COMPLETED) {
+      return { outcome: 'already_integrated', taskId: id }
+    }
+    const previousApproval = this.#findApprovalByAction(state, id, request.actionId)
+    if (previousApproval) {
+      return this.#replayOutcome(task, id)
+    }
+    if (task.status === 'integrating') {
+      throw new ConflictError('integration-in-progress', '该任务已有进行中的集成；不重复合并', {
+        details: { taskId: id, status: task.status, approvalId: task.activeIntegrationApprovalId ?? null },
+      })
+    }
+    if (task.status !== 'accepted' && task.status !== 'integration_failed') {
+      throw new ConflictError('task-not-accepted', '集成需要先完成用户验收；验收不构成集成许可', {
+        details: { taskId: id, status: task.status },
+      })
+    }
+
+    const worktree = task.worktree ?? null
+    if (!worktree || !nonEmptyString(worktree.path) || !nonEmptyString(worktree.branch)) {
+      throw new ConflictError('integration-source-missing', '任务缺少 worktree 或来源分支，无法集成', {
+        details: { taskId: id, worktreePath: worktree?.path ?? null },
+      })
+    }
+    const repoPath = nonEmptyString(worktree.repoPath) ? worktree.repoPath : task.workspace?.path ?? null
+    if (!nonEmptyString(repoPath)) {
+      throw new ConflictError('workspace-required', '任务缺少仓库路径，无法集成', { details: { taskId: id } })
+    }
+    if (request.targetBranch === worktree.branch) {
+      throw new BadRequestError('integration-target-invalid', '目标分支不能等于任务的来源分支', {
+        details: { field: 'targetBranch', targetBranch: request.targetBranch },
+      })
+    }
+    const mergePortMissing = !this.git || typeof this.git.merge !== 'function'
+    const verificationPort = resolveVerificationPort(this.verification)
+    if (mergePortMissing || !verificationPort) {
+      throw new HubError(
+        'integration-ports-missing',
+        '未配置集成合并/验证端口；不执行无法确认结果的合并',
+        {
+          status: 500,
+          details: {
+            mergePort: mergePortMissing ? 'missing' : 'ok',
+            verificationPort: verificationPort ? 'ok' : 'missing',
+          },
+        },
+      )
+    }
+
+    const grantedBy = await resolveUserActionSource({
+      actionId: request.actionId,
+      taskId: id,
+      resolver: this.userActionResolver,
+      kind: INTEGRATION_APPROVAL_KIND,
+    })
+    const at = this.clock.now()
+    const approvalId = this.#newId('approval', 'approval')
+    const target = { repoPath, branch: request.targetBranch, commit: request.targetCommit ?? null }
+    const source = {
+      branch: worktree.branch,
+      baseCommit: worktree.baseCommit ?? null,
+      worktreePath: worktree.path,
+      commit: null,
+    }
+    const approval = buildIntegrationApproval({
+      id: approvalId,
+      task,
+      acceptance: task.acceptance,
+      request,
+      target,
+      source,
+      grantedBy: { kind: grantedBy.kind, actionId: grantedBy.actionId, actor: grantedBy.actor ?? null },
+      at,
+    })
+    const run = {
+      approvalId,
+      status: INTEGRATION_APPROVAL_STATUS_QUEUED,
+      requestedAt: at,
+      startedAt: null,
+      endedAt: null,
+      target: { ...target },
+      source: { ...source },
+      merge: null,
+      verification: null,
+      error: null,
+    }
+
+    const recorded = await this.store.mutate((draft) => {
+      const current = requireTask(draft, id)
+      if (current.status === 'integrating') return false
+      if (current.status !== 'accepted' && current.status !== 'integration_failed') return false
+      if (this.#findApprovalByAction(draft, id, request.actionId)) return false
+      draft.approvals[approvalId] = approval
+      current.integrationApprovalIds = Array.isArray(current.integrationApprovalIds)
+        ? current.integrationApprovalIds
+        : []
+      current.integrationApprovalIds.push(approvalId)
+      current.activeIntegrationApprovalId = approvalId
+      current.integration = {
+        status: INTEGRATION_APPROVAL_STATUS_QUEUED,
+        approvalId,
+        target: { ...target },
+        source: { ...source },
+        runs: [...(current.integration?.runs ?? []), run],
+        evidence: current.integration?.evidence ?? null,
+        createdAt: current.integration?.createdAt ?? at,
+        updatedAt: at,
+        completedAt: null,
+      }
+      current.status = 'integrating'
+      current.attention = null
+      current.updatedAt = at
+      this.#history(draft, {
+        kind: 'integration-requested',
+        taskId: id,
+        at,
+        summary: `合入 ${source.branch} → ${target.branch}`,
+      })
+      return true
+    })
+
+    if (!recorded) {
+      const next = await this.store.read()
+      return this.#replayOutcome(next.tasks[id], id)
+    }
+    return this.#enqueue({ taskId: id, approvalId, target })
+  }
+
+  // ---------------------------------------------------------------- 内部
+
+  async #enqueue({ taskId, approvalId, target }) {
+    const key = integrationTargetKey({ repoPath: target.repoPath, branch: target.branch })
+    try {
+      return await this.queue.run(key, () => this.#runIntegration({ taskId, approvalId }))
+    } catch (error) {
+      // 非端口错误（如存储失败）也尽量落失败证据，避免任务永久停在 integrating。
+      try {
+        return await this.#fail(taskId, approvalId, {
+          code: error?.code ?? 'integration-internal-error',
+          message: `集成执行失败：${String(error?.message ?? error)}`,
+          stage: 'internal',
+        })
+      } catch {
+        throw error
+      }
+    }
+  }
+
+  async #runIntegration({ taskId, approvalId }) {
+    const claimedAt = this.clock.now()
+    const claimed = await this.store.mutate((draft) => {
+      const task = draft.tasks?.[taskId]
+      const integration = task?.integration
+      if (!task || !integration) return false
+      if (task.status !== 'integrating' || integration.approvalId !== approvalId) return false
+      if (integration.status !== INTEGRATION_APPROVAL_STATUS_QUEUED) return false
+      integration.status = INTEGRATION_APPROVAL_STATUS_MERGING
+      integration.updatedAt = claimedAt
+      const run = integration.runs?.find((item) => item.approvalId === approvalId) ?? null
+      if (run) {
+        run.status = INTEGRATION_APPROVAL_STATUS_MERGING
+        run.startedAt = claimedAt
+      }
+      task.updatedAt = claimedAt
+      return true
+    })
+    if (!claimed) return { outcome: 'ignored', taskId, reason: 'integration-not-queued' }
+
+    const state = await this.store.read()
+    const task = state.tasks?.[taskId] ?? null
+    const approval = state.approvals?.[approvalId] ?? null
+    if (!task || !approval) {
+      return this.#fail(taskId, approvalId, {
+        code: 'integration-approval-missing',
+        message: '集成批准记录缺失；不执行合并',
+        stage: 'approval',
+      })
+    }
+    try {
+      assertIntegrationApprovalUsable(approval, task)
+    } catch (error) {
+      return this.#fail(taskId, approvalId, {
+        code: error?.code ?? 'integration-approval-expired',
+        message: String(error?.message ?? error),
+        stage: 'approval',
+      })
+    }
+
+    let mergeValue
+    try {
+      mergeValue = await this.git.merge({
+        repoPath: approval.target.repoPath,
+        targetBranch: approval.target.branch,
+        targetCommit: approval.target.commit ?? null,
+        sourceBranch: approval.source.branch,
+        sourceCommit: approval.source.baseCommit ?? null,
+        worktreePath: approval.source.worktreePath ?? null,
+        taskId,
+        approvalId,
+      })
+    } catch (error) {
+      return this.#fail(taskId, approvalId, {
+        code: nonEmptyString(error?.code) ? error.code : 'integration-merge-failed',
+        message: `合入目标分支失败：${String(error?.message ?? error)}`,
+        stage: 'merge',
+        details: error?.details ?? null,
+      })
+    }
+
+    const merge = normalizeMergeResult(mergeValue)
+    const mergedAt = this.clock.now()
+    await this.store.mutate((draft) => {
+      const current = draft.tasks?.[taskId]
+      const integration = current?.integration
+      if (!integration || integration.approvalId !== approvalId) return
+      integration.merge = merge
+      integration.status = merge.status === 'merged' ? INTEGRATION_APPROVAL_STATUS_VERIFYING : INTEGRATION_APPROVAL_STATUS_FAILED
+      integration.updatedAt = mergedAt
+      const run = integration.runs?.find((item) => item.approvalId === approvalId) ?? null
+      if (run) {
+        run.merge = merge
+        run.status = integration.status
+      }
+      current.updatedAt = mergedAt
+    })
+    if (merge.status !== 'merged') {
+      if (merge.status === 'conflict') {
+        return this.#fail(taskId, approvalId, {
+          code: 'integration-conflict',
+          message: `合入 ${approval.target.branch} 产生冲突（${merge.conflicts.length} 处）；未合并，等待用户决定`,
+          stage: 'merge',
+          merge,
+        })
+      }
+      return this.#fail(taskId, approvalId, {
+        code: 'integration-merge-failed',
+        message: merge.message ?? '合入目标分支失败',
+        stage: 'merge',
+        merge,
+      })
+    }
+
+    let verificationValue
+    try {
+      verificationValue = await resolveVerificationPort(this.verification).verify({
+        taskId,
+        approvalId,
+        worktree: {
+          path: approval.source.worktreePath ?? null,
+          branch: approval.source.branch,
+          baseCommit: approval.source.baseCommit ?? null,
+        },
+        target: { ...approval.target },
+        source: { ...approval.source },
+        merge: { ...merge },
+      })
+    } catch (error) {
+      return this.#fail(taskId, approvalId, {
+        code: 'integration-verification-error',
+        message: `合并后验证无法完成：${String(error?.message ?? error)}`,
+        stage: 'verification',
+        merge,
+      })
+    }
+
+    const verification = normalizeVerification(verificationValue)
+    if (!verification.passed) {
+      return this.#fail(taskId, approvalId, {
+        code: 'integration-verification-failed',
+        message: `合并后重新验证未通过：${verification.message ?? verification.code ?? '验证失败'}；不宣称完成`,
+        stage: 'verification',
+        merge,
+        verification,
+      })
+    }
+
+    const completedAt = this.clock.now()
+    const completed = await this.store.mutate((draft) => {
+      const current = draft.tasks?.[taskId]
+      const integration = current?.integration
+      if (!current || !integration) return false
+      if (integration.approvalId !== approvalId || current.status !== 'integrating') return false
+      integration.status = INTEGRATION_APPROVAL_STATUS_COMPLETED
+      integration.completedAt = completedAt
+      integration.updatedAt = completedAt
+      integration.verification = verification
+      // 成功后清空顶层失败证据；历史失败证据仍保留在 runs 里供审计。
+      integration.evidence = null
+      const run = integration.runs?.find((item) => item.approvalId === approvalId) ?? null
+      if (run) {
+        run.verification = verification
+        run.status = INTEGRATION_APPROVAL_STATUS_COMPLETED
+        run.endedAt = completedAt
+      }
+      current.status = 'completed'
+      current.completedAt = completedAt
+      current.attention = null
+      current.updatedAt = completedAt
+      this.#history(draft, {
+        kind: 'integration-completed',
+        taskId,
+        at: completedAt,
+        summary: `已合入 ${approval.target.branch} 并通过集成后验证`,
+      })
+      this.#notify(draft, {
+        taskId,
+        type: 'delivery',
+        kind: 'integration-completed',
+        title: current.title,
+        detail: `已合入 ${approval.target.branch} 并通过集成后验证`,
+        at: completedAt,
+      })
+      return true
+    })
+    if (!completed) return { outcome: 'ignored', taskId, reason: 'integration-not-running' }
+    return { outcome: 'integration_completed', taskId, approvalId, merge, verification }
+  }
+
+  /** 集成失败：保留证据、进入 integration_failed、写失败通知；不自动回滚其他已合并任务。 */
+  async #fail(taskId, approvalId, { code, message, stage = null, details = null, merge = null, verification = null }) {
+    const at = this.clock.now()
+    await this.store.mutate((draft) => {
+      const task = draft.tasks?.[taskId]
+      if (!task) return
+      const integration = task.integration ?? null
+      const run = integration?.runs?.find((item) => item.approvalId === approvalId) ?? null
+      const evidence = {
+        approvalId,
+        stage,
+        code,
+        message,
+        merge: merge ?? run?.merge ?? integration?.merge ?? null,
+        verification: verification ?? run?.verification ?? null,
+        details: details ?? null,
+        capturedAt: at,
+      }
+      if (integration) {
+        integration.status = INTEGRATION_APPROVAL_STATUS_FAILED
+        integration.evidence = evidence
+        integration.updatedAt = at
+        if (merge) integration.merge = merge
+        if (verification) integration.verification = verification
+      }
+      if (run) {
+        run.status = INTEGRATION_APPROVAL_STATUS_FAILED
+        run.endedAt = at
+        run.error = { code, message, stage }
+        if (merge) run.merge = merge
+        if (verification) run.verification = verification
+      }
+      task.status = 'integration_failed'
+      task.attention = {
+        code,
+        message,
+        askedAt: at,
+        details: {
+          approvalId,
+          stage,
+          ...(merge?.conflicts ? { conflicts: merge.conflicts } : {}),
+          ...(details ?? {}),
+        },
+      }
+      task.updatedAt = at
+      this.#history(draft, {
+        kind: 'integration-failed',
+        taskId,
+        at,
+        summary: `${code}: ${message}`,
+      })
+      this.#notify(draft, {
+        taskId,
+        type: 'failure',
+        kind: code,
+        title: task.title,
+        detail: message,
+        at,
+      })
+    })
+    return { outcome: 'integration_failed', taskId, approvalId, error: { code, message } }
+  }
+
+  /** 重复请求的明确状态：已完成/失败/进行中，都不重复合并。 */
+  #replayOutcome(task, taskId) {
+    if (task?.status === 'completed' && task.integration?.status === INTEGRATION_APPROVAL_STATUS_COMPLETED) {
+      return { outcome: 'already_integrated', taskId }
+    }
+    if (task?.status === 'integration_failed') {
+      return { outcome: 'integration_failed', taskId, error: task.attention ?? null }
+    }
+    return { outcome: 'integration_in_progress', taskId }
+  }
+
+  #findApprovalByAction(state, taskId, actionId) {
+    if (!nonEmptyString(actionId)) return null
+    return (
+      Object.values(state.approvals ?? {}).find(
+        (approval) =>
+          approval?.kind === INTEGRATION_APPROVAL_KIND &&
+          approval.taskId === taskId &&
+          approval.grantedBy?.actionId === actionId.trim(),
+      ) ?? null
+    )
+  }
+
+  #newId(kind, fallbackPrefix) {
+    const factory = this.ids?.[kind]
+    if (typeof factory === 'function') return factory()
+    return `${fallbackPrefix}-${Math.random().toString(36).slice(2, 12)}`
+  }
+
+  #history(draft, entry) {
+    const id = this.#newId('history', 'history')
+    appendHistory(draft, { id, ...entry })
+  }
+
+  /** 关键事件写入持久通知（票 11）；端口未注入时静默跳过，不影响集成业务状态。 */
+  #notify(draft, event) {
+    if (!this.notify) return
+    try {
+      this.notify(draft, event)
+    } catch {
+      // 通知是旁路事实：失败不回滚集成/验收状态。
+    }
+  }
+}

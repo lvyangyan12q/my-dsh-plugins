@@ -149,12 +149,14 @@ test('审查通过：任务进入 reviewed，四类事实（自报/客观验证/
   assert.ok(unverified.some((item) => item.code === 'executor-reported-verification'))
   assert.ok(unverified.some((item) => item.code === 'review-declared-unverified'))
 
-  // 代码任务通过审查后仍不能直接验收完成：验收/集成属票 15。
-  await assert.rejects(h.service.acceptResult(task.id), (error) => {
-    assert.equal(error.code, 'integration-required')
-    assert.equal(error.status, 409)
-    return true
-  })
+  // 票 15：代码任务通过审查后只能先验收进入 accepted；集成需要单独批准与验证，不能直接完成。
+  const accepted = await h.service.acceptResult(task.id)
+  assert.equal(accepted.status, 'accepted')
+  assert.notEqual(accepted.status, 'completed')
+  assert.equal(accepted.acceptance.executionAttemptId, implAttempt.id)
+  assert.equal(accepted.acceptance.reviewRound, 1)
+  assert.ok(accepted.acceptance.reviewId, '验收绑定独立审查结论')
+  assert.equal(accepted.integration, null, '验收不构成集成许可')
   // 票 11 通知：审查通过属于交付类关键事件，且不逐条刷屏（同任务同类型合并）。
   const notifications = await h.service.listNotifications({ taskId: task.id })
   assert.ok(

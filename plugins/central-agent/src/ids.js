@@ -17,6 +17,7 @@ export function createIdFactory() {
     question: () => `question-${token()}`,
     history: () => `history-${token()}`,
     approval: () => `approval-${token()}`,
+    acceptance: () => `acceptance-${token()}`,
     notification: () => `notification-${token()}`,
     // 票 23：知识维护请求记录（与任务/尝试身份分开）。
     knowledgeMaintenance: () => `maintenance-${token()}`,

@@ -37,6 +37,7 @@ export function createFakeIds(start = 0) {
     history: () => next('history'),
     question: () => next('question'),
     approval: () => next('approval'),
+    acceptance: () => next('acceptance'),
     notification: () => next('notification'),
     knowledgeMaintenance: () => next('maintenance'),
     _counts: counts,
@@ -264,6 +265,7 @@ export function createHarness(
     git = null,
     worktreeRoot = null,
     userActionResolver = null,
+    verification = null,
     knowledge = null,
     knowledgeWriter = null,
     knowledgeMaintenanceChecker = null,
@@ -287,6 +289,7 @@ export function createHarness(
     worktreeRoot: worktreeRootDir,
     userActionResolver: userActionResolver ?? createUserActionResolver(),
     implementationSandboxMode: 'workspace-write',
+    integrationVerification: verification,
     knowledge,
     knowledgeWriter,
     knowledgeMaintenanceChecker,
@@ -296,6 +299,7 @@ export function createHarness(
     workspace,
     dir,
     worktreeRoot: worktreeRootDir,
+    verification: deps.integrationVerification,
     ...deps,
     service,
     makeService({
@@ -398,6 +402,7 @@ export async function driveToImplemented(h, { actionId = 'impl-action-1', planVe
 }
 
 /**
+/**
  * 把任务推进到 `implementing`：分析 → 审查 → 批准 → 开始修改（worktree + 实施会话）。
  * 返回任务视图（含 worktree / implementation）。用于停止测试核查“已产生的影响”。
  */
@@ -419,6 +424,47 @@ export async function driveToImplementationStarted(
   })
   if (started.outcome !== 'implementation_started') throw new Error(`实施未开始：${started.outcome}`)
   return started.task
+}
+
+/**
+ * 把代码任务推进到 `reviewed`：实施回合结束 → 独立只读实施审查通过。
+ * 返回 { h, task, implAttempt, implSession, reviewAttempt }。
+ */
+export async function driveToCodeReviewed(
+  h,
+  {
+    actionId = 'impl-action-1',
+    planVersion = 'plan-1',
+    scopeSummary = '只调整 src/index.js 的入口装配',
+    verdict = 'passed',
+  } = {},
+) {
+  const flow = await driveToImplemented(h, { actionId, planVersion, scopeSummary })
+  await h.service.onSessionTurnEnd(flow.implSession, {
+    requestId: flow.implAttempt.requestId,
+    reason: { kind: 'completed' },
+    finalText: implementationReportText(),
+  })
+  const pending = await h.service.getTask(flow.task.id)
+  const reviewAttempt = pending.attempts.filter((attempt) => attempt.kind === 'review' && attempt.phase === 'implementation').at(-1)
+  if (!reviewAttempt) throw new Error('实施审查尝试未派发')
+  await h.service.onSessionTurnEnd(reviewAttempt.sessionId, {
+    requestId: reviewAttempt.requestId,
+    reason: { kind: 'completed' },
+    finalText: reviewVerdictText({ verdict }),
+  })
+  const task = await h.service.getTask(flow.task.id)
+  return { ...flow, task, reviewAttempt }
+}
+
+/**
+ * 把代码任务推进到 `accepted`（票 15）：审查通过 → 用户验收。
+ * 集成批准仍需要单独动作与独立的用户动作来源。
+ */
+export async function driveToAccepted(h, options = {}) {
+  const flow = await driveToCodeReviewed(h, options)
+  const task = await h.service.acceptResult(flow.task.id, { by: 'user-test', note: '验收通过' })
+  return { ...flow, task }
 }
 
 /**
