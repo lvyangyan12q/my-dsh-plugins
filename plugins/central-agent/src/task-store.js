@@ -1,0 +1,119 @@
+/**
+ * 版本化 JSON 任务存储：单文件 `state.json`，原子替换（tmp + rename），
+ * 写入串行化。数据目录由调用方注入（profile 数据目录或测试临时目录）。
+ *
+ * 逻辑表：tasks / attempts / messages / reports / reviews。只保存中枢事实
+ * （摘要、引用、状态），执行会话完整转录不进入本存储。
+ */
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { HubError } from './errors.js'
+
+export const STORE_VERSION = 1
+
+const clone = (value) => structuredClone(value)
+
+export function createEmptyState() {
+  return { version: STORE_VERSION, tasks: {}, attempts: {}, messages: {}, reports: {}, reviews: {} }
+}
+
+/**
+ * @param {{ dir: string }} options
+ */
+export function createTaskStore({ dir } = {}) {
+  if (typeof dir !== 'string' || dir.trim() === '') {
+    throw new HubError('store/no-dir', '任务存储需要数据目录', { status: 500 })
+  }
+  const root = dir.trim()
+  const file = join(root, 'state.json')
+  let data = null
+  let loading = null
+  let writeChain = Promise.resolve()
+
+  async function load() {
+    let text
+    try {
+      text = await readFile(file, 'utf8')
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        data = createEmptyState()
+        return
+      }
+      throw new HubError('store/read-failed', `读取任务存储失败：${error?.message ?? error}`, { status: 500 })
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      throw new HubError('store/corrupt', `任务存储不是合法 JSON：${file}`, { status: 500 })
+    }
+    if (parsed?.version !== STORE_VERSION) {
+      throw new HubError('store/bad-version', `任务存储版本不支持：${String(parsed?.version)}`, {
+        status: 500,
+        details: { expected: STORE_VERSION },
+      })
+    }
+    if (!parsed.tasks || typeof parsed.tasks !== 'object') {
+      throw new HubError('store/corrupt', `任务存储缺少 tasks 对象：${file}`, { status: 500 })
+    }
+    for (const table of ['attempts', 'messages', 'reports', 'reviews']) {
+      if (!parsed[table] || typeof parsed[table] !== 'object') parsed[table] = {}
+    }
+    data = parsed
+  }
+
+  function ready() {
+    loading ??= load()
+    return loading
+  }
+
+  async function persistNow() {
+    await mkdir(root, { recursive: true })
+    const body = JSON.stringify(data, null, 2)
+    const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`
+    try {
+      await writeFile(tmp, body, 'utf8')
+      await rename(tmp, file)
+    } finally {
+      await rm(tmp, { force: true }).catch(() => {})
+    }
+  }
+
+  /** 读取完整状态快照（深拷贝，调用方不能借此绕过写入串行化）。 */
+  async function read() {
+    await ready()
+    return clone(data)
+  }
+
+  /**
+   * 串行化的读-改-写：mutator 在状态草稿上同步修改，成功后才原子落盘。
+   * mutator 抛错时状态不变。
+   * @template T
+   * @param {(draft: object) => T} mutator
+   * @returns {Promise<T>}
+   */
+  function mutate(mutator) {
+    const run = writeChain.then(async () => {
+      await ready()
+      const draft = clone(data)
+      const result = mutator(draft)
+      data = draft
+      await persistNow()
+      return result
+    })
+    // 一次失败不能让后续写入永久失败。
+    writeChain = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
+
+  async function flush() {
+    await ready()
+    await writeChain
+  }
+
+  return { dir: root, file, read, mutate, flush }
+}

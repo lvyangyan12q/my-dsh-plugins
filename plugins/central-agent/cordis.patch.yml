@@ -1,0 +1,3 @@
+- insert:
+    - id: central-agent
+      name: dsh-central-agent

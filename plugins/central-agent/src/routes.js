@@ -1,0 +1,148 @@
+/**
+ * HTTP 薄适配层：把 `/api/central-agent/*` 的 Request 映射到中枢服务。
+ * 鉴权、Cookie 与 Origin 由宿主连接层负责；这里只做 JSON 形状与错误码映射。
+ *
+ * 路由注册契约是宿主注入的 `connection.fetch.register({ path, methods, fetch })`，
+ * 测试用 fake registry 直接调用 spec.fetch(Request)。
+ */
+import { BadRequestError, HubError, NotFoundError } from './errors.js'
+
+export const ROUTES = [
+  { name: 'submit', method: 'POST', path: '/api/central-agent/tasks' },
+  { name: 'tasks', method: 'GET', path: '/api/central-agent/tasks' },
+  { name: 'task', method: 'GET', path: '/api/central-agent/task' },
+  { name: 'accept', method: 'POST', path: '/api/central-agent/accept' },
+]
+
+const POST_ROUTES = new Set(['submit', 'accept'])
+const DEFAULT_UNAVAILABLE = '中枢服务未配置（缺少任务存储或会话网关）'
+
+const json = (status, body) => Response.json(body, { status })
+
+function serviceUnavailable(unavailableReason) {
+  const reason =
+    typeof unavailableReason === 'string' && unavailableReason.trim() !== ''
+      ? unavailableReason.trim()
+      : DEFAULT_UNAVAILABLE
+  return json(503, { code: 'hub-unavailable', message: reason })
+}
+
+function isJsonRequest(request) {
+  return (request.headers.get('content-type') ?? '').toLowerCase().includes('application/json')
+}
+
+async function readJson(request) {
+  let body
+  try {
+    body = await request.json()
+  } catch {
+    throw new BadRequestError('bad-json', '请求体不是合法 JSON')
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new BadRequestError('bad-request', '请求体必须是 JSON 对象')
+  }
+  return body
+}
+
+function requireTaskId(body) {
+  if (typeof body.taskId !== 'string' || body.taskId.trim() === '') {
+    throw new BadRequestError('task-id-required', '缺少 taskId', { details: { field: 'taskId' } })
+  }
+  return body.taskId.trim()
+}
+
+function toResponse(error) {
+  if (error instanceof HubError) {
+    const body = { code: error.code, message: error.message }
+    if (error.details !== undefined) body.details = error.details
+    return json(error.status, body)
+  }
+  return json(500, { code: 'internal-error', message: String(error?.message ?? error) })
+}
+
+/**
+ * 处理单个路由请求。
+ * @param {string} name
+ * @param {import('./hub-service.js').CentralAgentService | null} service
+ * @param {Request} request
+ * @param {string | null} [unavailableReason]
+ */
+export async function handleRoute(name, service, request, unavailableReason = null) {
+  if (!service) return serviceUnavailable(unavailableReason)
+  try {
+    if (POST_ROUTES.has(name)) {
+      if (!isJsonRequest(request)) {
+        return json(415, { code: 'unsupported-media-type', message: '只接受 application/json' })
+      }
+      const body = await readJson(request)
+      switch (name) {
+        case 'submit': {
+          const result = await service.submit({
+            workspace: body.workspace,
+            workspaces: body.workspaces,
+            description: body.description,
+            title: body.title,
+            taskId: body.taskId,
+            intent: body.intent,
+          })
+          return json(200, result)
+        }
+        case 'accept': {
+          const task = await service.acceptResult(requireTaskId(body), { by: body.by, note: body.note })
+          return json(200, { task })
+        }
+        default:
+          return json(404, { code: 'unknown-route' })
+      }
+    }
+
+    const params = new URL(request.url).searchParams
+    switch (name) {
+      case 'tasks':
+        return json(200, { tasks: await service.listTasks() })
+      case 'task': {
+        const taskId = params.get('taskId')
+        if (typeof taskId !== 'string' || taskId.trim() === '') {
+          throw new BadRequestError('task-id-required', '缺少 taskId 查询参数', { details: { field: 'taskId' } })
+        }
+        const task = await service.getTask(taskId.trim())
+        if (!task) throw new NotFoundError('task-not-found', `未知任务：${taskId.trim()}`)
+        return json(200, { task })
+      }
+      default:
+        return json(404, { code: 'unknown-route' })
+    }
+  } catch (error) {
+    return toResponse(error)
+  }
+}
+
+/**
+ * 注册全部路由并返回注销函数。service 可以是实例或无参解析函数
+ * （真实宿主适配在插件加载后才就绪；未就绪时返回 503 而不是 404）。
+ * @param {{ register: (spec: object) => (() => void) | void }} registry 宿主的 connection.fetch
+ * @param {object | null | (() => object | null)} service
+ * @param {string | null | (() => string | null)} [unavailableReason]
+ */
+export function registerRoutes(registry, service, unavailableReason = null) {
+  if (!registry || typeof registry.register !== 'function') {
+    throw new Error('registerRoutes 需要支持 register(spec) 的 connection.fetch 注册表')
+  }
+  const resolveService = typeof service === 'function' ? service : () => service
+  const resolveReason = typeof unavailableReason === 'function' ? unavailableReason : () => unavailableReason
+  const disposers = ROUTES.map(({ name, method, path }) => {
+    const spec = {
+      path,
+      methods: [method],
+      fetch: (request) => handleRoute(name, resolveService(), request, resolveReason()),
+    }
+    if (method === 'POST') spec.requestBody = 'buffered'
+    const dispose = registry.register(spec)
+    return typeof dispose === 'function' ? dispose : null
+  })
+  return () => {
+    for (const dispose of disposers) {
+      if (dispose) dispose()
+    }
+  }
+}

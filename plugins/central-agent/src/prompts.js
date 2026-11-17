@@ -1,0 +1,75 @@
+/**
+ * 提示词只负责说明任务与输出格式；权限边界由 sandbox 模式与协调层拒绝保证。
+ * 提示词里不传完整转录：中枢只把任务描述、摘要与结构化证据引用交给会话。
+ */
+const JSON_FENCE = '```json'
+
+function evidenceSection(evidence) {
+  return JSON.stringify(Array.isArray(evidence) ? evidence : [], null, 2)
+}
+
+export function buildAnalysisPrompt({ description, workspace }) {
+  return [
+    '你是中枢任务（Central Agent）的独立执行会话，本任务处于只读分析阶段。',
+    `工作区：${workspace}`,
+    '',
+    '任务需求：',
+    description,
+    '',
+    '边界：',
+    '- 只读分析。禁止创建、修改、删除任何文件，禁止 git 提交/分支/合并等写操作。',
+    '- 只报告能被工作区内实际文件位置支撑的结论。',
+    '- 不输出完整命令日志或长段转录；中枢只接收摘要与证据引用。',
+    '',
+    '完成后输出且仅输出一个 JSON 代码块（可以附一句说明），结构：',
+    JSON_FENCE,
+    JSON.stringify(
+      {
+        kind: 'analysis',
+        summary: '不超过 200 字的结论摘要',
+        findings: ['关键发现，每条一句话'],
+        evidence: [
+          { path: '相对工作区的文件路径', lineStart: 1, lineEnd: 10, quote: '支撑该结论的短引用（可选）' },
+        ],
+      },
+      null,
+      2,
+    ),
+    '```',
+  ].join('\n')
+}
+
+export function buildReviewPrompt({ description, workspace, report }) {
+  return [
+    '你是中枢任务的独立只读审查会话，独立于执行会话。',
+    `工作区：${workspace}`,
+    '',
+    '被审查任务需求：',
+    description,
+    '',
+    '执行会话提交的分析报告摘要：',
+    report?.summary ?? '',
+    '',
+    '报告引用证据：',
+    evidenceSection(report?.evidence),
+    '',
+    '边界：',
+    '- 只读审查。禁止修改实现代码或任何文件，禁止外部副作用。',
+    '- 逐条核对证据是否能在工作区中定位，以及结论是否被证据支持。',
+    '- 若证据缺失、越界或结论无支撑，判定 blocked 并列出阻断项。',
+    '',
+    '完成后输出且仅输出一个 JSON 代码块，结构：',
+    JSON_FENCE,
+    JSON.stringify(
+      {
+        kind: 'review',
+        verdict: 'passed 或 blocked',
+        summary: '不超过 200 字的审查结论',
+        blocking: [{ issue: '阻断问题', evidence: ['相关证据路径'] }],
+      },
+      null,
+      2,
+    ),
+    '```',
+  ].join('\n')
+}
