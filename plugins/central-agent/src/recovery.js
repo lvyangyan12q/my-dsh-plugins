@@ -10,8 +10,9 @@
  * - 单任务详情由既有查询接口（`getTask` / `GET /api/central-agent/task`）按需展开；
  * - 记录缺失/不一致时写进 `gaps` 如实报告，不用模型推测补齐，也不静默丢弃。
  *
- * 崩溃后的对账与副作用核查属票 18，未实现；停止（票 13）已实现并在 `capabilities`
- * 如实标注。恢复包用 `capabilities` 如实标注，不伪造“已核查”。
+ * 崩溃后的执行/集成对账（票 18）已实现并在下方 `reconciliation` 段如实给出最近一次对账的
+ * 需人工项与隔离项；停止（票 13）已实现并在 `capabilities` 如实标注。恢复包用 `capabilities`
+ * 如实标注，不伪造“已核查”。
  */
 import { listNotifications as listNotificationRecords } from './notifications.js'
 import { subtaskExecutionPhase } from './cross-workspace-execution.js'
@@ -171,6 +172,8 @@ function taskIndexView(state, task, gaps) {
   const worktree = task.worktree ? { path: task.worktree.path ?? null, branch: task.worktree.branch ?? null } : null
   // 票 20：跨工作区总任务的逐子任务执行/审查/联调/集成事实（只给阶段与引用）。
   const crossWorkspace = crossWorkspaceIndexView(state, task)
+  // 票 18：最近一次执行对账对本任务的判定（结论/代码；依据留在对账报告里）。
+  const reconciliation = taskReconciliationIndex(state.reconciliation?.latest ?? null, task.id)
   const stop = task.stop
     ? {
         status: task.stop.status ?? null,
@@ -199,6 +202,7 @@ function taskIndexView(state, task, gaps) {
     // 票 16：环境清理状态（已完成任务仍保留该字段，便于查询）。
     cleanup: cleanupIndexView(state, task),
     stop,
+    reconciliation,
     latestResult: latestResultView(state, task),
     attentionCode: task.attention?.code ?? null,
     updatedAt: task.updatedAt ?? null,
@@ -518,6 +522,66 @@ function crossWorkspaceIndexView(state, task) {
 }
 
 /**
+ * 最近一次执行/集成对账对本任务的判定索引（票 18）：只给代码/处置与是否需人工，
+ * 完整依据与证据留在 `state.reconciliation.latest`（对账报告）。
+ * @param {object | null} latest
+ * @param {string} taskId
+ */
+function taskReconciliationIndex(latest, taskId) {
+  if (!latest || !Array.isArray(latest.entries)) return null
+  const entries = latest.entries.filter((entry) => entry.taskId === taskId)
+  if (entries.length === 0) return null
+  return {
+    lastRunId: latest.id ?? null,
+    lastRunAt: latest.finishedAt ?? null,
+    dispositions: [...new Set(entries.map((entry) => entry.disposition).filter(Boolean))],
+    codes: entries.map((entry) => entry.code ?? null).filter(Boolean),
+    needsAttention: entries.some((entry) => entry.disposition === 'needs_attention'),
+  }
+}
+
+/**
+ * 恢复包里的执行对账摘要（票 18）：最近一次对账的结论计数、需人工项、被隔离的旧尝试与
+ * 只读核查端口可用性。不复制证据正文（完整依据在对账报告里）。
+ * @param {object} state
+ * @param {object[]} tasks 恢复包可见任务
+ */
+function reconciliationView(state, tasks) {
+  const latest = state.reconciliation?.latest ?? null
+  if (!latest || typeof latest !== 'object') {
+    return {
+      lastRunId: null,
+      lastRunAt: null,
+      source: null,
+      counts: null,
+      ports: null,
+      needsAttention: [],
+      isolated: [],
+    }
+  }
+  const taskIds = new Set(tasks.map((task) => task.id))
+  const entries = Array.isArray(latest.entries) ? latest.entries : []
+  const visible = entries.filter((entry) => taskIds.has(entry.taskId))
+  const pick = (entry) => ({
+    taskId: entry.taskId,
+    attemptId: entry.attemptId ?? null,
+    kind: entry.kind ?? null,
+    code: entry.code ?? null,
+    detail: truncate(entry.detail, MAX_MESSAGE),
+    at: entry.at ?? null,
+  })
+  return {
+    lastRunId: latest.id ?? null,
+    lastRunAt: latest.finishedAt ?? null,
+    source: latest.source ?? null,
+    counts: latest.counts ? { ...latest.counts } : null,
+    ports: latest.ports ? { ...latest.ports } : null,
+    needsAttention: visible.filter((entry) => entry.disposition === 'needs_attention').map(pick),
+    isolated: visible.filter((entry) => entry.disposition === 'isolated').map(pick),
+  }
+}
+
+/**
  * 任务环境清理索引（票 16）：状态、范围、时间、逐单元计数、保留原因与证据引用。
  * 已完成任务也会出现在恢复包顶层 `cleanups` 里，便于换会话后确认环境是否已清理、
  * 哪些环境因条件不满足被保留。只读事实，不含路径之外的执行日志。
@@ -619,6 +683,8 @@ export function buildRecoveryPackage(state, options = {}) {
 
   const recentFailures = collectRecentFailures(state, tasks, maxRecentFailures)
   const recentStops = collectRecentStops(tasks)
+  // 票 18：执行/集成中断对账摘要（需人工项与旧尝试隔离项）。
+  const reconciliation = reconciliationView(state, tasks)
   // 票 16：环境清理状态（含已完成任务）。按最近清理时间倒序，保留原因与证据引用可查。
   const cleanups = tasks
     .map((task) => cleanupIndexView(state, task))
@@ -632,11 +698,12 @@ export function buildRecoveryPackage(state, options = {}) {
     generatedAt: now,
     capabilities: {
       // 票 13 已实现停止请求、核实与恢复；票 16 已实现满足条件后的环境安全清理；
-      // 票 20 已实现跨工作区实施/联调/验收/串行集成；崩溃对账与知识上下文仍未实现。
+      // 票 18 已实现执行/集成中断对账；票 20 已实现跨工作区实施/联调/验收/串行集成；
+      // 知识上下文仍未实现。
       stop: true,
       crossWorkspaceExecution: true,
       cleanup: true,
-      crashReconciliation: false,
+      crashReconciliation: true,
       knowledgeContext: false,
     },
     activeTaskCount: activeTasks.length,
@@ -649,6 +716,8 @@ export function buildRecoveryPackage(state, options = {}) {
     recentStops,
     cleanups: visibleCleanups,
     notifications,
+    // 票 18：最近一次执行对账的结论摘要（不要与 recentFailures / notifications 混为一谈）。
+    reconciliation,
     gaps,
     summary: {
       activeTasks: activeTasks.length,
@@ -661,6 +730,8 @@ export function buildRecoveryPackage(state, options = {}) {
       pendingNotifications: notifications.length,
       pendingNotificationsTotal: allPendingNotifications.length,
       omittedNotifications: allPendingNotifications.length - notifications.length,
+      reconciliationNeedsAttention: reconciliation.needsAttention.length,
+      reconciliationIsolated: reconciliation.isolated.length,
       gaps: gaps.length,
     },
   }

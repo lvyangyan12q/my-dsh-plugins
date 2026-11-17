@@ -932,7 +932,7 @@ function buildEffects(state, task) {
     externalEffects: {
       known: [],
       unverified: true,
-      reason: '中枢不追踪执行会话内部的文件改动与外部副作用；实施中断后的副作用核查属票 18，停止不回滚',
+      reason: '中枢不追踪执行会话内部的全部文件改动与外部副作用；中断后的只读核查见票 18 对账，停止本身不回滚',
     },
     notes: '停止不回滚任何已产生的改动；请用户自行决定是否处理 worktree 与外部影响',
   }

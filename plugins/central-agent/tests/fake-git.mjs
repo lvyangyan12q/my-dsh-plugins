@@ -49,6 +49,9 @@ export function createFakeGit({
     mergeResults: null,
     merge: null,
     mergeThrows: null,
+    // 票 18：只读合并核查。null / 对象 / 函数三种形态；默认「无法确认」，避免测试误判为已合并。
+    inspectMerge: null,
+    inspectMergeThrows: null,
     // 票 16：清理前置事实。默认 worktree 存在、干净、分支已合入且目标分支存在。
     inspectWorktreeResult: {
       source: 'git-worktree',
@@ -115,6 +118,26 @@ export function createFakeGit({
       if (Array.isArray(queue)) return clone(queue.length > 0 ? queue.shift() : behavior.mergeResult)
       return clone(behavior.mergeResult)
     },
+    /**
+     * 票 18 的只读合并核查：不写仓库，只返回目标分支实际状态。
+     * 默认返回「无法确认」（merged:null），测试用 behavior.inspectMerge 脚本化。
+     */
+    async inspectMerge(request) {
+      calls.push({ op: 'inspectMerge', ...clone(request) })
+      if (behavior.inspectMergeThrows) throw behavior.inspectMergeThrows
+      if (typeof behavior.inspectMerge === 'function') return behavior.inspectMerge(request, calls.length - 1)
+      if (behavior.inspectMerge) return clone(behavior.inspectMerge)
+      return {
+        supported: true,
+        merged: null,
+        currentBranch: request.targetBranch ?? null,
+        targetHead: null,
+        previousTargetHead: request.targetCommit ?? null,
+        mergeCommit: null,
+        basis: { source: 'fake-git', reason: 'not-scripted' },
+      }
+    },
+
     /**
      * 票 16 清理端口：读取 worktree 清理前置事实（是否存在/脏/已合并）。
      * 默认返回干净且已合并；测试可用 behavior.inspectWorktreeResults / inspectWorktreeThrows 脚本化。

@@ -14,9 +14,8 @@
  * → 按目标串行合并 → 合并后重新验证 → 完成」、「跨工作区分析 → 统一方案 → 统一批准 → 逐子任务
  * 独立 worktree 实施/审查 → 联调证据 → 验收 → 串行集成」、「明确维护请求后的受控知识维护
  * （政策前置、范围受限、并发检测、一致性校验与回滚）」、「派发知识使用记录 → 后续任务复用验证 →
- * 效果标注（票 24）」与「集成验证成功且安全条件全部满足后清理任务 worktree 与已合并本地任务
- * 分支」十四个切片。
- * 崩溃对账（18）属后续票据，未实现。
+ * 效果标注（票 24）」、「实施/集成中断后的只读对账、按证据续接、旧执行尝试隔离（重启时自动跑一次）」
+ * 与「集成验证成功且安全条件全部满足后清理任务 worktree 与已合并本地任务分支」十五个切片。
  */
 import { join } from 'node:path'
 import { createTaskStore } from './task-store.js'
@@ -98,6 +97,13 @@ export {
   retrospectiveView,
 } from './retrospective-draft.js'
 export { buildRecoveryPackage, RECOVERY_VERSION } from './recovery.js'
+export {
+  createExecutionReconciler,
+  EXECUTION_RECONCILIATION_VERSION,
+  RECONCILIATION_DISPOSITIONS,
+  OPEN_ATTEMPT_STATUSES,
+  taskReconciliationView,
+} from './execution-reconciliation.js'
 export { StopCoordinator } from './stop-service.js'
 export {
   STOP_STATUSES,
@@ -210,7 +216,12 @@ export function createService(config = {}) {
     retrospective: deps.retrospective ?? config.retrospective ?? null,
   })
   // 票 17：启动后异步执行一次投递恢复；失败不阻塞插件加载，也不影响对外可用。
-  void service.recoverDeliveries().catch(() => {})
+  // 票 18：投递恢复完成后做一次执行/集成中断对账（先核查再续接，不重放）。
+  void service
+    .recoverDeliveries()
+    .catch(() => {})
+    .then(() => service.reconcileExecution({ source: 'startup' }))
+    .catch(() => {})
   // 票 22：启动后异步补派已登记未派发的复盘（单并发；失败只记录在复盘自身）。
   void service.runRetrospectives().catch(() => {})
   return service
@@ -281,7 +292,12 @@ export function createHostService(host, config = {}) {
     })
     // 票 17：用真实 Host 服务组装后先做一次投递恢复（与创建会话等动作不并发冲突：
     // 恢复完成前不会自动开启新的派发，新派发由调用方显式触发）。
-    void service.recoverDeliveries().catch(() => {})
+    // 票 18：投递恢复后做一次执行/集成中断对账（只读核查 + 按证据续接，不重放副作用）。
+    void service
+      .recoverDeliveries()
+      .catch(() => {})
+      .then(() => service.reconcileExecution({ source: 'startup' }))
+      .catch(() => {})
     // 票 22：启动后异步补派已登记未派发的复盘。
     void service.runRetrospectives().catch(() => {})
     return { gateway, service, dataDir }

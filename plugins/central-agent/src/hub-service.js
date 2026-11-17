@@ -4,7 +4,8 @@
  * + 票 19 跨工作区分析/统一方案 + 票 22 独立复盘草稿与用户确认
  * + 票 20 按统一批准执行跨工作区实施/审查/联调/验收/串行集成
  * + 票 24 知识使用记录、后续任务复用验证与效果标注
- * + 票 16 集成验证成功且安全条件满足后的任务环境清理）。
+ * + 票 16 集成验证成功且安全条件满足后的任务环境清理
+ * + 票 18 实施/集成中断后的只读对账、按证据续接与旧报告隔离）。
  *
  * 对外提供应用边界：`submit()` 接收「工作区 + 任务描述」，`getTask()/listTasks()`
  * 提供任务视图，`onSessionTurnEnd()/onSessionEvent()` 接收执行/审查/复盘会话的回合结束与
@@ -23,9 +24,9 @@
  * 知识背景包在 context-pack.js（派发前按索引构建，票 21）；
  * 知识使用事实在 knowledge-usage.js、复用验证与效果汇总在 reuse-verification.js、
  * 效果标注校验在 knowledge-effect.js（票 24）；
- * 投递恢复（票 17）在 delivery-recovery.js，待投递正文的持久化在 delivery-outbox.js。
- * 本类只做应用边界与视图组装。任务环境安全清理（票 16）在 cleanup-service.js；
- * 崩溃对账与副作用核查（票 18）属后续票据。
+ * 投递恢复（票 17）在 delivery-recovery.js，待投递正文的持久化在 delivery-outbox.js；
+ * 执行/集成中断对账（票 18）在 execution-reconciliation.js（只读核查 + 按证据续接）。
+ * 本类只做应用边界与视图组装。任务环境安全清理（票 16）在 cleanup-service.js。
  */
 import { join } from 'node:path'
 import { systemClock } from './clock.js'
@@ -62,7 +63,7 @@ import { KnowledgeMaintenanceCoordinator } from './knowledge-maintenance.js'
 import { IntegrationCoordinator } from './integration-service.js'
 import { CleanupCoordinator } from './cleanup-service.js'
 import { cleanupView } from './cleanup-checks.js'
-import { createSerialQueue } from './integration-queue.js'
+import { createSerialQueue, integrationTargetKey } from './integration-queue.js'
 import {
   CrossWorkspaceExecutionCoordinator,
   crossWorkspaceExecutionView,
@@ -70,6 +71,7 @@ import {
 import { acceptanceView } from './acceptance.js'
 import { createDeliveryOutbox } from './delivery-outbox.js'
 import { createDeliveryRecovery } from './delivery-recovery.js'
+import { createExecutionReconciler, taskReconciliationView } from './execution-reconciliation.js'
 import { buildRecoveryPackage } from './recovery.js'
 import { StopCoordinator } from './stop-service.js'
 import {
@@ -193,6 +195,8 @@ export class CentralAgentService {
     knowledgeWriter = null,
     knowledgeMaintenanceChecker = null,
     knowledgeMaintenanceService = null,
+    // 票 18：执行/集成中断后的对账（可注入替代实现；缺省用真实只读核查端口）。
+    executionReconciliation = null,
   } = {}) {
     if (!store) throw new Error('CentralAgentService 需要任务存储（store）')
     if (!gateway) throw new Error('CentralAgentService 需要会话网关（gateway）')
@@ -356,6 +360,34 @@ export class CentralAgentService {
       ids: this.ids,
       notify: (state, input) => this.#notify(state, input),
     })
+    // 执行/集成中断对账（票 18）：只读核查会话/回合/worktree/提交/合并/后台收敛，
+    // 按证据续接；绝不重放合并、提交、提示或重建会话。
+    const isIntegrationPending = ({ integration } = {}) => {
+      if (!serialQueue || typeof serialQueue.pending !== 'function') return false
+      const targetBranch = integration?.target?.branch ?? null
+      if (!nonEmptyString(targetBranch)) return false
+      const repoPaths =
+        integration?.scope === 'cross-workspace'
+          ? (integration?.sources ?? []).map((source) => source.repoPath ?? null)
+          : [integration?.target?.repoPath ?? null]
+      return repoPaths.some(
+        (repoPath) =>
+          serialQueue.pending(integrationTargetKey({ repoPath, branch: targetBranch })) > 0,
+      )
+    }
+    this.reconciliation =
+      executionReconciliation ??
+      createExecutionReconciler({
+        store: this.store,
+        gateway: this.gateway,
+        clock: this.clock,
+        ids: this.ids,
+        git,
+        resumeTurn: (attempt, payload) => this.onSessionTurnEnd(attempt?.sessionId, payload),
+        resumeIntegration: (request) => this.integration.resumeFromMergedEvidence(request),
+        isIntegrationPending,
+        notify: (draft, event) => this.#notify(draft, event),
+      })
     // 受控知识维护（票 23）：只有显式 requestKnowledgeMaintenance 会调用写入端口。
     this.knowledgeMaintenance =
       knowledgeMaintenanceService ??
@@ -718,6 +750,23 @@ export class CentralAgentService {
   /** 最近一次投递恢复报告；从未恢复过返回 null。 */
   async getRecoveryReport() {
     return this.recovery.getReport()
+  }
+
+  /**
+   * 执行/集成中断后的对账（票 18）。重启后自动跑一次（`source:'startup'`），也可显式调用。
+   * 报告持久化为 `state.reconciliation.latest`；同一实例并发调用合并为一次。
+   * @param {{ source?: 'startup' | 'manual' }} [options]
+   */
+  async reconcileExecution(options = {}) {
+    return this.reconciliation.reconcile(options)
+  }
+
+  /**
+   * 最近一次执行对账报告；从未对账过返回 null。
+   * 报告含：处理了哪些尝试/集成、结论与只读依据、哪些需要人工决定、缺口。
+   */
+  async getExecutionReconciliationReport() {
+    return this.reconciliation.getReport()
   }
 
   /**
@@ -1845,6 +1894,8 @@ export class CentralAgentService {
       pendingQuestions: followups.pendingQuestions,
       // 票 17：最近一次恢复对未完成消息的判定（等待/需人工/已重投/已按证据推进）。
       deliveryRecovery: deliveryRecoveryView(followups.messages, state.recovery?.latest ?? null),
+      // 票 18：最近一次执行/集成对账对本任务的判定（结论与代码；完整依据在报告里）。
+      executionReconciliation: taskReconciliationView(state.reconciliation?.latest ?? null, taskId),
       history: taskHistoryView(state, taskId),
     }
   }
@@ -1916,6 +1967,10 @@ export class CentralAgentService {
             const outcome = state.messages?.[id]?.recovery?.outcome
             return outcome === 'needs_attention' || outcome === 'waiting'
           }).length
+        : 0,
+      // 票 18：执行对账对本任务判定为需人工的结论数量（侧栏提示用，不含依据正文）。
+      executionReconciliationAttentionCount: state
+        ? taskReconciliationView(state.reconciliation?.latest ?? null, task.id).needsAttention.length
         : 0,
       updatedAt: task.updatedAt,
       createdAt: task.createdAt,
@@ -2251,3 +2306,6 @@ function handoffView(handoff) {
     planVersion: handoff.planVersion ?? null,
   }
 }
+
+
+

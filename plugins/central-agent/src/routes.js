@@ -28,6 +28,10 @@ export const ROUTES = [
   // 注意与票 11 的换会话恢复包（`/recovery`）区分：这里是消息投递对账。
   { name: 'delivery-recovery', method: 'GET', path: '/api/central-agent/delivery-recovery' },
   { name: 'delivery-recover', method: 'POST', path: '/api/central-agent/delivery-recover' },
+  // 票 18：执行/集成中断对账报告与显式对账（重启后由插件自动跑一次）。
+  // 注意与票 11 恢复包、票 17 投递恢复区分：这里是执行/集成侧的副作用核查与旧报告隔离。
+  { name: 'execution-reconciliation', method: 'GET', path: '/api/central-agent/execution-reconciliation' },
+  { name: 'execution-reconcile', method: 'POST', path: '/api/central-agent/execution-reconcile' },
   // 票 22：独立复盘（草稿查询、用户确认、后台运行器手动触发）。
   { name: 'retrospective', method: 'GET', path: '/api/central-agent/retrospective' },
   { name: 'retrospective-confirm', method: 'POST', path: '/api/central-agent/retrospective-confirm' },
@@ -51,6 +55,7 @@ const POST_ROUTES = new Set([
   'integrate',
   'cleanup',
   'delivery-recover',
+  'execution-reconcile',
   'retrospective-confirm',
   'retrospective-run',
   'knowledge-maintenance',
@@ -61,7 +66,7 @@ const POST_ROUTES = new Set([
   'resume',
 ])
 // 无需参数的动作端点：允许空 body。
-const OPTIONAL_BODY_ROUTES = new Set(['delivery-recover', 'retrospective-run'])
+const OPTIONAL_BODY_ROUTES = new Set(['delivery-recover', 'execution-reconcile', 'retrospective-run'])
 const DEFAULT_UNAVAILABLE = '中枢服务未配置（缺少任务存储或会话网关）'
 
 const json = (status, body) => Response.json(body, { status })
@@ -206,6 +211,11 @@ export async function handleRoute(name, service, request, unavailableReason = nu
         case 'delivery-recover': {
           return json(200, { report: await service.recoverDeliveries() })
         }
+        case 'execution-reconcile': {
+          // 默认按显式对账处理（跳过可能仍在派发的 dispatching 尝试）；
+          // 宿主/运维可显式传 source='startup' 表示这是重启后的首次对账。
+          return json(200, { report: await service.reconcileExecution({ source: body.source }) })
+        }
         case 'cleanup': {
           const result = await service.cleanEnvironment(requireTaskId(body), {
             preservedRefs: body.preservedRefs,
@@ -284,6 +294,8 @@ export async function handleRoute(name, service, request, unavailableReason = nu
       }
       case 'delivery-recovery':
         return json(200, { report: await service.getRecoveryReport() })
+      case 'execution-reconciliation':
+        return json(200, { report: await service.getExecutionReconciliationReport() })
       case 'retrospective': {
         const taskId = params.get('taskId')
         if (typeof taskId !== 'string' || taskId.trim() === '') {

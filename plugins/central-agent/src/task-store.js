@@ -3,8 +3,8 @@
  * 写入串行化。数据目录由调用方注入（profile 数据目录或测试临时目录）。
  *
  * 逻辑表：tasks / attempts / messages / reports / reviews / questions / history /
- * approvals / notifications / retrospectives / knowledgeMaintenance。只保存中枢事实（摘要、引用、状态），
- * 执行会话完整转录不进入本存储。
+ * approvals / notifications / retrospectives / knowledgeMaintenance / recovery / reconciliation。
+ * 只保存中枢事实（摘要、引用、状态），执行会话完整转录不进入本存储。
  * 新增表对旧 state.json 向后兼容：缺表按空表加载，`STORE_VERSION` 不变。
  */
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
@@ -30,6 +30,8 @@ export function createEmptyState() {
     approvals: {},
     notifications: {},
     recovery: { latest: null, runs: [] },
+    // 票 18：执行/集成中断对账报告（最近一次完整报告 + 运行摘要）。追加表，旧 state.json 缺表即补空。
+    reconciliation: { latest: null, runs: [] },
     // 票 22：任务级复盘记录（草稿、知识依据、确认状态）。追加表，旧 state.json 缺表即补空。
     retrospectives: {},
     // 票 23：显式知识维护请求的记录（状态、前后哈希、差异、问题）。追加表，缺表即补空。
@@ -96,6 +98,10 @@ export function createTaskStore({ dir } = {}) {
     if (!Array.isArray(parsed.history)) parsed.history = []
     // 票 17 追加表：投递恢复报告（旧 state.json 缺表即补空，不需要迁移）。
     if (!parsed.recovery || typeof parsed.recovery !== 'object') parsed.recovery = { latest: null, runs: [] }
+    // 票 18 追加表：执行/集成对账报告（旧 state.json 缺表即补空，不需要迁移）。
+    if (!parsed.reconciliation || typeof parsed.reconciliation !== 'object') {
+      parsed.reconciliation = { latest: null, runs: [] }
+    }
     data = parsed
   }
 
