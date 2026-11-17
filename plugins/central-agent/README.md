@@ -311,7 +311,7 @@ node --test "tests/*.test.mjs"
 - 测试使用临时目录与 fake 网关/Host/git/用户动作来源，不接触真实 profile、会话存储或工作区之外的数据。
 - `worktree.test.mjs` 在**临时 git 仓库**上验证真实 `git worktree add` / 复用 / 脏文件识别；环境没有 git 时该文件整体 skip。**不会操作本仓库或其他真实 worktree。**
 - 覆盖接缝：`CentralAgentService`（提交/补充/回报/审查/验收/批准/进入实施/恢复包/通知）、批准校验纯函数、HTTP 路由映射、`HostSessionGateway` 端口映射与 `turn/end`/`user/message` 回报、真实 git worktree 端口、插件包形态。
-- `recovery.test.mjs` 覆盖票 11：恢复包内容与字段、重启后恢复、缺口/孤儿记录与存储版本显式报错、通知分级（含提问与补充投递失败）与窗口去重、恢复后续作（批准/开始实施/澄清补充/回答问题）与原尝试绑定、恢复/通知路由、旧 `state.json` 兼容。
+- `recovery.test.mjs` 覆盖票 11：恢复包内容与字段、重启后恢复、缺口/孤儿记录与存储版本显式报错、通知分级（含提问与补充投递失败）与窗口去重、恢复后续作（批准/开始实施/澄清补充/补充要求/回答问题）与原尝试绑定、恢复/通知路由、旧 `state.json` 兼容。
 
 ## 票 11 验收项对应
 

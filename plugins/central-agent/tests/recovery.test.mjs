@@ -396,6 +396,23 @@ test('执行会话提问进入待决策项与决策通知，恢复后可继续�
   assert.equal(after.pendingDecisions.some((item) => item.taskId === submitted.task.id), false)
 })
 
+test('恢复后继续向原任务补充要求，消息绑定原尝试，且补充成功不产生通知', async (t) => {
+  const h = createHarness(t)
+  const submitted = await h.service.submit({ workspace: h.workspace, description: '分析入口文件' })
+  const reopened = reopenService(h)
+
+  const result = await reopened.addFollowup(submitted.task.id, { content: '补充：同时看配置读取顺序' })
+  assert.equal(result.outcome, 'admitted')
+  assert.equal(result.task.id, submitted.task.id, '补充作用于原任务')
+
+  const state = await reopened.store.read()
+  assert.equal(Object.keys(state.tasks).length, 1, '不产生影子任务')
+  const followups = await reopened.getFollowups(submitted.task.id)
+  assert.equal(followups.messages.length, 1)
+  assert.equal(followups.messages[0].attemptId, submitted.task.attempts[0].id, '消息绑定原尝试')
+  assert.deepEqual(await reopened.listNotifications(), [], '补充投递成功属普通进度，不生成通知')
+})
+
 test('补充投递失败生成失败通知，可在恢复包中看到', async (t) => {
   const h = createHarness(t)
   const submitted = await h.service.submit({ workspace: h.workspace, description: '分析入口文件' })
