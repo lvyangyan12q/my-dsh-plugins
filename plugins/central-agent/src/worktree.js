@@ -17,6 +17,9 @@ import { pathKey } from './workspace.js'
 
 const execFileAsync = promisify(execFile)
 
+const nonEmpty = (value) => typeof value === 'string' && value.trim() !== ''
+const requestPath = (value) => (typeof value === 'string' ? value : '')
+
 export const WORKTREE_BRANCH_PREFIX = 'central-agent'
 
 /** 任务专属分支名：`central-agent/<taskId>`（taskId 已由本站生成，仍做字符收敛）。 */
@@ -113,6 +116,8 @@ function parseWorktreeList(text) {  const entries = []
  *
  * 除 worktree 生命周期外，`summarizeChanges` 为票 14 的实施审查提供**实际差异**输入；
  * 它只执行只读 git 命令（rev-parse / diff / status），不写仓库。
+ * 票 15 的 `merge` 把任务分支合入已检出的目标分支：只做本地合并/冲突检测，
+ * **不 push、不部署、不删除远程分支**；冲突时记录冲突文件并撤销本次合并。
  * @param {{ runGit?: (args: string[], options?: {cwd?: string}) => Promise<string> }} [options]
  */
 export function createGitWorktreePort({ runGit = defaultRunGit } = {}) {
@@ -215,6 +220,111 @@ export function createGitWorktreePort({ runGit = defaultRunGit } = {}) {
         path: worktreePath,
         branch,
         baseCommit: registered.head ?? baseCommit,
+      }
+    },
+
+    /**
+     * 把任务分支合入目标分支（票 15）。只在目标分支已检出、目标提交匹配、目标工作区
+     * 干净时执行；冲突时先记录冲突文件，再撤销**本次**合并（不撤销已完成合并、
+     * 不 push、不删除远程分支），目标分支停在合入前提交。
+     * @param {{ repoPath?: string | null, targetBranch?: string | null, targetCommit?: string | null,
+     *   sourceBranch?: string | null }} request
+     */
+    async merge({ repoPath = null, targetBranch = null, targetCommit = null, sourceBranch = null } = {}) {
+      const cwd = nonEmpty(requestPath(repoPath)) ? String(repoPath).trim() : ''
+      const target = nonEmpty(targetBranch) ? String(targetBranch).trim() : ''
+      const source = nonEmpty(sourceBranch) ? String(sourceBranch).trim() : ''
+      if (cwd === '' || target === '' || source === '') {
+        throw new HubError('merge-request-invalid', '合并需要仓库路径、目标分支与来源分支', {
+          status: 400,
+          details: { repoPath: repoPath ?? null, targetBranch: targetBranch ?? null, sourceBranch: sourceBranch ?? null },
+        })
+      }
+
+      const currentBranch = (await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd })).trim()
+      if (currentBranch !== target) {
+        throw new HubError(
+          'integration-target-not-checked-out',
+          `仓库当前检出 ${currentBranch}，不是集成目标分支 ${target}；不猜测合并落点`,
+          { status: 409, details: { currentBranch, targetBranch: target } },
+        )
+      }
+      const targetHead = (await runGit(['rev-parse', 'HEAD'], { cwd })).trim()
+      if (nonEmpty(targetCommit)) {
+        const approved = String(targetCommit).trim()
+        if (approved !== targetHead) {
+          throw new HubError('integration-target-moved', '目标分支已从批准时绑定的提交移动；需要重新批准', {
+            status: 409,
+            details: { approvedTargetCommit: approved, currentTargetCommit: targetHead },
+          })
+        }
+      }
+      const porcelain = (await runGit(['status', '--porcelain'], { cwd })).trim()
+      if (porcelain !== '') {
+        throw new HubError('integration-target-dirty', '目标分支工作区有未提交修改；不合并，等待用户决定', {
+          status: 409,
+          details: { changes: porcelain.split(/\r?\n/).slice(0, 20) },
+        })
+      }
+
+      const identity = ['-c', 'user.name=dsh-central-agent', '-c', 'user.email=central-agent@localhost']
+      let failure = null
+      try {
+        await runGit([...identity, 'merge', '--no-ff', '--no-edit', source], { cwd })
+      } catch (error) {
+        failure = error
+      }
+      if (failure) {
+        let conflicts = []
+        try {
+          const listed = await runGit(['-c', 'core.quotepath=false', 'diff', '--name-only', '--diff-filter=U'], { cwd })
+          conflicts = String(listed)
+            .split(/\r?\n/)
+            .filter((line) => line.trim() !== '')
+            .map((line) => ({ path: line.trim().replace(/\\/g, '/') }))
+        } catch {
+          conflicts = []
+        }
+        // 冲突证据先取出，再撤销本次失败的合并；已完成的合并与来源分支都不动。
+        try {
+          await runGit(['merge', '--abort'], { cwd })
+        } catch {
+          // 没有可撤销的合并状态时忽略；目标分支停在合入前提交。
+        }
+        if (conflicts.length > 0) {
+          return {
+            status: 'conflict',
+            conflicts,
+            previousCommit: targetHead,
+            targetCommit: targetHead,
+            message: `合入 ${source} 到 ${target} 产生 ${conflicts.length} 处冲突`,
+          }
+        }
+        return {
+          status: 'failed',
+          conflicts: [],
+          previousCommit: targetHead,
+          targetCommit: targetHead,
+          message: `合并 ${source} 到 ${target} 失败：${String(failure?.message ?? failure).trim().slice(0, 1000)}`,
+        }
+      }
+
+      const commit = (await runGit(['rev-parse', 'HEAD'], { cwd })).trim()
+      let summary = null
+      try {
+        const stat = String(
+          await runGit(['-c', 'core.quotepath=false', 'show', '--stat', '--format=%s', '--no-color', commit], { cwd }),
+        ).trim()
+        summary = stat.length > 6000 ? `${stat.slice(0, 6000)}…` : stat
+      } catch {
+        summary = null
+      }
+      return {
+        status: 'merged',
+        commit,
+        previousCommit: targetHead,
+        targetCommit: commit,
+        summary,
       }
     },
 

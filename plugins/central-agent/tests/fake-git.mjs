@@ -2,8 +2,9 @@
  * 测试用 git 端口与用户动作来源 fake。
  *
  * - `createFakeGit`：记录服务层调用的操作与参数顺序，可脚本化 inspect/ensureWorktree/
- *   summarizeChanges（票 14 的实际差异读取），从不执行真实 git；实现里没有
- *   stash/commit/copy 端口，因此“自动处理脏基线”无路可走。
+ *   summarizeChanges（票 14 的实际差异读取）与 merge（票 15 的合入目标），从不执行真实 git；
+ *   实现里没有 stash/commit/copy 端口，因此“自动处理脏基线”无路可走。
+ * - `createFakeVerifier`：票 15 合并后的验证端口 fake，可脚本化通过/失败/抛错。
  * - `createUserActionResolver`：模拟宿主记录的真实用户动作注册表；只有注册过的
  *   actionId 才算批准来源，模型文本无法伪造。
  */
@@ -38,6 +39,16 @@ export function createFakeGit({
       files: [{ path: 'src/index.js', status: 'modified', additions: 2, deletions: 1 }],
       summary: ' src/index.js | 3 ++-',
     },
+    // 票 15：默认合并成功。也可用 mergeResults 队列或 merge 函数逐次脚本化。
+    mergeResult: {
+      status: 'merged',
+      commit: 'merge-commit-1',
+      previousCommit: 'target-commit-1',
+      summary: ' merge central-agent/task into main',
+    },
+    mergeResults: null,
+    merge: null,
+    mergeThrows: null,
   }
   const port = {
     calls,
@@ -71,6 +82,18 @@ export function createFakeGit({
         }
       )
     },
+    /**
+     * 票 15 的合并端口：只「合入目标、检测冲突」，不 push / 不部署 / 不删远程分支。
+     * 默认返回成功；测试可用 behavior.mergeResults / behavior.merge / behavior.mergeThrows 脚本化。
+     */
+    async merge(request) {
+      calls.push({ op: 'merge', ...clone(request) })
+      if (behavior.mergeThrows) throw behavior.mergeThrows
+      if (typeof behavior.merge === 'function') return behavior.merge(request, calls.length - 1)
+      const queue = behavior.mergeResults
+      if (Array.isArray(queue)) return clone(queue.length > 0 ? queue.shift() : behavior.mergeResult)
+      return clone(behavior.mergeResult)
+    },
   }
   if (withSummarize) {
     port.summarizeChanges = async (request) => {
@@ -83,6 +106,33 @@ export function createFakeGit({
     }
   }
   return port
+}
+
+/**
+ * 票 15 的集成验证端口 fake：合并后重新验证，默认通过。
+ * 可用 behavior.result / behavior.verify / behavior.throws 脚本化。
+ * @param {{ result?: object, verify?: Function }} [options]
+ */
+export function createFakeVerifier({
+  result = {
+    passed: true,
+    summary: '集成后验证通过',
+    evidence: [{ kind: 'test-run', command: 'node --test', result: 'passed' }],
+  },
+  verify = null,
+} = {}) {
+  const calls = []
+  const behavior = { result, verify, throws: null }
+  return {
+    calls,
+    behavior,
+    async verify(request) {
+      calls.push(clone(request))
+      if (behavior.throws) throw behavior.throws
+      if (typeof behavior.verify === 'function') return behavior.verify(request, calls.length - 1)
+      return clone(behavior.result)
+    },
+  }
 }
 
 /**

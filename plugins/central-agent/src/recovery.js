@@ -28,6 +28,9 @@ const PHASE_BY_STATUS = Object.freeze({
   review_blocked: 'decision',
   approved: 'approved',
   implementing: 'implementation',
+  accepted: 'decision',
+  integrating: 'integration',
+  integration_failed: 'attention',
   needs_attention: 'attention',
   stopping: 'stop',
   stopped: 'stop',
@@ -257,6 +260,24 @@ function decisionView(state, task) {
         kinds: ['implementation-start'],
         actions: ['start-implementation'],
         ask: '方案已批准，等待用户显式「开始修改」',
+      }
+    case 'accepted':
+      // 票 15：验收已记录，但仍需单独批准集成；验收不构成集成许可。
+      return {
+        ...base,
+        kind: 'integration-approval',
+        kinds: ['integration-approval'],
+        actions: ['approve-integration'],
+        ask: '验收已记录：集成需要单独批准（合入目标分支并重新验证，不含推送/部署）',
+      }
+    case 'integration_failed':
+      return {
+        ...base,
+        kind: 'integration-attention',
+        kinds: ['integration-attention'],
+        actions: [],
+        ask: truncate(task.attention?.message, MAX_MESSAGE),
+        askedAt: task.attention?.askedAt ?? base.askedAt,
       }
     case 'needs_attention':
       return {

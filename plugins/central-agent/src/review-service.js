@@ -9,7 +9,7 @@
  *   第二轮仍 blocked 或审查要求扩大范围 → `needs_attention`，不无限循环。
  * - 审查尝试固定 `read-only` sandbox，且报告若声称产生写入判为边界违例，不会解释为通过。
  *
- * 本模块只做编排与事实记录；停止/验收/集成/清理属后续票据，未实现。
+ * 本模块只做编排与事实记录；停止/清理属后续票据，未实现。
  */
 import { findApproval } from './approval.js'
 import { appendHistory } from './history.js'

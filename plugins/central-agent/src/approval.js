@@ -53,10 +53,10 @@ export function findApproval(state, task) {
 
 /**
  * 校验批准来源是宿主记录的真实用户动作。resolver 缺失、抛错或拒绝都视为不可信。
- * @param {{ actionId?: string, taskId: string, resolver?: { resolve?: Function } | null }} input
+ * @param {{ actionId?: string, taskId: string, kind?: string, resolver?: { resolve?: Function } | null }} input
  * @returns {Promise<{ kind: 'user-action', actionId: string, actor: string | null }>}
  */
-export async function resolveUserActionSource({ actionId, taskId, resolver = null }) {
+export async function resolveUserActionSource({ actionId, taskId, kind = APPROVAL_KIND, resolver = null }) {
   if (!nonEmptyString(actionId)) {
     throw new HubError('approval-source-untrusted', '批准缺少宿主记录的用户动作引用；模型文本不能作为批准', {
       status: 403,
@@ -72,7 +72,7 @@ export async function resolveUserActionSource({ actionId, taskId, resolver = nul
   const normalized = actionId.trim()
   let resolved
   try {
-    resolved = await resolver.resolve({ actionId: normalized, taskId, kind: APPROVAL_KIND })
+    resolved = await resolver.resolve({ actionId: normalized, taskId, kind })
   } catch (error) {
     throw new HubError('approval-source-untrusted', `校验批准来源失败：${String(error?.message ?? error)}`, {
       status: 403,
