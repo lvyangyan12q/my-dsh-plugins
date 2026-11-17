@@ -41,6 +41,7 @@ import { ImplementationCoordinator } from './implementation-service.js'
 import { ImplementationReviewCoordinator } from './review-service.js'
 import { RetrospectiveCoordinator } from './retrospective-service.js'
 import { retrospectiveView } from './retrospective-draft.js'
+import { KnowledgeMaintenanceCoordinator } from './knowledge-maintenance.js'
 import { createDeliveryOutbox } from './delivery-outbox.js'
 import { createDeliveryRecovery } from './delivery-recovery.js'
 import { buildRecoveryPackage } from './recovery.js'
@@ -153,6 +154,11 @@ export class CentralAgentService {
     deliveryRecovery = null,
     notificationMergeWindowMs = DEFAULT_NOTIFICATION_MERGE_WINDOW_MS,
     knowledge = null,
+    // 票 23：受控知识维护。写入端口必须显式注入（缺省不启用，维护请求返回 503）；
+    // 校验端口可注入替代实现（缺省用 index-consistency 的临时约定）。
+    knowledgeWriter = null,
+    knowledgeMaintenanceChecker = null,
+    knowledgeMaintenanceService = null,
   } = {}) {
     if (!store) throw new Error('CentralAgentService 需要任务存储（store）')
     if (!gateway) throw new Error('CentralAgentService 需要会话网关（gateway）')
@@ -260,6 +266,19 @@ export class CentralAgentService {
       ids: this.ids,
       notify: (state, input) => this.#notify(state, input),
     })
+    // 受控知识维护（票 23）：只有显式 requestKnowledgeMaintenance 会调用写入端口。
+    this.knowledgeMaintenance =
+      knowledgeMaintenanceService ??
+      new KnowledgeMaintenanceCoordinator({
+        store,
+        clock,
+        ids,
+        knowledge: this.knowledge,
+        writer: knowledgeWriter,
+        checker: knowledgeMaintenanceChecker,
+        notify: (draft, event) => this.#notify(draft, event),
+        mergeWindowMs: this.notificationMergeWindowMs,
+      })
   }
 
   // ---------------------------------------------------------------- 用户指令
@@ -597,6 +616,24 @@ export class CentralAgentService {
     const retrospective = await this.retrospectives.confirm(taskId.trim(), input)
     const state = await this.store.read()
     return { retrospective, task: this.#taskView(state, taskId.trim()) }
+  }
+
+  /**
+   * 显式知识维护请求（票 23）：唯一会调用知识写入端口的入口。
+   *
+   * 契约：必须先读知识政策；政策不可读 409 `knowledge-policy-unavailable`，不写文件；
+   * 只允许修改请求列明的对象（路径必须落在维护根内）；写入前核对 `baseHash`，不一致
+   * 409 `concurrent-edit`；写入后校验索引/双链，不通过回滚并返回 `outcome:'inconsistent'`。
+   * 成功返回 `{ outcome:'applied', maintenance }`，含修改文件清单与前后摘要/哈希/来源引用。
+   * @param {object} input
+   */
+  async requestKnowledgeMaintenance(input = {}) {
+    return this.knowledgeMaintenance.request(input)
+  }
+
+  /** 任务的知识维护记录（只读；未知任务 404）。 */
+  async listKnowledgeMaintenance(taskId) {
+    return this.knowledgeMaintenance.list(taskId)
   }
 
   /**

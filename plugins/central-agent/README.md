@@ -1,6 +1,6 @@
 # 中枢 Agent v0.1（Host 侧协调层）
 
-`dsh-central-agent` 是中枢 Agent v0.1 的 Host 侧协调层。已实现七个垂直切片：
+`dsh-central-agent` 是中枢 Agent v0.1 的 Host 侧协调层。已实现以下垂直切片：
 
 - **票 09（只读分析）**：用户提交「工作区 + 分析需求」→ 中枢创建独立执行会话（显式 read-only）→ 执行只读分析 → 回报结构化摘要与证据引用 → 派发**执行会话之外的独立只读审查会话** → 记录审查结论 `passed` / `blocked` → 用户接受后任务完成。
 - **票 10（向原任务可靠补充要求）**：执行过程中用户可以对**原任务**补充约束、纠正方向或回答执行会话提出的问题。补充投递到原任务绑定的执行会话（不新建任务、不换工作区），消息状态按证据分级显示 `saved → admitted → seen → processed`；同一 `messageId` 重复提交不产生第二条业务命令；旧尝试/重复报告只进历史，不覆盖当前状态。
@@ -10,17 +10,19 @@
 - **票 13（停止任务并核实）**：用户要求停止时先**持久推进 `stopEpoch` 并把任务标记 `stopping`**（此后该任务禁止任何新派发），再尽力取消当前活动尝试、移除/取代残留输入、处置后台任务与子会话；只有拿到宿主停止证据才进入 `stopped`，否则保持 `stopping`（仍在收敛）或 `stop_failed`（无法确认）。停止不自动回滚，只报告已产生的 worktree/实施会话/基线等影响；`stopped` / `stop_failed` 产生 `stop` 类关键事件通知；用户可显式恢复（停止代次不变、批准与证据不变）。
 - **票 17（输入投递中断后恢复）**：待投递正文先写入数据目录下的投递 outbox，消息记录以 `saved` 落盘后才调用宿主；重启时对未完成消息做一次对账：确认未投递才用同一 `messageId`/`requestId` 重投，已接纳/已消费的只按宿主证据推进、绝不重放业务命令，无法核实的进入 `needs_attention` 并说明缺口。每次恢复产出可查询的报告。
 - **票 22（独立复盘 + 用户确认）**：任务审查通过（实施审查）或纯分析任务验收后，只在任务记录里**登记**复盘待派发（同步、不建会话、不阻塞结果回传）；后台运行器单并发派发独立于执行者/审查者的只读复盘会话，依据不可变报告事件与审查结论生成草稿，区分「可确认结果 / 原因假设 / 可复用候选」；知识政策不可读时暂停知识提炼并标注「无知识依据，不可作为知识候选」；用户确认/纠正只追加任务记录中的确认状态（谁、何时、内容哈希），**不写 Vault/Wiki/索引/报告目录，不触发知识维护**。
+- **票 23（明确请求后的受控知识维护）**：只有显式维护请求入口（请求者、任务、主题范围、依据引用、受影响对象清单）会写知识文件；**政策前置**（不可读即 409 `knowledge-policy-unavailable`，零写入）、**范围受限**（只写列明对象，路径必须落在注入的维护根内，无删除/建目录动作）、**并发编辑检测**（`baseHash` 不一致即 409 `concurrent-edit`，不覆盖）、**写入后索引与双链校验**（不通过回滚原内容并报告，不静默成功）；成功回传修改文件清单、前后摘要/哈希与来源引用，产生 `delivery`/`decision`/`failure` 关键事件通知。
 
 本包是纯 ESM JavaScript，**无构建步骤**，测试只依赖 Node 内置 `node --test`，不需要 `pnpm install`。
 
 ## 当前边界（重要）
 
-- 实现「分析闭环 + 补充要求通道 + 方案批准/进入实施 + 实施结果独立审查/一轮返工 + 换会话恢复 + 输入投递恢复 + 按索引最小知识背景 + 独立复盘草稿与用户确认」。**不实现停止（13）、验收/串行集成（15）、worktree 清理（16）、崩溃对账与副作用核查（18）、跨工作区（19/20）、知识维护（23）与知识复用验证（24）**。
+- 实现「分析闭环 + 补充要求通道 + 方案批准/进入实施 + 实施结果独立审查/一轮返工 + 换会话恢复 + 输入投递恢复 + 按索引最小知识背景 + 独立复盘草稿与用户确认 + 明确请求后的受控知识维护」。**不实现验收/串行集成（15）、worktree 清理（16）、崩溃对账与副作用核查（18）、跨工作区（19/20）与知识复用验证（24）**。
 - 复盘是**后台旁路**：登记同步完成，实际会话由宿主适配层在回合结束后/启动时触发 `runRetrospectives()`（也可用 `POST /retrospective-run` 手动触发）。复盘失败、超时或迟到只记录在复盘自身（`retrospective.status='failed'` + `failure` 通知），**不改变任务业务状态、不重试同一事件**。没有定时器 worker、没有客户端面板；进程在「复盘会话运行中」崩溃会留下 `running` 记录，需要人工/票 18 对账。
 - 投递恢复（票 17）只覆盖**补充要求通道的消息**（票 10 的四级状态机记录）。票 09/12 的分析/审查出站请求仍在 `prompt` 返回后才写 `accepted` 消息记录，**没有做投递前持久化**；恢复报告会把这类遗留记录列入 `gaps`，但不改写其尝试状态（属后续票据）。
 - 恢复**不承诺外部副作用恰好执行一次**：只有「宿主日志确认没有该请求」或「从未发起投递」才重投；无法核实时一律停在 `needs_attention`。真实宿主上 `rpcId` / `turn` 语义与 `sessionPersistence.open` 读取能力**尚未做运行态验收**。
 - 换会话恢复只给**索引与摘要**，不做崩溃后的对账与副作用核查（票 18）：`capabilities.crashReconciliation=false`。记录缺失/不一致只写进恢复包 `gaps`，不由模型猜测补齐；`state.json` 版本不符时恢复请求显式失败（500 `store/bad-version`），不返回空包。
 - 通知只生成**持久化记录**，尚未实现通知投递/确认（ack）与真实唤醒宿主模型；待处理通知会保留到后续票据处理，不能把“有通知记录”当成“用户已收到”。
+- 知识维护（23）默认**不启用**：只配置只读知识源不会获得写权限，必须显式配置维护根或注入写入端口，否则维护请求 fail closed（503 `knowledge-maintenance-unavailable`）。维护内容由调用方按真实政策/整理 Skill 准备好后传入；本实现不解释政策文本、不自动生成待写入内容、不初始化 Vault。
 - 代码任务审查通过后**不能直接验收完成**：`acceptResult` 对存在 worktree 的任务返回 409 `integration-required`，验收后续的集成批准与集成验证属票 15。
 - 原批准范围内自动返工**只有一轮**（`maxReworks=1`）；第二轮仍 blocked 或审查声明需要扩大范围/新增工作区时只转 `needs_attention`，不自动继续派发。
 - 批准后**不会**自动创建 worktree；worktree 只在 `startImplementation` 通过全部校验后创建或复用。失败时不会把未确认的 worktree 写成「已创建」。
@@ -56,7 +58,8 @@
 7. 恢复核查能力：`HostSessionGateway.inspectDelivery({ sessionId, requestId })` 只读会话持久化日志，返回该请求是否到达/可见、回合是否结束与最后 assistant 文本。适配器不支持或读取失败时恢复流程按「无法判定」处理，不重投。
 8. 启动恢复：`createService` / `createHostService` 组装服务后异步执行一次 `recoverDeliveries()`；失败不阻止插件加载，报告可通过 `GET /api/central-agent/delivery-recovery` 查询，也可用 `POST /api/central-agent/delivery-recover` 手动触发。
 9. 停止端口使用宿主 `sessionController.cancel/state/updateQueue/wait` 与可选服务 `jobs`、`subagents`：未挂载后两者时后台任务/子会话核查能力如实标为不可用，停止不会凭“没看到”宣称完成。
-10. 缺少宿主服务时插件仍加载，路由返回 503 并说明缺哪些服务。
+10. 知识维护（票 23）：`config.knowledgeMaintenance = { root, checker? }` 显式配置维护根后启用真实文件写入端口；也可用 `config.deps.knowledgeWriter` / `config.knowledgeWriter` 注入替代端口（测试/宿主适配）。只读知识源 `config.knowledge.root` **不会**自动变成维护根。
+11. 缺少宿主服务时插件仍加载，路由返回 503 并说明缺哪些服务。
 
 ## 对外 API
 
@@ -68,12 +71,13 @@ new CentralAgentService({
   git, worktreeRoot, userActionResolver, implementationSandboxMode, implementationService, // 票 12
   implementationReviewService, // 票 14（可注入替代实现）
   retrospectiveService, retrospective, // 票 22：{ enabled } 关闭后台复盘；可注入替代实现
-  notificationMergeWindowMs, // 票 11（缺省 15 分钟）
   knowledge, // 票 21：{ source, topic?, limits? }；缺省无知识来源（降级）
+  knowledgeWriter, knowledgeMaintenanceChecker, knowledgeMaintenanceService, // 票 23：写入端口/一致性校验端口（显式注入）
+  notificationMergeWindowMs, // 票 11（缺省 15 分钟）
 })
 ```
 
-依赖全部通过参数注入：`store`（任务存储）、`gateway`（会话网关）、`clock`（时钟）、`ids`（标识生成）、`reviewScheduler`（**分析**审查调度端口，缺省时用内置的独立只读审查派发）；`git`（worktree 端口：`inspect` / `ensureWorktree` / 只读 `summarizeChanges`）、`worktreeRoot`（任务 worktree 父目录）、`userActionResolver`（宿主真实用户动作校验端口）、`implementationSandboxMode`（缺省 `workspace-write`）。批准与实施编排住在 `src/implementation-service.js`，校验纯函数住在 `src/approval.js`，worktree 计划与真实 git 端口住在 `src/worktree.js`；补充要求通道住在 `src/followup-service.js`（状态机 `src/message-states.js`、历史 `src/history.js`、回执/提问解析 `src/followup-parser.js`）；**实施结果的审查与返工住在 `src/review-service.js`，审查结论的纯决策口径住在 `src/review-outcome.js`**；**独立复盘编排住在 `src/retrospective-service.js`，草稿的纯函数（事实打包、解析、降级、内容哈希）住在 `src/retrospective-draft.js`**。测试用 fake 实现这些端口。
+依赖全部通过参数注入：`store`（任务存储）、`gateway`（会话网关）、`clock`（时钟）、`ids`（标识生成）、`reviewScheduler`（**分析**审查调度端口，缺省时用内置的独立只读审查派发）；`git`（worktree 端口：`inspect` / `ensureWorktree` / 只读 `summarizeChanges`）、`worktreeRoot`（任务 worktree 父目录）、`userActionResolver`（宿主真实用户动作校验端口）、`implementationSandboxMode`（缺省 `workspace-write`）。批准与实施编排住在 `src/implementation-service.js`，校验纯函数住在 `src/approval.js`，worktree 计划与真实 git 端口住在 `src/worktree.js`；补充要求通道住在 `src/followup-service.js`（状态机 `src/message-states.js`、历史 `src/history.js`、回执/提问解析 `src/followup-parser.js`）；**实施结果的审查与返工住在 `src/review-service.js`，审查结论的纯决策口径住在 `src/review-outcome.js`**；**独立复盘编排住在 `src/retrospective-service.js`，草稿的纯函数（事实打包、解析、降级、内容哈希）住在 `src/retrospective-draft.js`**；**受控知识维护编排住在 `src/knowledge-maintenance.js`，受控写入端口在 `src/knowledge-writer.js`，默认索引/双链校验在 `src/index-consistency.js`**。测试用 fake 实现这些端口。
 
 | 方法 | 说明 |
 | --- | --- |
@@ -99,6 +103,8 @@ new CentralAgentService({
 | `setRetrospectiveEnabled(enabled)` | 后台复盘开关（票 22）：关闭后不派发新复盘；已登记未派发的在重新开启后才运行。返回 `{enabled}`。 |
 | `getRetrospective(taskId)` | 任务复盘草稿与确认状态（只读）；未知任务 404，没有复盘返回 `null`。 |
 | `confirmRetrospective(taskId, { by, decision, note?, correction? })` | 用户确认/纠正复盘（票 22）：`decision` 为 `confirmed` / `corrected`（纠正必须给 `correction`）。**只追加任务记录中的确认状态**（谁、何时、内容哈希），不写 Vault/Wiki/索引/报告目录、不触发知识维护；草稿未就绪 409。 |
+| `requestKnowledgeMaintenance(input)` | 显式知识维护请求（票 23），**唯一会写知识文件的入口**。`input` 含 `taskId` / `requester` / `scope.topics[]` / `scope.paths[]?` / `basis[]` / `changes[]`（每项 `kind:'article'\|'index'`、`path`、`baseHash`、`content`，文章另需 `index`）。成功返回 `{ outcome:'applied', maintenance }`；一致性不通过返回 `{ outcome:'inconsistent', maintenance }`（已回滚）；写入失败返回 `{ outcome:'failed', maintenance }`；政策不可读 409 `knowledge-policy-unavailable`、并发编辑 409 `concurrent-edit`、越界路径 422、未配置维护根 503。 |
+| `listKnowledgeMaintenance(taskId)` | 任务的知识维护记录（只读，按 `requestedAt` 倒序；未知任务 404）。 |
 
 ### HTTP 路由（`src/routes.js`）
 
@@ -124,6 +130,8 @@ new CentralAgentService({
 | `GET /api/central-agent/retrospective?taskId=...` | 任务复盘草稿与确认状态 `{ retrospective }`（票 22）；未知任务 404，没有复盘为 `null`。 |
 | `POST /api/central-agent/retrospective-confirm` | 确认/纠正复盘，body：`{ taskId, by?, decision?, note?, correction? }`；返回 `{ retrospective, task }`；草稿未就绪 409。 |
 | `POST /api/central-agent/retrospective-run` | 手动触发后台复盘运行器（可空 body）。返回 `{ result }`（`dispatched` / `idle` / `busy` / `disabled` / `failed`）。 |
+| `POST /api/central-agent/knowledge-maintenance` | 显式知识维护请求（票 23），body 即维护请求（`taskId` / `requester` / `scope` / `basis` / `changes`）。返回 `{ outcome, maintenance }`；错误码见下文「受控知识维护（票 23）」。 |
+| `GET /api/central-agent/knowledge-maintenance?taskId=...` | 任务的知识维护记录 `{ maintenances }`；未知任务 404，缺 `taskId` 400。 |
 
 错误体统一为 `{ code, message, details? }`：400（输入形状）、403（只读违例/来源不可信/越界批准）、404（未知任务/尝试/问题）、409（状态冲突：任务/尝试不接收补充、messageId 冲突、问题已回答、批准冲突等）、415（非 JSON）、422（路径/意图/内容校验）、500（内部）、503（服务未就绪）。
 
@@ -131,7 +139,7 @@ new CentralAgentService({
 
 ## 任务事实与状态
 
-数据落盘为 `<dataDir>/state.json`（版本化单文件，tmp + rename 原子替换，写入串行化），逻辑表：`tasks` / `attempts` / `messages` / `reports` / `reviews` / `questions` / `history` / `approvals` / `notifications` / `recovery` / `retrospectives`。待投递正文单独保存在 `<dataDir>/delivery-outbox/<sha256(messageId)>.json`（一消息一文件、原子替换），**不进入 `state.json`**。
+数据落盘为 `<dataDir>/state.json`（版本化单文件，tmp + rename 原子替换，写入串行化），逻辑表：`tasks` / `attempts` / `messages` / `reports` / `reviews` / `questions` / `history` / `approvals` / `notifications` / `recovery` / `retrospectives` / `knowledgeMaintenance`。待投递正文单独保存在 `<dataDir>/delivery-outbox/<sha256(messageId)>.json`（一消息一文件、原子替换），**不进入 `state.json`**。
 
 兼容性：`STORE_VERSION` 仍为 1；`questions` / `history` / `approvals` / `notifications` / `recovery` / `retrospectives` 都是**追加表**，读取旧 `state.json` 时缺表即补空表，不需要迁移，旧实现也不会因多出的表报错。补充消息记录另带 `version` 字段（`MESSAGE_RECORD_VERSION = 1`），只有带该版本号的记录参与补充通道状态机；票 09 的旧出站消息（`status:'accepted'`）不受影响。
 
@@ -588,6 +596,110 @@ config.knowledge = {
 - 失败不改变任务业务状态、不进入 `needs_attention`、不自动重试同一事件。
 - 通知：`delivery/retrospective-ready`（复盘就绪）、`failure/retrospective-failed`（失败），复用票 11 的持久通知与窗口去重。
 
+## 受控知识维护（票 23）
+
+明确维护请求之后，按真实知识政策与既有整理 Skill 只更新授权范围；普通查询、审计、总结确认与复盘确认都**不会**触发写入。本票只实现**受控写入机制**（政策前置、范围受限、并发检测、一致性校验与回滚、差异回传、通知），不生成维护内容，也不解释政策文本。
+
+### 触发边界
+
+- **唯一写入口**：`requestKnowledgeMaintenance(input)` / `POST /api/central-agent/knowledge-maintenance`。知识写入端口（`src/knowledge-writer.js`）只被本入口调用；`submit` / `getTask` / `listTasks` / `recoveryPackage` / `listNotifications` / `getFollowups` / `getRetrospective` / `acceptResult` / `confirmRetrospective` 都不触碰写端口（测试断言调用数为 0）。
+- **默认不启用**：必须显式配置维护根或注入写入端口；只配置只读知识源 `config.knowledge.root` **不会**授予写权限，维护请求 fail closed（503 `knowledge-maintenance-unavailable`）。
+- **材料不符合准入就不写**：政策不可读、缺请求者/范围/依据引用、目标不存在、内容为空（等价删除）、越界路径、并发编辑 → 明确错误码，不强行写入；维护记录只留痕（`knowledgeMaintenance` 表），不改任务业务状态、不改复盘草稿与确认记录。
+- **不自动发布**：只写请求列明的已存在文章/索引文件；没有 Skill、角色、权限、profile、Vault 初始化或第二知识库的写入 API；端口没有删除/改名/建目录动作；不创建新文件。
+
+### 请求契约
+
+```js
+{
+  taskId: 'task-...',                 // 必填；维护记录挂到任务，通知复用票 11 的 taskId:type 去重
+  requester: 'user',                  // 必填：请求者
+  reason: '复盘确认后整理主题 A',      // 可选
+  scope: {
+    topics: ['topic-a'],              // 必填：授权主题（记录在案；主题→目录映射属政策，未知不猜）
+    paths: ['wiki/topic-a/a.md'],     // 可选：更严格的路径白名单（changes 必须都落在其中）
+  },
+  basis: [                            // 必填：依据引用（报告/审查/复盘等）
+    { kind: 'report', ref: 'report-1', summary: '...' },
+    { kind: 'review', ref: 'review-1' },
+  ],
+  changes: [                          // 必填：受影响对象清单（只允许改这些）
+    {
+      kind: 'article',                // article | index
+      path: 'wiki/topic-a/a.md',      // 维护根内相对路径（或根内绝对路径）；目标必须已存在
+      index: 'wiki/topic-a/_index.md',// article 必填：其所属索引，用于写入后一致性校验
+      baseHash: '<sha256>',           // 必填：请求准备时目标的 sha256，用于并发检测
+      content: '# A\n\n整理后的内容。\n',
+    },
+    {
+      kind: 'index', path: 'wiki/topic-a/_index.md',
+      baseHash: '<sha256>', content: '# 主题 A\n\n- [A](a.md) — 更新后的摘要\n',
+    },
+  ],
+}
+```
+
+> 维护内容由调用方在政策与整理 Skill 下准备好后传入。真实政策内容、主索引/主题索引格式与整理 Skill 入口尚未确认（见 `research/vault-readiness.md`），本实现**不生成、不猜测**政策或索引内容。
+
+### 执行顺序（政策前置）
+
+1. **校验请求形状**（纯校验，不碰文件）：字段缺失/非法 → 422 `knowledge-maintenance-*`。
+2. **任务必须存在**：未知任务 404 `task-not-found`。
+3. **先读知识政策**（`knowledge-source.readPolicy`）：未接入/缺失/读取异常/内容为空 → 409 `knowledge-policy-unavailable`，**零文件写入**，只写维护记录与失败通知。
+4. **并发预检**：逐个目标读取当前内容并计算 SHA-256；任一 `baseHash` 不一致 → 409 `concurrent-edit`，**预检全部通过前不写任何文件**。路径越界 422 `knowledge-path-outside-root`；目标不存在 422 `knowledge-target-missing`（不新建）。
+5. **写入列明对象**：通过注入的写入端口逐个写（同目录 tmp + rename 原子替换）；任一失败则回滚已写文件并报告（`outcome:'failed'`）。
+6. **写入后一致性校验**：默认校验器验证索引可解析、受影响文章在索引中有可解析条目、文章双链可解析；不通过则回滚全部已写文件（`outcome:'inconsistent'`，`restored:true`），**不静默成功**。
+7. **落盘与通知**：维护记录、任务历史与关键事件通知在同一 `store.mutate` 中原子写入。
+
+并发维护请求在服务内**串行化**（同一实例的 `request()` 排队），避免两个请求交错预检/写入。
+
+### 错误码与结果
+
+| 情况 | HTTP | `code` / `outcome` | 是否写文件 |
+| --- | --- | --- | --- |
+| 请求形状非法（缺 taskId/requester/scope/basis/changes、空内容、缺 baseHash、重复路径、article 缺 index） | 422 | `knowledge-maintenance-*` | 否 |
+| 未配置维护根/写入端口 | 503 | `knowledge-maintenance-unavailable` | 否 |
+| 知识政策不可读（含内容为空） | 409 | `knowledge-policy-unavailable` | 否 |
+| 目标已被并发修改（`baseHash` 不一致） | 409 | `concurrent-edit`（`details.conflicts[]`） | 否 |
+| 路径不在维护根内 | 422 | `knowledge-path-outside-root` | 否 |
+| 目标对象不存在（不新建文件） | 422 | `knowledge-target-missing` | 否 |
+| 读取目标失败 | 500 | `knowledge-read-failed` | 否 |
+| 写入失败 | 200 | `outcome:'failed'`（`error.code='knowledge-write-failed'`） | 已写部分回滚 |
+| 写入后一致性不通过 | 200 | `outcome:'inconsistent'`（`problems[]`，`restored:true`） | 全部回滚 |
+| 校验器异常 | 200 | `outcome:'failed'`（`error.code='knowledge-check-failed'`） | 全部回滚 |
+| 成功 | 200 | `outcome:'applied'` | 只写列明对象 |
+
+并发冲突返回的 `details.conflicts[]` 含 `{ path, expectedHash, actualHash }`；按提示重新读取、更新 `baseHash` 后可再次提交。
+
+### 一致性与回滚规则
+
+- 校验对象是**写入后的磁盘内容**；校验端口可注入（`knowledgeMaintenanceChecker`），默认实现 `src/index-consistency.js`。
+- 默认校验器沿用票 21 `parseMarkdownIndex` 的**临时约定**（真实格式未确认）：索引条目 `- [标题](路径.md) — 摘要`；路径可按维护根相对或按索引所在目录相对；双链 `[[目标]]` / `[[目标|别名]]` / `[[目标#标题]]` 按同目录相对或维护根相对解析（可省略 `.md`）。
+- 默认问题码：`index-entry-missing`（受影响文章无索引条目）、`unresolved-index-link`（改动索引的条目指向不存在文件）、`unresolved-wiki-link`（文章双链不可解析）、`index-parse-error`（索引无法解析）、`index-unreadable` / `article-unreadable`（读取失败）、`index-reference-missing`（article 未声明 index）。
+- 不通过 → 回滚本次已写文件到请求前内容，回传 `problems` 与 `restored`；回滚本身失败时记 `rollback-failed` 并标 `restored:false`，不宣称已恢复。
+
+### 回传差异
+
+成功结果 `{ outcome:'applied', maintenance }` 的 `maintenance` 记录（同时持久化在 `state.knowledgeMaintenance`）：
+
+| 字段 | 内容 |
+| --- | --- |
+| `id` / `version` / `taskId` / `requester` / `reason` | 维护请求身份 |
+| `status` | `applied` / `inconsistent` / `failed` / `conflict` / `rejected` |
+| `requestedAt` / `updatedAt` / `appliedAt` | 时间 |
+| `policy` | 政策引用 `{ path, readAt }`（不含政策正文） |
+| `scope` / `basis` | 授权的主题/路径范围与依据引用 |
+| `changes[]` | 每处变更：`kind` / `path` / `index` / `baseHash` / `beforeHash` / `afterHash` / `beforeSummary` / `afterSummary` / `bytesBefore` / `bytesAfter` / `status` |
+| `modifiedFiles[]` | 修改文件清单 |
+| `checked` | 校验统计 `{ indexes, articles, entries, links }` |
+| `problems[]` / `restored` | 一致性问题与是否已回滚 |
+| `error` | 失败/拒绝的结构化错误 `{ code, message }` |
+
+`beforeSummary` / `afterSummary` 是首段摘要（≤160 字），不保存完整文章正文到 `state.json`。
+
+### 通知
+
+复用票 11 通知模块（`state.notifications`，窗口内去重）：成功 `delivery/knowledge-maintenance-applied`；冲突 `decision/knowledge-maintenance-conflict`（需重新读取后提交）；一致性不通过 `decision/knowledge-maintenance-inconsistent`（已回滚，需处理）；写入/校验失败 `failure/knowledge-maintenance-failed`；政策不可读拒绝 `failure/knowledge-policy-unavailable`。
+
 ## 换会话恢复与通知（票 11）
 
 ### 恢复包（`recoveryPackage()` / `GET /api/central-agent/recovery`）
@@ -650,17 +762,30 @@ node --test "tests/*.test.mjs"
 - 只依赖 Node 内置测试运行器（在 Node v24.22.1 上通过），无任何第三方依赖，无需 `pnpm install`。
 - 测试使用临时目录与 fake 网关/Host/git/用户动作来源，不接触真实 profile、会话存储或工作区之外的数据。
 - `worktree.test.mjs` 在**临时 git 仓库**上验证真实 `git worktree add` / 复用 / 脏文件识别 / `summarizeChanges` 实际差异读取；环境没有 git 时该文件整体 skip。**不会操作本仓库或其他真实 worktree。**
-- 覆盖接缝：`CentralAgentService`（提交/补充/回报/审查/验收/批准/进入实施/实施审查与返工/停止/核实/恢复/恢复包/通知/投递恢复）、批准校验纯函数、HTTP 路由映射、`HostSessionGateway` 端口映射（含取消/状态/队列移除/后台与子会话核查、`turn/end`/`user/message` 回报、`inspectDelivery` 会话日志核查）、真实 git worktree 端口、插件包形态。
+- 覆盖接缝：`CentralAgentService`（提交/补充/回报/审查/验收/批准/进入实施/实施审查与返工/停止/核实/恢复/恢复包/通知/投递恢复/知识维护）、批准校验纯函数、HTTP 路由映射、`HostSessionGateway` 端口映射（含取消/状态/队列移除/后台与子会话核查、`turn/end`/`user/message` 回报、`inspectDelivery` 会话日志核查）、真实 git worktree 端口、知识写入端口与索引一致性纯函数、插件包形态。
 - 崩溃/重启模拟：`delivery-recovery.test.mjs` 让宿主 `prompt` 悬挂制造「已 saved、正文已在 outbox、宿主未返回」的真实持久状态，然后用**同一数据目录重建服务实例**模拟重启；用可控的 `inspectDelivery` 证据表达「宿主收到/未收到/已回执/无法核查」。不伪造内部状态。
 - `recovery.test.mjs` 覆盖票 11：恢复包内容与字段、重启后恢复、缺口/孤儿记录与存储版本显式报错、通知分级（含提问与补充投递失败）与窗口去重、恢复后续作（批准/开始实施/澄清补充/补充要求/回答问题）与原尝试绑定、恢复/通知路由、旧 `state.json` 兼容。
 - `retrospective.test.mjs` 覆盖票 22：审查通过/验收后的复盘登记与独立只读会话派发、三段式草稿与内容哈希、幂等与迟到结果、单并发、开关关闭、失败可查且不改变业务结果、政策缺失/读取异常降级、确认只追加任务记录（Vault/工作区/数据目录快照不变）、确认边界与路由。
+- `knowledge-writer.test.mjs` / `index-consistency.test.mjs` 覆盖票 23 的端口与校验纯函数：路径限制在维护根内、无删除/建目录 API、原子写入、索引条目与双链解析（临时约定）、结构化问题码。
+- `knowledge-maintenance.test.mjs` 覆盖票 23 主链路：只读操作零写入、政策前置拒绝、成功应用与差异回传、并发编辑冲突与重试、越界/缺失目标拒绝、形状校验、一致性失败回滚、写入失败回滚、通知分级。`knowledge-maintenance-config.test.mjs` 覆盖“只读源不授予写权限”的注入配置；`knowledge-maintenance-routes.test.mjs` 覆盖 HTTP 映射。
+
+## 票 23 验收项对应
+
+| 验收项 | 落点 | 测试 |
+| --- | --- | --- |
+| 仅明确的维护请求触发写入；普通查询、审计与总结确认保持只读 | `requestKnowledgeMaintenance` 是唯一调用知识写入端口的入口；测试对比查询/审计/复盘确认/验收前后的写端口调用为 0 | `knowledge-maintenance.test.mjs` |
+| 按真实知识政策与既有整理 Skill 执行，只修改授权范围内受影响的对象 | 政策前置（不可读即 409 拒绝、零写入）；`changes` 为唯一写授权 + 可选 `scope.paths` 白名单；主题→目录映射未知不猜；不解释政策文本、不生成内容 | `knowledge-maintenance.test.mjs`、`knowledge-maintenance-config.test.mjs` |
+| 写入前发现用户并发编辑并协调，不覆盖未读取的新内容 | 预检全部目标 `baseHash`；不一致 409 `concurrent-edit` + `details.conflicts[]`，零写入；重新读取后重试可成功 | `knowledge-maintenance.test.mjs` |
+| 维护后受影响文章的索引与双链可解析，并回传修改差异与来源 | 默认校验器检查索引条目/双链；成功回传 `modifiedFiles`、每处前后摘要/哈希/字节数、`basis` 与政策引用；不通过回滚并报告 | `knowledge-maintenance.test.mjs`、`index-consistency.test.mjs` |
+| 材料不符合准入条件时不强行写入，保留复盘或说明缺失 | 政策不可读/缺依据引用/目标不存在/空内容/越界/并发冲突 → 明确错误码且不写；维护不改任务与复盘记录；`knowledgeMaintenance` 表留痕 | `knowledge-maintenance.test.mjs` |
+| 不自动发布：不改 Skill/角色/权限/profile，不删除文件，不创建第二知识库 | 写端口只有 read/write、无 delete/rename/mkdir，只写已存在文件；维护根显式配置，只读源不授予写权限 | `knowledge-writer.test.mjs`、`knowledge-maintenance.test.mjs`、`knowledge-maintenance-config.test.mjs` |
+| 维护成功/冲突/失败产生关键事件通知 | `delivery/knowledge-maintenance-applied`、`decision/knowledge-maintenance-conflict`、`decision/knowledge-maintenance-inconsistent`、`failure/knowledge-maintenance-failed`、`failure/knowledge-policy-unavailable`（复用票 11） | `knowledge-maintenance.test.mjs` |
 
 ## 票 22 验收项对应
 
 | 验收项 | 落点 | 测试 |
 | --- | --- | --- |
-| 每个任务使用独立于执行者与审查者的上下文生成简短复盘草稿，不阻塞已通过审查的结果回传 | 实施审查通过/纯分析验收后同步登记（不建会话）；`runRetrospectives()` 后台派发独立只读复盘会话，只接收事实引用与摘要 | `retrospective.test.mjs` |
-| 用户确认或纠正后只追加任务记录中的确认结果，不写 Vault/Wiki/索引/报告目录 | `confirmRetrospective` 只追加 `confirmations[]`（`by`/`at`/`contentHash`/纠正内容）；确认前后 Vault、工作区、数据目录快照一致 | `retrospective.test.mjs` |
+| 每个任务使用独立于执行者与审查者的上下文生成简短复盘草稿，不阻塞已通过审查的结果回传 | 实施审查通过/纯分析验收后同步登记（不建会话）；`runRetrospectives()` 后台派发独立只读复盘会话，只接收事实引用与摘要 | `retrospective.test.mjs` || 用户确认或纠正后只追加任务记录中的确认结果，不写 Vault/Wiki/索引/报告目录 | `confirmRetrospective` 只追加 `confirmations[]`（`by`/`at`/`contentHash`/纠正内容）；确认前后 Vault、工作区、数据目录快照一致 | `retrospective.test.mjs` |
 | 后台复盘单并发、可关闭；关闭后不派发新复盘，失败可见且不改变业务结果 | `runRetrospectives` 单并发与 `busy`；`setRetrospectiveEnabled(false)` 后 `disabled` 且不建会话；失败写 `retrospective.status='failed'` + failure 通知，任务业务状态不变 | `retrospective.test.mjs` |
 | 知识政策不可读时暂停知识提炼，仅保留执行事实、审查结论与缺口说明 | `composeRetrospectiveRecord` 降级：丢弃原因假设/可复用候选（保留计数）、保留执行事实与 `gaps`、`note` 标注；`readPolicy` 缺失/抛错均降级 | `retrospective.test.mjs` |
 | 同一任务同一报告事件最多一次默认复盘；重复/迟到结果只入历史 | `scheduleInDraft` 幂等 + 每任务一份复盘；重复审查/复盘回报只写 `history`，不覆盖草稿 | `retrospective.test.mjs` |
@@ -759,7 +884,18 @@ node --test "tests/*.test.mjs"
 
 - **真实 Vault 接入（票 21）**：现有政策、主索引、主题索引与整理 Skill 入口缺失（见 `research/vault-readiness.md`），本实现只在临时目录样例与 fake 上验证链路；真实 Vault 未读取、未验证，默认部署必然降级为 `missingPolicy`（任务照常派发、标注「无知识依据」）。不补写政策、不初始化 Vault、不新建索引。
 - **索引解析格式（票 21）**：`parseMarkdownIndex` 是本实现定义的临时约定（链接条目 + `## 全局` / `## 项目：<key>` 范围标题），不是真实知识政策。真实格式就绪后需替换解析器并回归；在此之前不能声称「真实知识索引读取通过」。
-- **知识维护/复用（23/24）**：不实现 Wiki 维护、候选入库与复用验证；复盘只生成草稿与确认状态，`reusableCandidates` 在政策可读时保留，但**不落 Vault、不写索引、不触发任何知识维护**。知识源端口只读，`listDirectory` 只预留诊断能力，不在派发链路使用。
+- **知识维护（票 23）已实现机制，但真实闭环未验证**：
+  - 真实知识政策内容、主索引/主题索引格式与 `knowledge-curation` Skill 入口仍未确认（见 `research/vault-readiness.md`）；本实现只在临时目录样例与 fake 端口上验证「政策可读 → 范围受限写入 → 并发检测 → 一致性校验/回滚 → 差异回传」，**没有读取或写入真实 Vault**，也不能声称「真实知识维护闭环通过」。
+  - 维护**内容**由调用方在政策与整理 Skill 下准备好后传入；本实现不生成、不猜测文章/索引内容，不解释政策文本，不自动选择主题或索引。
+  - **来源优先级与 Speckit 只读边界由知识政策拥有**，其条款未知；本实现只要求政策可读、把 `basis[]`（报告/审查/复盘等引用）如实回传，不自行判断来源等级、不读取 Speckit 归档、不扩大只读边界。
+  - 默认索引/双链校验器是**临时约定**（与票 21 `parseMarkdownIndex` 一致）；真实格式就绪后必须替换或注入替代校验器，否则只能校验本约定。
+  - 维护请求必须挂在已存在的任务上（`taskId` 必填）以便复用通知去重；「无任务上下文的知识维护」没有入口，需新契约。
+  - `requester` 由调用方传入，**未接宿主真实用户动作注册表**（与 `acceptResult` / 复盘确认相同的鉴权缺口）；HTTP 层鉴权与 Origin 校验由宿主连接层负责。
+  - 维护请求只更新**已存在**的文章/索引文件，不新建文章、不新建索引、不删除文件；「新建/拆分/删除文章」若被政策允许，需要另立契约（涉及删除与索引重建）。
+  - **没有维护的崩溃恢复**：写入使用同目录 tmp + rename 原子替换，但「多文件写入中途进程崩溃」不会自动回滚（维护记录只在本次请求结束时落盘），可能留下完成一半的多文件状态与临时文件；重启对账属后续票。并发维护请求只在**单实例内**串行化，单文件存储本身按单进程设计，没有跨进程锁。
+  - 没有实践知识复用验证（24），也没有把复盘 `reusableCandidates` 自动送入维护；本票只提供显式入口，复盘确认仍不触发任何写入。
+  - 政策不可读时只拒绝维护并留失败通知；不补写政策、不初始化 Vault、不新建索引。
+- **知识复用（24）**：不实现候选入库与复用验证；复盘只生成草稿与确认状态，`reusableCandidates` 在政策可读时保留，但**不落 Vault、不写索引、不触发知识维护**（维护必须另有显式请求）。知识源端口只读，`listDirectory` 只预留诊断能力，不在派发链路使用。
 - **复盘的运行时边界（票 22）**：后台运行器由宿主适配层在回合结束/启动时触发（或手动路由触发），**没有定时器 worker**；进程在复盘会话运行中崩溃会留下 `running` 记录，需要人工/票 18 对账（启动时只补派 `queued`）。复盘会话超时、重试、取消未实现。
 - **复盘用户确认鉴权（票 22）**：`by` 由调用方传入，未接宿主真实用户动作注册表（与 `acceptResult` 相同缺口）；确认不触发报告保存或知识维护许可。
 - **背景包内容边界（票 21）**：只含引用与摘要，摘要取自主索引/主题索引；文章正文不进入任务记录、提示词与 `state.json`。索引没有摘要的条目只保留引用。ADR/决策没有独立解析，按主题索引条目处理。
@@ -823,3 +959,8 @@ node --test "tests/*.test.mjs"
 29. **复盘确认语义与鉴权**：契约 §3 要求总结确认只记录确认结果、不构成报告保存或 Wiki 维护许可。本实现确认记录 `by` / `at` / `contentHash` / 纠正内容，但 `by` 未接宿主真实用户动作鉴权；「确认后如何进入知识维护」属票 23，本实现不提供入口。
 30. **复盘内容哈希**：契约未规定算法与覆盖范围。本实现用 sha256 覆盖三段草稿文本、知识依据状态与降级标注；草稿文本变化或知识状态变化都会改变哈希，便于用户确认“确认的是哪一版草稿”。
 31. **复盘草稿 JSON 契约**：`kind:'retrospective'` 的三段式结构由本实现定义（与 `analysis`/`implementation`/`review` 报告同属当前实现契约），客户端与真实模型适配未做，可能随 UI/复盘票调整。
+32. **知识维护请求契约**：政策与 Skill 未确认，本实现把「维护请求」定义为调用方准备好的 `changes[]`（路径 + `baseHash` + 新内容 + article 的 `index` 引用），并用显式 `scope.topics` / 可选 `scope.paths` 表达授权范围。真实政策若要求由模型按 Skill 生成内容、或按主题目录自动定位索引/文章，需要新增生成与定位端口，不能把本契约当成政策。
+33. **维护范围判定**：`scope.topics` 只记录授权主题，**不做主题→目录映射校验**（真实映射未知）；实际写入授权以 `changes` 路径与可选 `scope.paths` 白名单为准。若政策要求「只能改主题目录下的文件」，需在政策可读后补映射规则。
+34. **维护与复盘的关系**：契约要求复盘确认不构成 Wiki 维护许可，本实现保持该边界——维护是独立显式请求，可以引用复盘/报告作为 `basis`，但复盘确认本身不触发 `requestKnowledgeMaintenance`。若后续要求「确认后一键维护」，需要新的用户动作与批准语义。
+35. **维护通知分级**：复用票 11 的四种 `type`；本实现把成功映射为 `delivery`、冲突/一致性不通过映射为 `decision`、写入/校验失败与政策不可读映射为 `failure`。执行契约未规定知识维护事件的分级，需产品确认。
+36. **维护记录上限与清理**：`state.knowledgeMaintenance` 是追加表，当前没有条数上限/归档策略（不同于 `history` 的 500 条上限）；每个记录只含摘要与哈希，不含文章正文。长期运行需要清理策略（后续票）。

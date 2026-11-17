@@ -10,9 +10,10 @@
  * 会话 → 实施结果独立只读审查 → 原批准范围内自动返工一轮并复审」、「换中枢会话 →
  * 恢复包 + 通知分级」、「输入投递中断后的恢复对账（重启时自动跑一次）」、
  * 「按 Wiki 索引提供最小背景包」、「审查通过/验收后的独立复盘草稿 + 用户确认只写任务记录」
- * 与「停止任务 → 禁止新派发 → 取消/处置残留 → 三态核实 → 显式恢复」八个切片。
- * 验收/集成（15）、清理（16）、崩溃对账（18）、跨工作区（19/20）、知识维护（23）与
- * 知识复用验证（24）属后续票据，未实现。
+ * 与「停止任务 → 禁止新派发 → 取消/处置残留 → 三态核实 → 显式恢复」九个切片，
+ * 以及「明确维护请求后的受控知识维护（政策前置、范围受限、并发检测、一致性校验与回滚）」。
+ * 验收/集成（15）、清理（16）、崩溃对账（18）、跨工作区（19/20）与知识复用验证（24）
+ * 属后续票据，未实现。
  */
 import { join } from 'node:path'
 import { createTaskStore } from './task-store.js'
@@ -22,6 +23,8 @@ import { createIdFactory } from './ids.js'
 import { registerRoutes } from './routes.js'
 import { createGitWorktreePort } from './worktree.js'
 import { createFileKnowledgeSource } from './knowledge-source.js'
+import { createFileKnowledgeWriter } from './knowledge-writer.js'
+import { createIndexConsistencyChecker } from './index-consistency.js'
 import { buildKnowledgeContext, DEFAULT_KNOWLEDGE_LIMITS } from './context-pack.js'
 import {
   createHostGateway,
@@ -37,6 +40,15 @@ export { createTaskStore }
 export { registerRoutes }
 export { createGitWorktreePort }
 export { createFileKnowledgeSource }
+export { createFileKnowledgeWriter, contentHash, WRITER_CODES } from './knowledge-writer.js'
+export { createIndexConsistencyChecker, resolveLinkCandidates } from './index-consistency.js'
+export {
+  KnowledgeMaintenanceCoordinator,
+  MAINTENANCE_STATUS,
+  MAINTENANCE_ERROR_CODES,
+  normalizeKnowledgeMaintenanceRequest,
+  knowledgeMaintenanceView,
+} from './knowledge-maintenance.js'
 export { buildKnowledgeContext, DEFAULT_KNOWLEDGE_LIMITS }
 export { RetrospectiveCoordinator } from './retrospective-service.js'
 export {
@@ -99,6 +111,28 @@ export function resolveKnowledgeConfig(config = {}) {
 }
 
 /**
+ * 解析知识维护配置（票 23）：写入端口必须**显式**配置维护根，绝不因为配置了只读知识源
+ * 就默认获得写权限。优先级：注入的 writer > `config.knowledgeWriter` >
+ * `config.knowledgeMaintenance.root` / `config.knowledge.maintenanceRoot`。
+ * 未配置时返回 `writer:null`（维护请求返回 503 `knowledge-maintenance-unavailable`）。
+ * @param {object} config
+ * @param {object} [deps]
+ * @returns {{ writer: object | null, checker: Function | null }}
+ */
+export function resolveKnowledgeMaintenanceConfig(config = {}, deps = {}) {
+  const raw = config.knowledgeMaintenance
+  const checker =
+    (typeof deps.knowledgeMaintenanceChecker === 'function' ? deps.knowledgeMaintenanceChecker : null) ??
+    (typeof config.knowledgeMaintenanceChecker === 'function' ? config.knowledgeMaintenanceChecker : null) ??
+    (raw && typeof raw.checker === 'function' ? raw.checker : null)
+  const injectedWriter = deps.knowledgeWriter ?? config.knowledgeWriter ?? null
+  if (injectedWriter) return { writer: injectedWriter, checker }
+  const root = raw?.root ?? config.knowledge?.maintenanceRoot ?? null
+  if (!nonEmptyString(root)) return { writer: null, checker }
+  return { writer: createFileKnowledgeWriter({ root: root.trim() }), checker }
+}
+
+/**
  * 用显式注入的依赖组装服务（测试/宿主显式注入）。
  * 缺少 gateway 或 store 时返回 null（路由返回 503）。
  * @param {object} config
@@ -112,6 +146,7 @@ export function createService(config = {}) {
     config.store ??
     (nonEmptyString(config.dataDir) ? createTaskStore({ dir: config.dataDir }) : null)
   if (!gateway || !store) return null
+  const maintenance = resolveKnowledgeMaintenanceConfig(config, deps)
   const service = new CentralAgentService({
     store,
     gateway,
@@ -124,6 +159,8 @@ export function createService(config = {}) {
     implementationSandboxMode: deps.implementationSandboxMode ?? config.implementationSandboxMode ?? null,
     notificationMergeWindowMs: deps.notificationMergeWindowMs ?? config.notificationMergeWindowMs ?? undefined,
     knowledge: deps.knowledge ?? resolveKnowledgeConfig(config),
+    knowledgeWriter: maintenance.writer,
+    knowledgeMaintenanceChecker: maintenance.checker,
     retrospective: deps.retrospective ?? config.retrospective ?? null,
   })
   // 票 17：启动后异步执行一次投递恢复；失败不阻塞插件加载，也不影响对外可用。
@@ -173,6 +210,7 @@ export function createHostService(host, config = {}) {
     onSessionEvent: (sessionId, event) => service?.onSessionEvent(sessionId, event),
   })
   try {
+    const maintenance = resolveKnowledgeMaintenanceConfig(config)
     service = new CentralAgentService({
       store: createTaskStore({ dir: dataDir }),
       gateway,
@@ -186,6 +224,8 @@ export function createHostService(host, config = {}) {
       implementationSandboxMode: config.implementationSandboxMode ?? null,
       notificationMergeWindowMs: config.notificationMergeWindowMs ?? undefined,
       knowledge: resolveKnowledgeConfig(config),
+      knowledgeWriter: maintenance.writer,
+      knowledgeMaintenanceChecker: maintenance.checker,
       retrospective: config.retrospective ?? null,
     })
     // 票 17：用真实 Host 服务组装后先做一次投递恢复（与创建会话等动作不并发冲突：

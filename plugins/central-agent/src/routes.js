@@ -29,6 +29,9 @@ export const ROUTES = [
   { name: 'retrospective', method: 'GET', path: '/api/central-agent/retrospective' },
   { name: 'retrospective-confirm', method: 'POST', path: '/api/central-agent/retrospective-confirm' },
   { name: 'retrospective-run', method: 'POST', path: '/api/central-agent/retrospective-run' },
+  // 票 23：显式知识维护请求（唯一会写知识文件的入口）与维护记录查询。
+  { name: 'knowledge-maintenance', method: 'POST', path: '/api/central-agent/knowledge-maintenance' },
+  { name: 'knowledge-maintenance-list', method: 'GET', path: '/api/central-agent/knowledge-maintenance' },
 ]
 
 const POST_ROUTES = new Set([
@@ -40,6 +43,7 @@ const POST_ROUTES = new Set([
   'delivery-recover',
   'retrospective-confirm',
   'retrospective-run',
+  'knowledge-maintenance',
   'stop',
   'stop-verify',
   'resume',
@@ -184,6 +188,9 @@ export async function handleRoute(name, service, request, unavailableReason = nu
         case 'retrospective-run': {
           return json(200, { result: await service.runRetrospectives() })
         }
+        case 'knowledge-maintenance': {
+          return json(200, await service.requestKnowledgeMaintenance(body))
+        }
         default:
           return json(404, { code: 'unknown-route' })
       }
@@ -226,6 +233,13 @@ export async function handleRoute(name, service, request, unavailableReason = nu
           throw new BadRequestError('task-id-required', '缺少 taskId 查询参数', { details: { field: 'taskId' } })
         }
         return json(200, { retrospective: await service.getRetrospective(taskId.trim()) })
+      }
+      case 'knowledge-maintenance-list': {
+        const taskId = params.get('taskId')
+        if (typeof taskId !== 'string' || taskId.trim() === '') {
+          throw new BadRequestError('task-id-required', '缺少 taskId 查询参数', { details: { field: 'taskId' } })
+        }
+        return json(200, { maintenances: await service.listKnowledgeMaintenance(taskId.trim()) })
       }
       default:
         return json(404, { code: 'unknown-route' })
