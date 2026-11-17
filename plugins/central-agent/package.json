@@ -12,6 +12,7 @@
   },
   "files": [
     "src/*.js",
+    "docs/*.md",
     "lib",
     "build.mjs",
     "cordis.patch.yml",

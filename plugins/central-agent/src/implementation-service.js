@@ -39,6 +39,14 @@ const MAX_TITLE = 60
 
 const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
+/**
+ * 路径比较键：兼容真实 git 在 Windows 上输出的 `C:/...` 与工作区记录的 `C:\...`，
+ * 以及大小写与尾部斜杠。只用于「是不是同一个仓库根」的判断，不做任何写操作。
+ */
+function canonicalPathKey(value) {
+  return pathKey(String(value ?? '').replace(/\\/g, '/').replace(/\/+$/, ''))
+}
+
 function implementationTitle(title) {
   const text = `实施：${String(title ?? '')}`.trim()
   return text.length > MAX_TITLE ? `${text.slice(0, MAX_TITLE)}…` : text
@@ -260,7 +268,7 @@ export class ImplementationCoordinator {
         details: { workspace: workspacePath },
       })
     }
-    if (!repo.root || pathKey(repo.root) !== pathKey(workspacePath)) {
+    if (!repo.root || canonicalPathKey(repo.root) !== canonicalPathKey(workspacePath)) {
       throw new HubError('workspace-not-git-root', '工作区不是 Git 仓库根目录；进入实施需要以仓库根为已批准工作区', {
         status: 422,
         details: { workspace: workspacePath, repoRoot: repo.root ?? null },
