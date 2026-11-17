@@ -18,9 +18,12 @@ export const ROUTES = [
   { name: 'follow-ups', method: 'GET', path: '/api/central-agent/follow-ups' },
   { name: 'approve', method: 'POST', path: '/api/central-agent/approve' },
   { name: 'implement', method: 'POST', path: '/api/central-agent/implement' },
+  { name: 'stop', method: 'POST', path: '/api/central-agent/stop' },
+  { name: 'stop-verify', method: 'POST', path: '/api/central-agent/stop-verify' },
+  { name: 'resume', method: 'POST', path: '/api/central-agent/resume' },
 ]
 
-const POST_ROUTES = new Set(['submit', 'accept', 'follow-up', 'approve', 'implement'])
+const POST_ROUTES = new Set(['submit', 'accept', 'follow-up', 'approve', 'implement', 'stop', 'stop-verify', 'resume'])
 const DEFAULT_UNAVAILABLE = '中枢服务未配置（缺少任务存储或会话网关）'
 
 const json = (status, body) => Response.json(body, { status })
@@ -123,6 +126,22 @@ export async function handleRoute(name, service, request, unavailableReason = nu
             baselinePolicy: body.baselinePolicy,
             handoffReason: body.handoffReason,
           })
+          return json(200, result)
+        }
+        case 'stop': {
+          const result = await service.stopTask(requireTaskId(body), {
+            reason: body.reason,
+            by: body.by,
+            waitTimeoutMs: body.waitTimeoutMs,
+          })
+          return json(200, result)
+        }
+        case 'stop-verify': {
+          const result = await service.verifyStop(requireTaskId(body), { waitTimeoutMs: body.waitTimeoutMs })
+          return json(200, result)
+        }
+        case 'resume': {
+          const result = await service.resumeTask(requireTaskId(body), { by: body.by, note: body.note })
           return json(200, result)
         }
         default:

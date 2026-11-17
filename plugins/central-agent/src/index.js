@@ -7,9 +7,9 @@
  *
  * 本包已实现「指定工作区 → 只读分析 → 独立只读审查 → 用户接受」、「向原任务可靠补充
  * 要求/回答问题」、「方案批准 → 显式开始修改 → 确认基线、创建/复用 worktree → 受限实施
- * 会话」与「换中枢会话 → 恢复包 + 通知分级」四个切片。停止（13）、独立审查返工（14）、
- * 验收/集成（15）、清理（16）、投递恢复（17）、崩溃对账（18）、跨工作区（19/20）
- * 属后续票据，未实现。
+ * 会话」、「换中枢会话 → 恢复包 + 通知分级」与「停止任务 → 禁止新派发 → 取消/处置残留 →
+ * 三态核实 → 显式恢复」五个切片。独立审查返工（14）、验收/集成（15）、清理（16）、
+ * 投递恢复（17）、崩溃对账（18）、跨工作区（19/20）属后续票据，未实现。
  */
 import { join } from 'node:path'
 import { createTaskStore } from './task-store.js'
@@ -32,6 +32,18 @@ export { createTaskStore }
 export { registerRoutes }
 export { createGitWorktreePort }
 export { buildRecoveryPackage, RECOVERY_VERSION } from './recovery.js'
+export { StopCoordinator } from './stop-service.js'
+export {
+  STOP_STATUSES,
+  STOP_FENCE_STATUSES,
+  STOP_DISPATCH_ERROR_CODES,
+  assertDispatchAllowed,
+  currentStopEpoch,
+  isAttemptEpochCurrent,
+  isStopFenced,
+  stopFenceCode,
+  stopRecord,
+} from './stop-epoch.js'
 export {
   recordNotification,
   listNotifications,

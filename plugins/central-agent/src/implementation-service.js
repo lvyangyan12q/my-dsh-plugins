@@ -15,6 +15,12 @@ import { pathKey } from './workspace.js'
 import { buildImplementationPrompt } from './prompts.js'
 import { planTaskWorktree } from './worktree.js'
 import { recordNotification } from './notifications.js'
+import { appendHistory } from './history.js'
+import {
+  assertDispatchAllowed,
+  currentStopEpoch,
+  isStopFenced,
+} from './stop-epoch.js'
 import {
   BASELINE_POLICIES,
   assertApprovalUsable,
@@ -96,6 +102,8 @@ export class ImplementationCoordinator {
     const id = requireTaskId(taskId)
     const state = await this.store.read()
     const task = requireTask(state, id)
+    // 停止栅栏：停止期间不得推进批准（恢复不改已有批准，也不新增）。
+    assertDispatchAllowed(task, { action: 'approve-plan' })
 
     if (task.status === 'approved' || task.status === 'implementing') {
       throw new ConflictError('task-already-approved', '该任务已有生效中的批准', {
@@ -159,6 +167,8 @@ export class ImplementationCoordinator {
     const id = requireTaskId(taskId)
     const state = await this.store.read()
     const task = requireTask(state, id)
+    // 停止栅栏优先于批准/状态判断：停止后禁止开始实施（票 13）。
+    assertDispatchAllowed(task, { action: 'start-implementation' })
     const approval = findApproval(state, task)
     if (!approval) {
       throw new ConflictError('approval-required', '任务没有生效中的方案批准；需要用户先批准具体方案版本', {
@@ -265,8 +275,11 @@ export class ImplementationCoordinator {
     const requestId = `${id}:implementation:1`
     const attemptedAt = this.clock.now()
 
-    await this.store.mutate((current) => {
+    const dispatchEpoch = await this.store.mutate((current) => {
       const target = requireTask(current, id)
+      // 基线确认期间可能已收到停止请求：栅栏生效后不再创建尝试/会话。
+      if (isStopFenced(target)) return null
+      const epoch = currentStopEpoch(target)
       target.baseline = {
         dirty,
         changes: structuredClone(changes),
@@ -296,6 +309,7 @@ export class ImplementationCoordinator {
         sandboxMode: this.sandboxMode,
         sandboxEnforced: null,
         requestId,
+        stopEpoch: epoch,
         cwd: plan.worktreePath,
         worktreePath: plan.worktreePath,
         branch: plan.branch,
@@ -304,7 +318,15 @@ export class ImplementationCoordinator {
         endedAt: null,
         error: null,
       }
+      return epoch
     })
+    if (dispatchEpoch === null) {
+      return {
+        outcome: 'dispatch_blocked_by_stop',
+        taskId: id,
+        error: { code: 'dispatch-blocked-by-stop', message: '任务处于停止状态；未创建实施尝试' },
+      }
+    }
 
     // 4) 创建或复用 worktree 与分支。失败只报事实，不写 created:true。
     let ensured
@@ -344,6 +366,15 @@ export class ImplementationCoordinator {
       attempt.worktreePath = worktreePath
       target.updatedAt = worktree.createdAt
     })
+
+    // worktree 已真实创建后仍可能收到停止请求：此后不得再创建实施会话/投递请求。
+    const afterWorktree = await this.store.read()
+    if (
+      isStopFenced(afterWorktree.tasks[id]) ||
+      currentStopEpoch(afterWorktree.tasks[id]) !== dispatchEpoch
+    ) {
+      return this.#abortDispatchAfterStop({ taskId: id, attemptId, sessionId: null, requestId })
+    }
 
     // 5) 切换到受限实施会话：cwd 只能是任务 worktree，sandbox 模式必须被宿主确认。
     let created
@@ -388,6 +419,17 @@ export class ImplementationCoordinator {
       attempt.sandboxEnforced = true
     })
 
+    // 停止可能落在 worktree/会话创建期间：投递前再核对栅栏与停止代次。
+    const beforePrompt = await this.store.read()
+    if (isStopFenced(beforePrompt.tasks[id]) || currentStopEpoch(beforePrompt.tasks[id]) !== dispatchEpoch) {
+      return this.#abortDispatchAfterStop({
+        taskId: id,
+        attemptId,
+        sessionId: actualSessionId,
+        requestId,
+      })
+    }
+
     // 6) 投递实施提示：只带任务身份、批准范围与证据引用，不带完整转录。
     const handoffReason = nonEmptyString(input.handoffReason) ? input.handoffReason.trim() : DEFAULT_HANDOFF_REASON
     let accepted = false
@@ -424,8 +466,10 @@ export class ImplementationCoordinator {
 
     const completedAt = this.clock.now()
     const messageId = this.ids.message()
-    await this.store.mutate((current) => {
+    const committed = await this.store.mutate((current) => {
       const target = requireTask(current, id)
+      // 停止落在投递在途时：不写“已进入实施”，交给停止流程核实与取消。
+      if (isStopFenced(target) || currentStopEpoch(target) !== dispatchEpoch) return false
       const attempt = current.attempts[attemptId]
       attempt.status = 'running'
       attempt.dispatchedAt = completedAt
@@ -465,21 +509,76 @@ export class ImplementationCoordinator {
         sessionId: actualSessionId,
         createdAt: completedAt,
       }
+      return true
     })
+    if (!committed) {
+      return this.#abortDispatchAfterStop({ taskId: id, attemptId, sessionId: actualSessionId, requestId })
+    }
 
     return { outcome: 'implementation_started', taskId: id, worktreePath }
   }
 
-  async #attention(taskId, attemptId, { code, message, details = null, attemptStatus = 'failed' }) {
-    const at = this.clock.now()
+  /**
+   * 停止落在派发之后时的收口：取消刚创建的会话，把尝试标为已停止并记录历史；
+   * 不写“已进入实施”，也不覆盖停止流程拥有的任务状态。
+   */
+  async #abortDispatchAfterStop({ taskId, attemptId, sessionId, requestId, at = this.clock.now() }) {
+    if (sessionId && typeof this.gateway.cancelSession === 'function') {
+      try {
+        await this.gateway.cancelSession({ sessionId })
+      } catch {
+        // 取消结果由停止流程核实；这里只做尽力收口。
+      }
+    }
     await this.store.mutate((current) => {
       const attempt = current.attempts[attemptId]
+      if (attempt && attempt.status !== 'stopped' && attempt.status !== 'stop_failed') {
+        attempt.status = 'stopped'
+        attempt.endedAt = at
+        attempt.error = { code: 'dispatch-aborted-by-stop', message: '停止请求先于投递完成；未继续执行' }
+      }
+      appendHistory(current, {
+        id: typeof this.ids.history === 'function' ? this.ids.history() : this.ids.message(),
+        kind: 'dispatch-aborted-by-stop',
+        taskId,
+        attemptId,
+        sessionId,
+        requestId,
+        at,
+        summary: '停止后未继续派发实施请求',
+      })
+    })
+    return {
+      outcome: 'dispatch_blocked_by_stop',
+      taskId,
+      error: { code: 'dispatch-aborted-by-stop', message: '停止后未继续派发实施请求' },
+    }
+  }
+
+  async #attention(taskId, attemptId, { code, message, details = null, attemptStatus = 'failed' }) {
+    const at = this.clock.now()
+    let fenced = false
+    await this.store.mutate((current) => {
+      const attempt = current.attempts[attemptId]
+      const task = requireTask(current, taskId)
+      fenced = isStopFenced(task)
       if (attempt) {
-        attempt.status = attemptStatus
+        attempt.status = fenced ? 'stopped' : attemptStatus
         attempt.endedAt = at
         attempt.error = { code, message }
       }
-      const task = requireTask(current, taskId)
+      if (fenced) {
+        // 停止栅栏生效后不再改任务状态、不发失败通知：停止流程拥有任务状态。
+        appendHistory(current, {
+          id: typeof this.ids.history === 'function' ? this.ids.history() : this.ids.message(),
+          kind: 'attention-ignored-after-stop',
+          taskId,
+          attemptId,
+          at,
+          summary: `${code}: ${message}`,
+        })
+        return
+      }
       task.status = 'needs_attention'
       task.attention = { code, message, askedAt: at, ...(details ? { details } : {}) }
       task.updatedAt = at

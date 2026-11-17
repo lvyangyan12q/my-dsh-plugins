@@ -11,14 +11,15 @@
  *   无法核对时返回 `readOnlyEnforced:false`，由服务层 fail closed。
  *
  * 安全说明：真实 sandbox 强制边界依赖宿主实现；本适配器只承诺“无法确认即未确认”，
- * 不把提示词当作权限边界。取消/停止、队列残留处理不在本票范围。
+ * 不把提示词当作权限边界。停止端口（票 13）：取消只返回“已请求”，会话状态、待处理
+ * 输入、后台任务与子会话是否收敛必须由后续 `state`/`jobs`/`subagents` 核查。
  */
 import { realpathSync } from 'node:fs'
 import { isAbsolute, sep } from 'node:path'
 import { HubError } from './errors.js'
 
 export const REQUIRED_HOST_SERVICES = ['sessionController', 'workspaceRegistry', 'sessionPersistence']
-export const OPTIONAL_HOST_SERVICES = ['sessions', 'sandboxPolicy', 'agentPresets', 'profileContext']
+export const OPTIONAL_HOST_SERVICES = ['sessions', 'sandboxPolicy', 'agentPresets', 'profileContext', 'jobs', 'subagents']
 
 const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 const pendingKey = (sessionId, requestId) => `${sessionId}\u0000${requestId}`
@@ -79,6 +80,9 @@ export class HostSessionGateway {
     this.sessions = ctx.get('sessions')
     this.sandboxPolicy = ctx.get('sandboxPolicy')
     this.agentPresets = ctx.get('agentPresets')
+    // 停止核查用的可选宿主服务：后台任务与子会话（票 13）。
+    this.jobs = ctx.get('jobs')
+    this.subagents = ctx.get('subagents')
     this.promptTimeoutMs =
       Number.isFinite(config.promptTimeoutMs) && config.promptTimeoutMs > 0 ? config.promptTimeoutMs : 0
     this.allowedRoots = Array.isArray(config.allowedRoots)
@@ -191,6 +195,238 @@ export class HostSessionGateway {
     }
   }
 
+  // ------------------------------------------------------------ 停止端口（票 13）
+
+  /**
+   * 请求取消一个活动会话。宿主返回 `accepted` 只表示取消已请求，不表示已停止；
+   * 冷会话返回 `session/not-found`（没有活动 Agent），子 agent ownership 会被拒绝。
+   * @param {{ sessionId: string }} request
+   * @returns {Promise<{ accepted: boolean, code?: string, message?: string }>}
+   */
+  async cancelSession({ sessionId } = {}) {
+    this.#assertAlive()
+    if (!nonEmptyString(sessionId)) {
+      throw new HubError('session-required', 'cancelSession 需要 sessionId', { status: 500 })
+    }
+    if (typeof this.sessionController.cancel !== 'function') {
+      return { accepted: false, code: 'host-cancel-unavailable', message: '宿主 sessionController 没有 cancel' }
+    }
+    try {
+      const value = await this.sessionController.cancel({ sessionId })
+      return { accepted: value?.accepted === true }
+    } catch (error) {
+      return { accepted: false, code: remoteErrorCode(error), message: remoteErrorMessage(error) }
+    }
+  }
+
+  /**
+   * 读取宿主被动状态：是否仍在运行、队列里还有哪些待处理输入、是否有待处理的宿主请求。
+   * 冷会话返回 `available:false`（没有活动 Agent，也就没有正在运行的回合）。
+   * @param {{ sessionId: string }} request
+   */
+  async inspectSession({ sessionId } = {}) {
+    this.#assertAlive()
+    if (!nonEmptyString(sessionId)) {
+      throw new HubError('session-required', 'inspectSession 需要 sessionId', { status: 500 })
+    }
+    if (typeof this.sessionController.state !== 'function') return { supported: false }
+    try {
+      const state = await this.sessionController.state({ sessionId })
+      // 没有活动 Agent 的冷会话：没有正在运行的回合，也没有可读的运行态队列。
+      if (state?.active === false) {
+        return {
+          supported: true,
+          available: false,
+          cold: true,
+          active: false,
+          running: false,
+          queue: null,
+          pendingInput: [],
+        }
+      }
+      return {
+        supported: true,
+        available: true,
+        active: state?.active === true,
+        running: state?.running === true,
+        queue: Array.isArray(state?.queue)
+          ? state.queue.map((item) => ({
+              itemId: item?.id ?? null,
+              rpcId: item?.rpcId ?? null,
+              placement: item?.placement ?? null,
+            }))
+          : null,
+        pendingInput: Array.isArray(state?.pendingInput) ? [...state.pendingInput] : [],
+      }
+    } catch (error) {
+      const code = remoteErrorCode(error)
+      if (code === 'session/not-found' || code === 'SESSION_QUERY_SESSION_NOT_FOUND') {
+        return {
+          supported: true,
+          available: false,
+          cold: true,
+          active: false,
+          running: false,
+          queue: null,
+          pendingInput: [],
+          code,
+        }
+      }
+      return { supported: true, error: { code, message: remoteErrorMessage(error) } }
+    }
+  }
+
+  /**
+   * 从宿主队列移除一个仍然 pending 的输入（`updateQueue` 的 remove）。
+   * 已被消费时会返回 `session/queue-item-not-found`；不能撤销已产生的动作。
+   * @param {{ sessionId: string, itemId: string }} request
+   */
+  async removePendingInput({ sessionId, itemId } = {}) {
+    this.#assertAlive()
+    if (!nonEmptyString(sessionId) || !nonEmptyString(itemId)) {
+      throw new HubError('queue-item-required', 'removePendingInput 需要 sessionId 与 itemId', { status: 500 })
+    }
+    if (typeof this.sessionController.updateQueue !== 'function') {
+      return { accepted: false, code: 'host-queue-removal-unavailable', message: '宿主 sessionController 没有 updateQueue' }
+    }
+    try {
+      const value = await this.sessionController.updateQueue({
+        sessionId,
+        itemId,
+        action: { kind: 'remove' },
+      })
+      return { accepted: value?.accepted === true }
+    } catch (error) {
+      return { accepted: false, code: remoteErrorCode(error), message: remoteErrorMessage(error) }
+    }
+  }
+
+  /**
+   * 等待会话空闲，用于“取消后短时间内收敛”的可选核实加速；超时不是停止证据。
+   * @param {{ sessionId: string, timeoutMs?: number }} request
+   */
+  async waitForSessionIdle({ sessionId, timeoutMs = 0 } = {}) {
+    this.#assertAlive()
+    if (!nonEmptyString(sessionId)) {
+      throw new HubError('session-required', 'waitForSessionIdle 需要 sessionId', { status: 500 })
+    }
+    if (typeof this.sessionController.wait !== 'function') return { supported: false }
+    try {
+      const value = await this.sessionController.wait(
+        timeoutMs > 0 ? { sessionId, timeoutMs } : { sessionId },
+      )
+      return { supported: true, reason: value?.reason ?? 'timeout', state: value?.state ?? null }
+    } catch (error) {
+      return { supported: true, reason: 'timeout', code: remoteErrorCode(error), message: remoteErrorMessage(error) }
+    }
+  }
+
+  /**
+   * 核查会话拥有的后台任务与子会话是否仍在运行。
+   * - 后台任务来自宿主 `ctx.jobs.list(owner)`（仅该会话拥有的未结束任务）；
+   * - 子会话来自宿主 `ctx.subagents.listDescendants(rootSessionId)` 的 `activity`。
+   * 缺少对应宿主服务时 `supported` 如实为 false，由服务层保持“核实中”。
+   * @param {{ sessionId: string }} request
+   */
+  async inspectBackground({ sessionId } = {}) {
+    this.#assertAlive()
+    if (!nonEmptyString(sessionId)) {
+      throw new HubError('session-required', 'inspectBackground 需要 sessionId', { status: 500 })
+    }
+    const jobsPort = this.#optionalService('jobs')
+    const subagentsPort = this.#optionalService('subagents')
+    const result = {
+      supported: { jobs: Boolean(jobsPort && typeof jobsPort.list === 'function'), subagents: Boolean(subagentsPort && typeof subagentsPort.listDescendants === 'function') },
+      jobs: [],
+      subagents: [],
+      errors: [],
+    }
+    if (result.supported.jobs) {
+      try {
+        const rows = jobsPort.list(sessionId) ?? []
+        result.jobs = rows
+          .filter((job) => job?.owner === sessionId && (job.status === 'running' || job.status === 'stopping'))
+          .map((job) => ({
+            id: job.id,
+            kind: job.kind ?? null,
+            label: job.label ?? null,
+            status: job.status,
+          }))
+      } catch (error) {
+        result.errors.push({ code: 'jobs-inspection-failed', message: remoteErrorMessage(error) })
+      }
+    }
+    if (result.supported.subagents) {
+      try {
+        const rows = await subagentsPort.listDescendants(sessionId)
+        result.subagents = (Array.isArray(rows) ? rows : [])
+          .filter((row) => row?.kind === 'child' && row.activity === 'running')
+          .map((row) => ({
+            sessionId: row.id,
+            activity: row.activity ?? null,
+            depth: row.depth ?? null,
+            path: row.path ?? null,
+          }))
+      } catch (error) {
+        result.errors.push({ code: 'subagents-inspection-failed', message: remoteErrorMessage(error) })
+      }
+    }
+    return result
+  }
+
+  /**
+   * 处置后台任务与子会话：杀掉该会话拥有的运行中后台任务，并中断运行中的子会话。
+   * 只处置核查到的运行项；失败项如实返回，不代表已停止。
+   * @param {{ sessionId: string }} request
+   */
+  async cancelBackground({ sessionId } = {}) {
+    this.#assertAlive()
+    if (!nonEmptyString(sessionId)) {
+      throw new HubError('session-required', 'cancelBackground 需要 sessionId', { status: 500 })
+    }
+    const result = {
+      jobs: { killed: [], failed: [] },
+      subagents: { interrupted: [], failed: [] },
+    }
+    const jobsPort = this.#optionalService('jobs')
+    const subagentsPort = this.#optionalService('subagents')
+    if (jobsPort && typeof jobsPort.kill === 'function') {
+      try {
+        const rows = (jobsPort.list(sessionId) ?? []).filter(
+          (job) => job?.owner === sessionId && (job.status === 'running' || job.status === 'stopping'),
+        )
+        for (const job of rows) {
+          try {
+            jobsPort.kill(job.id, sessionId, 'task stopped by user')
+            result.jobs.killed.push(job.id)
+          } catch (error) {
+            result.jobs.failed.push({ id: job.id, message: remoteErrorMessage(error) })
+          }
+        }
+      } catch (error) {
+        result.jobs.failed.push({ id: null, message: remoteErrorMessage(error) })
+      }
+    }
+    if (subagentsPort && typeof subagentsPort.interrupt === 'function' && typeof subagentsPort.listDescendants === 'function') {
+      try {
+        const rows = (await subagentsPort.listDescendants(sessionId)).filter(
+          (row) => row?.kind === 'child' && row.activity === 'running',
+        )
+        for (const row of rows) {
+          try {
+            subagentsPort.interrupt(row.id, { kind: 'user' })
+            result.subagents.interrupted.push(row.id)
+          } catch (error) {
+            result.subagents.failed.push({ sessionId: row.id, message: remoteErrorMessage(error) })
+          }
+        }
+      } catch (error) {
+        result.subagents.failed.push({ sessionId: null, message: remoteErrorMessage(error) })
+      }
+    }
+    return result
+  }
+
   dispose() {
     if (this.disposed) return
     this.disposed = true
@@ -209,6 +445,15 @@ export class HostSessionGateway {
 
   #assertAlive() {
     if (this.disposed) throw new Error('中枢 Host 网关已释放')
+  }
+
+  /** 可选宿主服务按调用时解析（服务可能晚于网关挂载/卸载）。 */
+  #optionalService(name) {
+    if (typeof this.ctx?.get === 'function') {
+      const current = this.ctx.get(name)
+      if (current !== undefined) return current
+    }
+    return this[name] ?? null
   }
 
   /** 写入 sandbox/mode 并核对；无法核对返回 false（服务层 fail closed）。 */
@@ -349,6 +594,17 @@ function realpathOrSelf(path) {
   } catch {
     return path
   }
+}
+
+/** 宿主 RemoteError 的稳定错误码（部分实现放在 data.code）。 */
+function remoteErrorCode(error) {
+  if (typeof error?.code === 'string' && error.code.trim() !== '') return error.code.trim()
+  if (typeof error?.data?.code === 'string' && error.data.code.trim() !== '') return error.data.code.trim()
+  return 'unknown-error'
+}
+
+function remoteErrorMessage(error) {
+  return String(error?.message ?? error)
 }
 
 /**

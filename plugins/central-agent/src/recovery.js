@@ -29,6 +29,9 @@ const PHASE_BY_STATUS = Object.freeze({
   approved: 'approved',
   implementing: 'implementation',
   needs_attention: 'attention',
+  stopping: 'stop',
+  stopped: 'stop',
+  stop_failed: 'attention',
   completed: 'completed',
 })
 
@@ -155,6 +158,18 @@ function taskIndexView(state, task, gaps) {
       message: '任务已进入派发/实施阶段但缺少工作区记录；不猜测目标路径',
     })
   }
+  const worktree = task.worktree ? { path: task.worktree.path ?? null, branch: task.worktree.branch ?? null } : null
+  const stop = task.stop
+    ? {
+        status: task.stop.status ?? null,
+        stopEpoch: task.stop.stopEpoch ?? null,
+        fence: task.stop.fence === true,
+        issueCount: Array.isArray(task.stop.verification?.issues)
+          ? task.stop.verification.issues.length
+          : 0,
+        updatedAt: task.stop.updatedAt ?? null,
+      }
+    : null
   return {
     taskId: task.id,
     title: truncate(task.title, MAX_TITLE),
@@ -164,7 +179,8 @@ function taskIndexView(state, task, gaps) {
     planVersion: task.plan?.version ?? null,
     activeApprovalId: task.activeApprovalId ?? null,
     currentAttempt,
-    worktree: task.worktree ? { path: task.worktree.path ?? null, branch: task.worktree.branch ?? null } : null,
+    worktree,
+    stop,
     latestResult: latestResultView(state, task),
     attentionCode: task.attention?.code ?? null,
     updatedAt: task.updatedAt ?? null,
@@ -250,6 +266,35 @@ function decisionView(state, task) {
         actions: [],
         ask: truncate(task.attention?.message, MAX_MESSAGE),
         askedAt: task.attention?.askedAt ?? base.askedAt,
+      }
+    case 'stopping':
+      return {
+        ...base,
+        kind: 'stop-verification',
+        kinds: ['stop-verification'],
+        actions: ['verify-stop'],
+        ask: '停止请求已记录，取消已请求但尚未取得停止证据；需要再次核实',
+        askedAt: task.stop?.updatedAt ?? base.askedAt,
+      }
+    case 'stopped':
+      return {
+        ...base,
+        kind: 'stopped',
+        kinds: ['stopped'],
+        actions: ['resume-task'],
+        ask: '任务已确认停止；不会自动回滚已产生的改动，可显式恢复或放弃',
+        askedAt: task.stop?.updatedAt ?? base.askedAt,
+      }
+    case 'stop_failed':
+      return {
+        ...base,
+        kind: 'stop-failed',
+        kinds: ['stop-failed'],
+        actions: ['retry-stop', 'resume-task'],
+        ask:
+          truncate(task.attention?.message, MAX_MESSAGE) ??
+          '无法确认任务已停止；禁止继续派发，需用户决定重试停止或放弃',
+        askedAt: task.stop?.updatedAt ?? base.askedAt,
       }
     default:
       return null
@@ -413,8 +458,8 @@ export function buildRecoveryPackage(state, options = {}) {
     version: RECOVERY_VERSION,
     generatedAt: now,
     capabilities: {
-      // 未实现能力如实标注；恢复包不声称已做崩溃对账或停止核查。
-      stop: false,
+      // 票 13 已实现停止请求、核实与恢复；崩溃对账与知识上下文仍未实现。
+      stop: true,
       crashReconciliation: false,
       knowledgeContext: false,
     },
@@ -475,8 +520,11 @@ function collectRecentStops(tasks) {
       taskId: task.id,
       status: stop.status ?? null,
       stopEpoch: stop.stopEpoch ?? null,
+      fence: stop.fence === true,
       attemptId: stop.attemptId ?? null,
-      at: stop.at ?? null,
+      issueCount: Array.isArray(stop.verification?.issues) ? stop.verification.issues.length : 0,
+      updatedAt: stop.updatedAt ?? stop.requestedAt ?? null,
+      at: stop.updatedAt ?? stop.requestedAt ?? null,
     })
   }
   return stops.sort((a, b) => String(b.at ?? '').localeCompare(String(a.at ?? '')))
