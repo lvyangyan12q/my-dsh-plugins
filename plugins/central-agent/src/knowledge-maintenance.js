@@ -26,7 +26,7 @@ import { HubError, ConflictError, NotFoundError, ValidationError } from './error
 import { appendHistory } from './history.js'
 import { createIndexConsistencyChecker } from './index-consistency.js'
 import { contentHash } from './knowledge-writer.js'
-import { DEFAULT_NOTIFICATION_MERGE_WINDOW_MS, recordNotification } from './notifications.js'
+import { DEFAULT_NOTIFICATION_MERGE_WINDOW_MS } from './notifications.js'
 
 export const MAINTENANCE_VERSION = 1
 
@@ -291,7 +291,6 @@ export class KnowledgeMaintenanceCoordinator {
       })
     }
     record.policy = { path: policy.path, readAt: policy.readAt }
-    record.status = MAINTENANCE_STATUS.REJECTED
 
     // 2. 写入端口/校验端口就绪。
     if (!this.writer) {
