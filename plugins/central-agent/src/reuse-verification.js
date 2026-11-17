@@ -16,7 +16,10 @@
  *
  * 本模块不做存储写入、不调用会话、不读写知识文件；查询是纯函数，便于单测。
  */
-import { knowledgeEffectView } from './knowledge-effect.js'
+import { randomUUID } from 'node:crypto'
+import { BadRequestError, NotFoundError, ValidationError } from './errors.js'
+import { appendHistory } from './history.js'
+import { collectTaskKnowledgeEffects, knowledgeEffectView, normalizeKnowledgeEffect } from './knowledge-effect.js'
 
 export const REUSE_VERIFICATION_VERSION = 1
 
@@ -407,3 +410,150 @@ export function pickMaintenanceRecord(state, { maintenanceId = null, taskId = nu
   if (applied.length > 0) return applied[0]
   return records.sort((a, b) => String(b.requestedAt ?? '').localeCompare(String(a.requestedAt ?? '')))[0] ?? null
 }
+
+/**
+ * 知识复用编排（票 24）：查询、可选提醒与效果标注的存储边界。
+ *
+ * 只做「读存储 → 纯函数 → 必要时追加任务事实/通知」；任务视图组装仍由 hub-service 负责，
+ * 这样可以保持 `hub-service.js` 只做应用边界。所有写入都**不改任务业务状态**：
+ * - 效果标注只追加 `knowledgeEffects` 表、`task.knowledgeEffectIds` 与一条 history；
+ * - 复用提醒只追加一条 `decision` 通知（复用票 11 的 `taskId:type` 窗口去重）。
+ */
+export class KnowledgeReuseCoordinator {
+  /**
+   * @param {object} options
+   * @param {object} options.store 任务存储
+   * @param {{ now: () => string }} options.clock 时钟
+   * @param {object} [options.ids] 标识生成（`knowledgeEffect` / `history`）
+   * @param {{ source?: object | null } | null} [options.knowledge] 知识接入（用于判断知识源是否可用）
+   * @param {Function | null} [options.notify] 关键事件通知端口：(stateDraft, event) => void
+   */
+  constructor({ store, clock, ids, knowledge = null, notify = null } = {}) {
+    if (!store) throw new Error('KnowledgeReuseCoordinator 需要任务存储（store）')
+    this.store = store
+    this.clock = clock
+    this.ids = ids ?? {}
+    this.source = knowledge && typeof knowledge.source === 'object' ? knowledge.source : null
+    this.notify = typeof notify === 'function' ? notify : null
+  }
+
+  /** 知识复用查询（只读；未知任务/维护记录 404，缺查询目标 400）。 */
+  async getReuse({ taskId = null, maintenanceId = null } = {}) {
+    const state = await this.store.read()
+    const cleanTaskId = nonEmptyString(taskId) ? taskId.trim() : null
+    const cleanMaintenanceId = nonEmptyString(maintenanceId) ? maintenanceId.trim() : null
+    if (cleanTaskId === null && cleanMaintenanceId === null) {
+      throw new BadRequestError('knowledge-reuse-target-required', '查询知识复用需要 taskId 或 maintenanceId', {
+        details: { field: 'taskId' },
+      })
+    }
+    if (cleanTaskId !== null && !state.tasks?.[cleanTaskId]) {
+      throw new NotFoundError('task-not-found', `未知任务：${cleanTaskId}`)
+    }
+    if (cleanMaintenanceId !== null && !state.knowledgeMaintenance?.[cleanMaintenanceId]) {
+      throw new NotFoundError('knowledge-maintenance-not-found', `未知知识维护记录：${cleanMaintenanceId}`)
+    }
+    const maintenance =
+      cleanMaintenanceId !== null
+        ? state.knowledgeMaintenance[cleanMaintenanceId]
+        : pickMaintenanceRecord(state, { taskId: cleanTaskId })
+    return buildReuseVerification(state, {
+      maintenance,
+      now: this.clock.now(),
+      knowledgeSource: { connected: Boolean(this.source) },
+    })
+  }
+
+  /**
+   * 复用提醒（只读查询 + 一条 decision 通知）：维护后未引用任务数达到阈值时提醒。
+   * 知识源降级或维护未应用时不提醒（查询结果已如实报告缺口）。
+   */
+  async check({ taskId = null, maintenanceId = null, threshold = 3 } = {}) {
+    const verification = await this.getReuse({ taskId, maintenanceId })
+    const limit = Number.isFinite(threshold) && threshold >= 1 ? Math.floor(threshold) : 3
+    const unreferenced = verification.summary.unreferencedTaskCount
+    if (verification.claims.reason !== 'no-subsequent-reference' || unreferenced < limit || !this.notify) {
+      return { verification, notification: null }
+    }
+    const at = this.clock.now()
+    let notificationId = null
+    await this.store.mutate((state) => {
+      const result = this.notify(state, {
+        taskId: verification.maintenance.taskId,
+        type: 'decision',
+        kind: 'knowledge-reuse-not-observed',
+        title: '知识维护后未观察到后续复用',
+        detail: `维护后 ${unreferenced} 个任务均未引用被更新文件：${verification.maintenance.modifiedFiles
+          .slice(0, 3)
+          .join('、')}；未宣称复用成功，不自动重试、不修改知识。`,
+        at,
+      })
+      notificationId = result?.notificationId ?? null
+    })
+    return {
+      verification,
+      notification: {
+        kind: 'knowledge-reuse-not-observed',
+        taskId: verification.maintenance.taskId,
+        notificationId,
+        unreferencedTaskCount: unreferenced,
+      },
+    }
+  }
+
+  /**
+   * 记录效果标注：只追加任务事实（不改任务状态与更新时间）；返回 `{ effect, taskId }`。
+   * 非 `unknown` 结论必须有证据；`maintenanceIds[]` 必须指向已存在的维护记录。
+   */
+  async recordEffect(taskId, input = {}) {
+    if (!nonEmptyString(taskId)) {
+      throw new BadRequestError('task-id-required', '记录知识效果需要 taskId', { details: { field: 'taskId' } })
+    }
+    const cleanTaskId = taskId.trim()
+    const state = await this.store.read()
+    if (!state.tasks?.[cleanTaskId]) throw new NotFoundError('task-not-found', `未知任务：${cleanTaskId}`)
+    const normalized = normalizeKnowledgeEffect({ ...input, taskId: cleanTaskId })
+    for (const maintenanceId of normalized.maintenanceIds) {
+      if (!state.knowledgeMaintenance?.[maintenanceId]) {
+        throw new ValidationError(
+          'knowledge-effect-maintenance-not-found',
+          `效果记录引用了未知知识维护记录：${maintenanceId}`,
+          { details: { field: 'maintenanceIds', maintenanceId } },
+        )
+      }
+    }
+    const at = this.clock.now()
+    const id =
+      typeof this.ids?.knowledgeEffect === 'function' ? this.ids.knowledgeEffect() : `knowledge-effect-${randomUUID()}`
+    await this.store.mutate((draft) => {
+      const current = draft.tasks[cleanTaskId]
+      if (!current) return
+      draft.knowledgeEffects ??= {}
+      draft.knowledgeEffects[id] = { ...normalized, id, at }
+      current.knowledgeEffectIds ??= []
+      current.knowledgeEffectIds.push(id)
+      appendHistory(draft, {
+        id: typeof this.ids?.history === 'function' ? this.ids.history() : `history-${randomUUID()}`,
+        kind: 'knowledge-effect-recorded',
+        taskId: cleanTaskId,
+        at,
+        summary: `效果标注：${normalized.outcome}（来源 ${normalized.source}，证据 ${normalized.evidence.length} 条）`,
+      })
+    })
+    const next = await this.store.read()
+    return { effect: knowledgeEffectView(next.knowledgeEffects?.[id] ?? null), taskId: cleanTaskId }
+  }
+
+  /** 任务效果记录汇总（只读；未知任务 404）。 */
+  async getEffect(taskId) {
+    if (!nonEmptyString(taskId)) {
+      throw new BadRequestError('task-id-required', '查询知识效果需要 taskId', { details: { field: 'taskId' } })
+    }
+    const cleanTaskId = taskId.trim()
+    const state = await this.store.read()
+    const task = state.tasks?.[cleanTaskId]
+    if (!task) throw new NotFoundError('task-not-found', `未知任务：${cleanTaskId}`)
+    return collectTaskKnowledgeEffects(state, task)
+  }
+}
+

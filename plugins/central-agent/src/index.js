@@ -66,6 +66,7 @@ export {
   matchesMaintainedFile,
   normalizeReusePath,
   pickMaintenanceRecord,
+  KnowledgeReuseCoordinator,
   REUSE_VERIFICATION_VERSION,
   REUSE_CLAIM_REASONS,
 } from './reuse-verification.js'
