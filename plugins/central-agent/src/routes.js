@@ -160,6 +160,9 @@ export async function handleRoute(name, service, request, unavailableReason = nu
           const result = await service.startImplementation(requireTaskId(body), {
             planVersion: body.planVersion,
             workspace: body.workspace,
+            // 票 20：跨工作区总任务可用 workspaces / subtaskIds 收窄到批准范围（不能扩大）。
+            workspaces: body.workspaces,
+            subtaskIds: body.subtaskIds,
             scopeSummary: body.scopeSummary,
             baselinePolicy: body.baselinePolicy,
             handoffReason: body.handoffReason,

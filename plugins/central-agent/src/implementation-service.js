@@ -205,11 +205,12 @@ export class ImplementationCoordinator {
     const task = requireTask(state, id)
     // 停止栅栏优先于批准/状态判断：停止后禁止开始实施（票 13）。
     assertDispatchAllowed(task, { action: 'start-implementation' })
-    // 票 19：跨工作区总任务的实施、联调与集成属票 20，未实现；不得以单工作区 worktree 兜底。
+    // 票 20：跨工作区总任务由 hub-service 路由到跨工作区执行协调器；这里 fail closed，
+    // 不能以单工作区 worktree 兜底（否则会丢失逐子任务 worktree/批准范围）。
     if (task.kind === 'cross-workspace') {
       throw new ConflictError(
-        'cross-workspace-implementation-not-supported',
-        '跨工作区实施、联调与集成属票 20，未实现；当前只完成统一方案与批准范围绑定',
+        'cross-workspace-requires-hub-routing',
+        '跨工作区实施必须经由中枢服务的跨工作区执行协调器；不能以单工作区 worktree 兜底',
         { details: { taskId: id, status: task.status } },
       )
     }

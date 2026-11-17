@@ -134,8 +134,14 @@ export function collectTaskSubtasks(state, task) {
 
 /** 子任务视图：只给工作区、尝试/会话绑定、结论摘要与失败事实，不含完整转录。 */
 export function subtaskView(state, subtask) {
-  const attemptId = subtask.currentAttemptId ?? null
+  // 票 20：实施阶段优先使用实施尝试，分析阶段使用当前分析尝试。
+  const execution = subtask.execution ?? null
+  const attemptId = execution?.attemptId ?? subtask.currentAttemptId ?? null
   const attempt = attemptId !== null ? (state?.attempts?.[attemptId] ?? null) : null
+  // 票 20：跨工作区实施/审查/集成事实（分析阶段为空），视图只给阶段、worktree、
+  // 审查结论与失败事实，不复制完整报告正文。
+  const review = execution?.review ?? null
+  const latestRound = (review?.rounds ?? []).at(-1) ?? null
   return {
     id: subtask.id,
     taskId: subtask.taskId,
@@ -158,8 +164,41 @@ export function subtaskView(state, subtask) {
     knowledgeUsage: knowledgeUsageView(subtask.knowledgeUsage),
     knowledgeUsageStatus: subtask.knowledgeUsage?.status ?? null,
     failure: subtask.failure ? { ...subtask.failure } : null,
-    startedAt: attempt?.startedAt ?? null,
+    // 票 20：实施阶段事实。
+    executionStatus: execution?.status ?? null,
+    executionPhase: execution ? subtaskExecutionPhase(execution.status) : null,
+    implementationSessionId: execution?.sessionId ?? null,
+    implementationSandboxEnforced: execution?.sandboxEnforced ?? null,
+    worktree: execution?.worktree ? { ...execution.worktree } : null,
+    reviewVerdict: latestRound?.verdict ?? null,
+    reviewId: latestRound?.reviewId ?? null,
+    reviewRound: latestRound?.round ?? null,
+    executionError: execution?.error ? { ...execution.error } : null,
+    startedAt: attempt?.startedAt ?? execution?.startedAt ?? null,
     updatedAt: subtask.updatedAt ?? null,
+  }
+}
+
+/** 子任务执行阶段（与 `cross-workspace-execution.js` 的映射保持一致）。 */
+export function subtaskExecutionPhase(status) {
+  switch (status) {
+    case 'dispatching':
+      return 'dispatch'
+    case 'implementing':
+    case 'rework_running':
+      return 'implementation'
+    case 'review_pending':
+    case 'review_running':
+      return 'review'
+    case 'reviewed':
+      return 'reviewed'
+    case 'failed':
+    case 'needs_attention':
+      return 'attention'
+    case 'stopped':
+      return 'stopped'
+    default:
+      return null
   }
 }
 
