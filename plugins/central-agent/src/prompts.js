@@ -313,6 +313,77 @@ export function buildImplementationReviewPrompt({
   return lines.join('\n')
 }
 
+/**
+ * 独立复盘提示词（票 22）：复盘会话独立于执行者与审查者，只接收**不可变报告事件与
+ * 审查结论的引用与摘要**，不接收完整转录。输出必须是结构化 JSON 草稿，区分
+ * 「可确认结果 / 原因假设 / 可复用候选」；政策不可读时暂停知识提炼并明确标注。
+ */
+export function buildRetrospectivePrompt({ task, facts, knowledge = null, limits = null } = {}) {
+  const basis = knowledge && typeof knowledge === 'object' ? knowledge : { status: 'degraded', gaps: [] }
+  const degraded = basis.status !== 'grounded'
+  const lines = [
+    '你是中枢任务的独立复盘会话，独立于执行会话与审查会话。',
+    '本任务已通过独立审查并交付；你的产出是供用户确认的**复盘草稿**，不是新任务、不是实现。',
+    '',
+    '复盘对象（只读）：',
+    `任务：${task?.title ?? ''}`,
+    `任务需求：${task?.description ?? ''}`,
+    '',
+    '不可变事实（报告事件、实施审查轮次、审查结论与验收事实；只有引用与摘要，不含完整转录）：',
+    JSON.stringify(facts ?? null, null, 2),
+    '',
+    '知识政策状态：',
+  ]
+  if (degraded) {
+    lines.push(
+      '状态：无知识依据（知识政策不可读）。',
+      '降级要求：暂停知识提炼。`causalHypotheses` 与 `reusableCandidates` 必须输出为空数组；',
+      '只记录可确认结果与缺口说明，并在草稿中明确标注「无知识依据，不可作为知识候选」。',
+      '不得编造知识约束、不得把推测写成知识候选、不得自行修复或补写知识政策/索引。',
+    )
+  } else {
+    lines.push(
+      `状态：已读取知识政策（路径：${basis.policy?.path ?? '未知'}；读取于 ${basis.policy?.readAt ?? '未知'}）。`,
+      `政策摘要：${basis.policy?.summary ?? '（无摘要）'}`,
+      '可复用候选必须能追溯到上面的事实引用（`ref`），并且只写政策允许的经验；不得把推测写成已确认知识。',
+    )
+  }
+  const gapList = Array.isArray(basis.gaps) ? basis.gaps : []
+  if (gapList.length > 0) {
+    lines.push('已知知识缺口：')
+    for (const gap of gapList.slice(0, 8)) {
+      lines.push(`- ${gap.code}：${gap.message ?? '不可读'}（${gap.path ?? '未知路径'}）`)
+    }
+  }
+  lines.push(
+    '',
+    '边界：',
+    '- 只读复盘：不得修改任何文件（禁止创建、修改、删除），禁止 git 写操作；禁止外部副作用。',
+    '- 不写 Vault / Wiki / 索引 / 报告目录，不触发知识维护；确认只由用户动作产生。',
+    '- 只依据上面的事实与审查结论；不复制完整转录、不输出长段命令日志。',
+    '- 每条不超过 300 字；最多 12 条。',
+    '',
+    '完成后输出且仅输出一个 JSON 代码块，结构：',
+    JSON_FENCE,
+    JSON.stringify(
+      {
+        kind: 'retrospective',
+        confirmedResults: [{ text: '可确认结果（事实，来自报告/审查结论）', ref: 'report:report-1（可选，取上面事实的 ref）' }],
+        causalHypotheses: [{ text: '原因假设（明确是推测）', basis: '支撑该假设的事实' }],
+        reusableCandidates: [{ text: '可复用候选（政策可读时）', scope: 'global 或 project', ref: 'review:review-1（可选）' }],
+        gaps: ['未确认或缺失的信息'],
+      },
+      null,
+      2,
+    ),
+    '```',
+  )
+  if (limits && typeof limits === 'object') {
+    lines.push('', `条数上限：${limits.maxItems ?? 12}；单条字数上限：${limits.maxTextChars ?? 300}。`)
+  }
+  return lines.join('\n')
+}
+
 /** 自动返工提示词：把审查阻断项交回**原实施会话**，仍限制在同一 worktree 与批准范围。 */
 export function buildReworkPrompt({ description, worktree, approval, issues, round, maxReworks }) {
   return [

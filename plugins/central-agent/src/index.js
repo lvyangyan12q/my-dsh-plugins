@@ -8,9 +8,11 @@
  * 本包已实现「指定工作区 → 只读分析 → 独立只读审查 → 用户接受」、「向原任务可靠补充
  * 要求/回答问题」、「方案批准 → 显式开始修改 → 确认基线、创建/复用 worktree → 受限实施
  * 会话 → 实施结果独立只读审查 → 原批准范围内自动返工一轮并复审」、「换中枢会话 →
- * 恢复包 + 通知分级」、「输入投递中断后的恢复对账（重启时自动跑一次）」与
- * 「按 Wiki 索引提供最小背景包」六个切片。
- * 停止（13）、验收/集成（15）、清理（16）、崩溃对账（18）、跨工作区（19/20）属后续票据，未实现。
+ * 恢复包 + 通知分级」、「输入投递中断后的恢复对账（重启时自动跑一次）」、
+ * 「按 Wiki 索引提供最小背景包」与「审查通过/验收后的独立复盘草稿 + 用户确认只写任务记录」
+ * 七个切片。
+ * 停止（13）、验收/集成（15）、清理（16）、崩溃对账（18）、跨工作区（19/20）、
+ * 知识维护（23）与知识复用验证（24）属后续票据，未实现。
  */
 import { join } from 'node:path'
 import { createTaskStore } from './task-store.js'
@@ -36,6 +38,14 @@ export { registerRoutes }
 export { createGitWorktreePort }
 export { createFileKnowledgeSource }
 export { buildKnowledgeContext, DEFAULT_KNOWLEDGE_LIMITS }
+export { RetrospectiveCoordinator } from './retrospective-service.js'
+export {
+  buildRetrospectiveFacts,
+  composeRetrospectiveRecord,
+  parseRetrospectiveDraft,
+  retrospectiveContentHash,
+  retrospectiveView,
+} from './retrospective-draft.js'
 export { buildRecoveryPackage, RECOVERY_VERSION } from './recovery.js'
 export {
   recordNotification,
@@ -102,9 +112,12 @@ export function createService(config = {}) {
     implementationSandboxMode: deps.implementationSandboxMode ?? config.implementationSandboxMode ?? null,
     notificationMergeWindowMs: deps.notificationMergeWindowMs ?? config.notificationMergeWindowMs ?? undefined,
     knowledge: deps.knowledge ?? resolveKnowledgeConfig(config),
+    retrospective: deps.retrospective ?? config.retrospective ?? null,
   })
   // 票 17：启动后异步执行一次投递恢复；失败不阻塞插件加载，也不影响对外可用。
   void service.recoverDeliveries().catch(() => {})
+  // 票 22：启动后异步补派已登记未派发的复盘（单并发；失败只记录在复盘自身）。
+  void service.runRetrospectives().catch(() => {})
   return service
 }
 
@@ -134,9 +147,17 @@ export function createHostService(host, config = {}) {
   const dataDir = resolveHostDataDir(host, config)
   if (!dataDir) throw new Error('缺少中枢数据目录（config.dataDir 或 profileContext）')
   let service = null
+  // 票 22：回合结束后的后台复盘运行器。fire-and-forget：不阻塞回合结束回传，失败不改变任务结果。
+  const runRetrospectives = () => {
+    void service?.runRetrospectives().catch(() => {})
+  }
   const gateway = createHostGateway(host, {
     config,
-    onTurnEnd: (sessionId, payload) => service?.onSessionTurnEnd(sessionId, payload),
+    onTurnEnd: (sessionId, payload) => {
+      const handled = service?.onSessionTurnEnd(sessionId, payload)
+      if (handled && typeof handled.then === 'function') return handled.finally(runRetrospectives)
+      return handled
+    },
     onSessionEvent: (sessionId, event) => service?.onSessionEvent(sessionId, event),
   })
   try {
@@ -153,10 +174,13 @@ export function createHostService(host, config = {}) {
       implementationSandboxMode: config.implementationSandboxMode ?? null,
       notificationMergeWindowMs: config.notificationMergeWindowMs ?? undefined,
       knowledge: resolveKnowledgeConfig(config),
+      retrospective: config.retrospective ?? null,
     })
     // 票 17：用真实 Host 服务组装后先做一次投递恢复（与创建会话等动作不并发冲突：
     // 恢复完成前不会自动开启新的派发，新派发由调用方显式触发）。
     void service.recoverDeliveries().catch(() => {})
+    // 票 22：启动后异步补派已登记未派发的复盘。
+    void service.runRetrospectives().catch(() => {})
     return { gateway, service, dataDir }
   } catch (error) {
     gateway.dispose()
