@@ -2,7 +2,7 @@
  * 版本化 JSON 任务存储：单文件 `state.json`，原子替换（tmp + rename），
  * 写入串行化。数据目录由调用方注入（profile 数据目录或测试临时目录）。
  *
- * 逻辑表：tasks / attempts / messages / reports / reviews。只保存中枢事实
+ * 逻辑表：tasks / attempts / messages / reports / reviews / approvals。只保存中枢事实
  * （摘要、引用、状态），执行会话完整转录不进入本存储。
  */
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
@@ -15,7 +15,15 @@ export const STORE_VERSION = 1
 const clone = (value) => structuredClone(value)
 
 export function createEmptyState() {
-  return { version: STORE_VERSION, tasks: {}, attempts: {}, messages: {}, reports: {}, reviews: {} }
+  return {
+    version: STORE_VERSION,
+    tasks: {},
+    attempts: {},
+    messages: {},
+    reports: {},
+    reviews: {},
+    approvals: {},
+  }
 }
 
 /**
@@ -57,7 +65,7 @@ export function createTaskStore({ dir } = {}) {
     if (!parsed.tasks || typeof parsed.tasks !== 'object') {
       throw new HubError('store/corrupt', `任务存储缺少 tasks 对象：${file}`, { status: 500 })
     }
-    for (const table of ['attempts', 'messages', 'reports', 'reviews']) {
+    for (const table of ['attempts', 'messages', 'reports', 'reviews', 'approvals']) {
       if (!parsed[table] || typeof parsed[table] !== 'object') parsed[table] = {}
     }
     data = parsed

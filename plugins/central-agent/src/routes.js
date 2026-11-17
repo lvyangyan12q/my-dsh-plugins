@@ -12,9 +12,11 @@ export const ROUTES = [
   { name: 'tasks', method: 'GET', path: '/api/central-agent/tasks' },
   { name: 'task', method: 'GET', path: '/api/central-agent/task' },
   { name: 'accept', method: 'POST', path: '/api/central-agent/accept' },
+  { name: 'approve', method: 'POST', path: '/api/central-agent/approve' },
+  { name: 'implement', method: 'POST', path: '/api/central-agent/implement' },
 ]
 
-const POST_ROUTES = new Set(['submit', 'accept'])
+const POST_ROUTES = new Set(['submit', 'accept', 'approve', 'implement'])
 const DEFAULT_UNAVAILABLE = '中枢服务未配置（缺少任务存储或会话网关）'
 
 const json = (status, body) => Response.json(body, { status })
@@ -90,6 +92,25 @@ export async function handleRoute(name, service, request, unavailableReason = nu
         case 'accept': {
           const task = await service.acceptResult(requireTaskId(body), { by: body.by, note: body.note })
           return json(200, { task })
+        }
+        case 'approve': {
+          const result = await service.approvePlan(requireTaskId(body), {
+            planVersion: body.planVersion,
+            scopeSummary: body.scopeSummary,
+            workspaces: body.workspaces,
+            actionId: body.actionId ?? body.grantedBy?.actionId,
+          })
+          return json(200, result)
+        }
+        case 'implement': {
+          const result = await service.startImplementation(requireTaskId(body), {
+            planVersion: body.planVersion,
+            workspace: body.workspace,
+            scopeSummary: body.scopeSummary,
+            baselinePolicy: body.baselinePolicy,
+            handoffReason: body.handoffReason,
+          })
+          return json(200, result)
         }
         default:
           return json(404, { code: 'unknown-route' })
