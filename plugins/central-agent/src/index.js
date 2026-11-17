@@ -85,6 +85,7 @@ export function createHostService(host, config = {}) {
   const gateway = createHostGateway(host, {
     config,
     onTurnEnd: (sessionId, payload) => service?.onSessionTurnEnd(sessionId, payload),
+    onSessionEvent: (sessionId, event) => service?.onSessionEvent(sessionId, event),
   })
   try {
     service = new CentralAgentService({

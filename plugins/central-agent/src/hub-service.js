@@ -19,6 +19,13 @@ import { inspectWorkspace, pathKey, samePath } from './workspace.js'
 import { assertActionAllowed } from './read-only-policy.js'
 import { buildAnalysisPrompt, buildReviewPrompt } from './prompts.js'
 import { parseAnalysisReport, parseReviewVerdict } from './report-parser.js'
+import {
+  collectTaskFollowups,
+  createFollowupService,
+  followupMessageView,
+  questionView,
+} from './followup-service.js'
+import { appendHistory, taskHistoryView } from './history.js'
 
 const ANALYSIS = 'analysis'
 const READ_ONLY_SANDBOX = 'read-only'
@@ -77,6 +84,13 @@ export class CentralAgentService {
     this.inspector = inspector
     // 审查调度端口：默认派发独立只读审查会话；宿主/测试可注入替代实现。
     this.reviewScheduler = typeof reviewScheduler === 'function' ? reviewScheduler : null
+    // 补充要求通道：消息状态机、去重、问题呈现与回执证据（票 10）。
+    this.followup = createFollowupService({
+      store: this.store,
+      gateway: this.gateway,
+      clock: this.clock,
+      ids: this.ids,
+    })
   }
 
   // ---------------------------------------------------------------- 用户指令
@@ -176,7 +190,7 @@ export class CentralAgentService {
   async listTasks() {
     const state = await this.store.read()
     return Object.values(state.tasks)
-      .map((task) => this.#summaryView(task))
+      .map((task) => this.#summaryView(task, state))
       .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
   }
 
@@ -215,6 +229,39 @@ export class CentralAgentService {
     return this.#taskView(next, taskId)
   }
 
+  /**
+   * 对已有任务补充约束、纠正方向或回答执行会话的问题（票 10）。
+   * 投递到原任务绑定的执行会话；返回消息状态视图与更新后的任务视图。
+   * @param {string} taskId
+   * @param {{ messageId?: string, content: string, kind?: string, questionId?: string }} input
+   */
+  async addFollowup(taskId, input = {}) {
+    const result = await this.followup.submitFollowup({ ...input, taskId })
+    const state = await this.store.read()
+    return { ...result, task: this.#taskView(state, result.taskId) }
+  }
+
+  /**
+   * 接收宿主会话事件：`user/message` 的 rpcId 命中补充消息时，记录模型可见证据（seen）。
+   * 真实适配器在 Host 网关的 `session/event` 上调用；测试可直接注入事件。
+   * @param {string} sessionId
+   * @param {object} event
+   */
+  async onSessionEvent(sessionId, event = {}) {
+    return this.followup.onSessionEvent(sessionId, event)
+  }
+
+  /** 查询任务的补充消息与问题（含消息状态历史），未知任务 404。 */
+  async getFollowups(taskId) {
+    if (!nonEmptyString(taskId)) {
+      throw new BadRequestError('task-id-required', '查询补充要求需要 taskId', { details: { field: 'taskId' } })
+    }
+    const state = await this.store.read()
+    const task = state.tasks[taskId]
+    if (!task) throw new NotFoundError('task-not-found', `未知任务：${taskId}`)
+    return collectTaskFollowups(state, task)
+  }
+
   /** 校验某个执行尝试上的动作是否被允许（只读尝试拒绝实施类动作）。 */
   async assertAction(target, action) {
     const state = await this.store.read()
@@ -240,8 +287,26 @@ export class CentralAgentService {
     }
     const state = await this.store.read()
     const attempt = Object.values(state.attempts).find((item) => item.sessionId === sessionId) ?? null
-    if (!attempt) return { outcome: 'ignored', reason: 'unknown-session' }
+    if (!attempt) {
+      await this.#recordHistory({
+        kind: 'unknown-session-report',
+        sessionId,
+        requestId: nonEmptyString(payload.requestId) ? payload.requestId : null,
+      })
+      return { outcome: 'ignored', reason: 'unknown-session' }
+    }
+    // 补充消息自身的回合结束：只记录消费证据，不按分析/审查报告处理。
+    const followupTurn = await this.followup.onTurnEnd(attempt, payload)
+    if (followupTurn) return followupTurn
     if (nonEmptyString(payload.requestId) && attempt.requestId && payload.requestId !== attempt.requestId) {
+      await this.#recordHistory({
+        kind: 'request-mismatch-report',
+        taskId: attempt.taskId,
+        attemptId: attempt.id,
+        sessionId,
+        requestId: payload.requestId,
+        summary: this.#reportSummary(attempt, payload.finalText),
+      })
       return { outcome: 'ignored', reason: 'request-mismatch' }
     }
     // 原子认领 running 尝试：并发/重复的回合结束事实只有第一个能进入处理。
@@ -251,7 +316,17 @@ export class CentralAgentService {
       target.status = 'processing'
       return true
     })
-    if (!claimed) return { outcome: 'ignored', reason: 'attempt-not-running' }
+    if (!claimed) {
+      await this.#recordHistory({
+        kind: 'duplicate-or-late-report',
+        taskId: attempt.taskId,
+        attemptId: attempt.id,
+        sessionId,
+        requestId: nonEmptyString(payload.requestId) ? payload.requestId : null,
+        summary: this.#reportSummary(attempt, payload.finalText),
+      })
+      return { outcome: 'ignored', reason: 'attempt-not-running' }
+    }
 
     try {
       const reason = payload.reason?.kind ?? 'unknown'
@@ -278,8 +353,49 @@ export class CentralAgentService {
   // ---------------------------------------------------------------- 内部
 
   async #completeAnalysis(attempt, finalText) {
+    // 执行会话在输出中回执已处理的补充消息：只有存在 seen 证据才推进到 processed。
+    const acknowledgement = await this.followup.recordAcknowledgements(attempt, finalText)
     const parsed = parseAnalysisReport(finalText)
     if (!parsed.ok) {
+      if (parsed.code === 'report-unstructured') {
+        // 执行会话提问：经中枢呈现，保持尝试运行等待用户回复。
+        const question = await this.followup.recordQuestionFromText(attempt, finalText)
+        if (question) {
+          const state = await this.store.read()
+          return {
+            outcome: 'question_recorded',
+            question: questionView(state.questions[question.questionId]),
+            task: this.#taskView(state, question.taskId),
+          }
+        }
+        // 只是补充回执、没有分析结论：本回合不结束尝试，等待后续回合。
+        if (acknowledgement.advanced.length > 0) {
+          const at = this.clock.now()
+          const historyId = typeof this.ids.history === 'function' ? this.ids.history() : this.ids.message()
+          await this.store.mutate((state) => {
+            const current = state.attempts[attempt.id]
+            if (current && current.status === 'processing') current.status = 'running'
+            const task = state.tasks[attempt.taskId]
+            if (task) task.updatedAt = at
+            appendHistory(state, {
+              id: historyId,
+              kind: 'followup-turn-without-report',
+              taskId: attempt.taskId,
+              attemptId: attempt.id,
+              sessionId: attempt.sessionId,
+              requestId: attempt.requestId,
+              at,
+              summary: `回执补充消息 ${acknowledgement.advanced.length} 条`,
+            })
+          })
+          const state = await this.store.read()
+          return {
+            outcome: 'followup_processed',
+            messageIds: acknowledgement.advanced,
+            task: this.#taskView(state, attempt.taskId),
+          }
+        }
+      }
       return this.#attention(attempt.taskId, attempt.id, {
         code: parsed.code,
         message: parsed.message,
@@ -682,6 +798,32 @@ export class CentralAgentService {
     return { outcome: 'attention_required', task: this.#taskView(state, taskId) }
   }
 
+  async #recordHistory(fields) {
+    const at = this.clock.now()
+    const id = typeof this.ids.history === 'function' ? this.ids.history() : this.ids.message()
+    await this.store.mutate((state) => {
+      appendHistory(state, { id, at, ...fields })
+    })
+  }
+
+  /** 迟到/重复报告只保留可解析的结论摘要，不落完整正文或转录。 */
+  #reportSummary(attempt, finalText) {
+    if (typeof finalText !== 'string' || finalText.trim() === '') return null
+    try {
+      if (attempt.kind === 'analysis') {
+        const parsed = parseAnalysisReport(finalText)
+        return parsed.ok ? parsed.report.summary : null
+      }
+      if (attempt.kind === 'review') {
+        const parsed = parseReviewVerdict(finalText)
+        return parsed.ok ? parsed.verdict.summary : null
+      }
+    } catch {
+      return null
+    }
+    return null
+  }
+
   // ---------------------------------------------------------------- 视图
 
   #taskView(state, taskId) {
@@ -692,6 +834,7 @@ export class CentralAgentService {
     const reviews = (task.reviewIds ?? []).map((id) => state.reviews[id]).filter(Boolean)
     const review = reviews.at(-1) ?? null
     const analysisAttempt = attempts.find((item) => item.kind === ANALYSIS) ?? null
+    const followups = collectTaskFollowups(state, task)
     return {
       id: task.id,
       title: task.title,
@@ -728,11 +871,17 @@ export class CentralAgentService {
         : null,
       decision: task.decision ?? null,
       attention: task.attention ?? null,
+      // 票 10：补充消息状态、执行会话问题与迟到/重复报告历史。
+      followups: followups.messages,
+      questions: followups.questions,
+      pendingQuestions: followups.pendingQuestions,
+      history: taskHistoryView(state, taskId),
     }
   }
 
-  #summaryView(task) {
+  #summaryView(task, state = null) {
     // 摘要视图只用任务上记录的最终结论，不复制报告正文或转录。
+    const questionIds = Array.isArray(task.questionIds) ? task.questionIds : []
     return {
       id: task.id,
       title: task.title,
@@ -743,6 +892,9 @@ export class CentralAgentService {
       clarificationReason: task.clarification?.reason ?? null,
       attentionCode: task.attention?.code ?? null,
       reviewVerdict: task.reviewVerdict ?? null,
+      pendingQuestionCount: state
+        ? questionIds.filter((id) => state.questions?.[id]?.status === 'pending').length
+        : 0,
       updatedAt: task.updatedAt,
       createdAt: task.createdAt,
     }

@@ -33,6 +33,8 @@ export function createFakeIds() {
     message: () => next('message'),
     report: () => next('report'),
     review: () => next('review'),
+    history: () => next('history'),
+    question: () => next('question'),
     _counts: counts,
   }
   function next(prefix) {

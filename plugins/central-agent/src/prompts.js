@@ -20,6 +20,12 @@ export function buildAnalysisPrompt({ description, workspace }) {
     '- 只读分析。禁止创建、修改、删除任何文件，禁止 git 提交/分支/合并等写操作。',
     '- 只报告能被工作区内实际文件位置支撑的结论。',
     '- 不输出完整命令日志或长段转录；中枢只接收摘要与证据引用。',
+    '- 运行中可能收到用户对原任务的补充/纠正。处理时不要新建任务，也不要另起工作区。',
+    '',
+    '如果你必须得到用户确认才能继续，输出一个 JSON 代码块（可附一句说明）：',
+    JSON_FENCE,
+    JSON.stringify({ kind: 'question', question: '需要用户回答的问题', options: ['可选项（可选）'] }, null, 2),
+    '```',
     '',
     '完成后输出且仅输出一个 JSON 代码块（可以附一句说明），结构：',
     JSON_FENCE,
@@ -37,6 +43,39 @@ export function buildAnalysisPrompt({ description, workspace }) {
     ),
     '```',
   ].join('\n')
+}
+
+/**
+ * 补充要求提示词：内容来自用户对原任务的约束/纠正/回答。
+ * 要求执行会话按顺序处理，并在输出中用 followup-ack 回执 messageId（processed 的唯一证据）。
+ */
+export function buildFollowupPrompt({ taskId, messageId, kind, content, question = null, workspace }) {
+  const lines = [
+    '你是中枢任务（Central Agent）的执行会话，正在处理用户对**原任务**的补充输入。',
+    `工作区：${workspace ?? '（沿用原任务工作区）'}`,
+    '',
+    `补充类型：${kind}`,
+    `消息标识：${messageId}`,
+  ]
+  if (question) {
+    lines.push('', '用户在回答执行会话提出的问题：', question)
+  }
+  lines.push(
+    '',
+    '用户补充内容：',
+    content,
+    '',
+    '处理要求：',
+    '- 这是对原任务的补充/纠正/回答，不是新任务；不要新建任务、会话或工作区。',
+    '- 按用户要求调整当前工作，普通补充按到达顺序处理。',
+    '- 不输出完整命令日志或长段转录。',
+    '- 处理完成后，在回合输出中附带一个 JSON 代码块作为回执：',
+    JSON_FENCE,
+    JSON.stringify({ kind: 'followup-ack', handled: [messageId] }, null, 2),
+    '```',
+    '- 若仍需用户确认才能继续，改为输出 kind:"question" 的 JSON 代码块。',
+  )
+  return lines.join('\n')
 }
 
 export function buildReviewPrompt({ description, workspace, report }) {
