@@ -57,9 +57,21 @@ export function analysisAcceptanceEvidence(state, task) {
 
 /**
  * 构造验收记录（未持久化）。
- * @param {{ id: string, task: object, evidence: object, by?: string, note?: string | null, at: string }} input
+ * 跨工作区总任务（票 20）额外绑定各子任务的实施尝试/审查轮次与联调证据摘要；
+ * 单工作区任务保持既有字段不变（`subtaskEvidence` 为空数组）。
+ * @param {{ id: string, task: object, evidence: object, by?: string, note?: string | null, at: string,
+ *   subtaskEvidence?: object[], jointVerification?: object | null }} input
  */
-export function buildAcceptance({ id, task, evidence, by = 'user', note = null, at }) {
+export function buildAcceptance({
+  id,
+  task,
+  evidence,
+  by = 'user',
+  note = null,
+  at,
+  subtaskEvidence = [],
+  jointVerification = null,
+}) {
   return {
     id,
     taskId: task.id,
@@ -73,6 +85,26 @@ export function buildAcceptance({ id, task, evidence, by = 'user', note = null, 
     by: nonEmptyString(by) ? by.trim() : 'user',
     note: typeof note === 'string' && note.trim() !== '' ? note.trim().slice(0, MAX_NOTE) : null,
     acceptedAt: at,
+    // 票 20：跨工作区总任务绑定各子任务尝试/审查轮次与联调证据；单任务为空。
+    subtaskEvidence: (Array.isArray(subtaskEvidence) ? subtaskEvidence : []).map((item) => ({
+      subtaskId: item.subtaskId ?? null,
+      workspace: item.workspace ?? null,
+      executionAttemptId: item.executionAttemptId ?? null,
+      reviewAttemptId: item.reviewAttemptId ?? null,
+      reviewId: item.reviewId ?? null,
+      reviewRound: Number.isInteger(item.reviewRound) ? item.reviewRound : null,
+      worktree: item.worktree ? { ...item.worktree } : null,
+    })),
+    jointVerification: jointVerification
+      ? {
+          status: jointVerification.status ?? null,
+          verifiedAt: jointVerification.verifiedAt ?? null,
+          summary: jointVerification.summary ?? null,
+          evidenceCount: Number.isInteger(jointVerification.evidenceCount)
+            ? jointVerification.evidenceCount
+            : 0,
+        }
+      : null,
   }
 }
 
@@ -92,5 +124,15 @@ export function acceptanceView(acceptance) {
     by: acceptance.by ?? null,
     note: acceptance.note ?? null,
     acceptedAt: acceptance.acceptedAt ?? null,
+    subtaskEvidence: (acceptance.subtaskEvidence ?? []).map((item) => ({
+      subtaskId: item.subtaskId ?? null,
+      workspace: item.workspace ?? null,
+      executionAttemptId: item.executionAttemptId ?? null,
+      reviewAttemptId: item.reviewAttemptId ?? null,
+      reviewId: item.reviewId ?? null,
+      reviewRound: item.reviewRound ?? null,
+      worktree: item.worktree ? { ...item.worktree } : null,
+    })),
+    jointVerification: acceptance.jointVerification ? { ...acceptance.jointVerification } : null,
   }
 }
