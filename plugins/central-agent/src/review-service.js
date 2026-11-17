@@ -81,6 +81,8 @@ export class ImplementationReviewCoordinator {
    * @param {string} [options.reviewSandboxMode] 审查会话 sandbox（固定 read-only）
    * @param {number} [options.maxReworks] 原批准范围内自动返工轮数上限（首版 1）
    * @param {Function | null} [options.notify] 关键事件通知端口（票 11）：(stateDraft, event) => void
+   * @param {Function | null} [options.scheduleRetrospective] 复盘登记端口（票 22）：
+   *   (stateDraft, event) => { scheduled, retrospectiveId? }；只登记待派发，不创建会话
    */
   constructor({
     store,
@@ -91,6 +93,7 @@ export class ImplementationReviewCoordinator {
     reviewSandboxMode = IMPLEMENTATION_REVIEW_SANDBOX_MODE,
     maxReworks = MAX_AUTOMATIC_REWORKS,
     notify = null,
+    scheduleRetrospective = null,
   } = {}) {
     if (!store) throw new Error('ImplementationReviewCoordinator 需要任务存储（store）')
     if (!gateway) throw new Error('ImplementationReviewCoordinator 需要会话网关（gateway）')
@@ -100,6 +103,7 @@ export class ImplementationReviewCoordinator {
     this.ids = ids
     this.git = git
     this.notify = typeof notify === 'function' ? notify : null
+    this.scheduleRetrospective = typeof scheduleRetrospective === 'function' ? scheduleRetrospective : null
     this.reviewSandboxMode = nonEmptyString(reviewSandboxMode) ? reviewSandboxMode.trim() : READ_ONLY
     const parsedMax = Number(maxReworks)
     this.maxReworks = Number.isInteger(parsedMax) && parsedMax >= 0 ? parsedMax : MAX_AUTOMATIC_REWORKS
@@ -287,6 +291,7 @@ export class ImplementationReviewCoordinator {
     const at = this.clock.now()
     const reviewUnverified = reviewUnverifiedItems(verdict.unverified)
     const combinedUnverified = [...roundRecord.unverified, ...reviewUnverified]
+    let retrospectiveScheduled = false
 
     await this.store.mutate((draft) => {
       const target = draft.tasks[attempt.taskId]
@@ -335,6 +340,15 @@ export class ImplementationReviewCoordinator {
           detail: verdict.summary,
           at,
         })
+        // 票 22：审查通过后只登记复盘待派发（同步、不建会话），不阻塞结果回传。
+        retrospectiveScheduled = this.#scheduleRetrospective(draft, {
+          taskId: attempt.taskId,
+          trigger: 'implementation-review',
+          phase: IMPLEMENTATION_PHASE,
+          round,
+          reviewId,
+          attemptId: attempt.id,
+        }).scheduled
         return
       }
       if (decision.action === 'rework') {
@@ -366,7 +380,9 @@ export class ImplementationReviewCoordinator {
       const next = await this.store.read()
       return { outcome: 'attention_required', taskId: attempt.taskId, error: next.tasks[attempt.taskId]?.attention ?? null }
     }
-    if (decision.action === 'passed') return { outcome: 'review_recorded', taskId: attempt.taskId, reviewId }
+    if (decision.action === 'passed') {
+      return { outcome: 'review_recorded', taskId: attempt.taskId, reviewId, retrospectiveScheduled }
+    }
     return this.#dispatchRework({ taskId: attempt.taskId, round, reviewId })
   }
 
@@ -760,6 +776,19 @@ export class ImplementationReviewCoordinator {
       this.notify(draft, event)
     } catch {
       // 通知是旁路事实：失败不回滚审查/返工业务状态。
+    }
+  }
+
+  /**
+   * 登记复盘待派发（票 22）；端口未注入或登记失败时静默跳过，不影响审查结果。
+   * 只写状态草稿（由调用方在同一事务里落盘），不创建会话。
+   */
+  #scheduleRetrospective(draft, event) {
+    if (!this.scheduleRetrospective) return { scheduled: false, reason: 'port-missing' }
+    try {
+      return this.scheduleRetrospective(draft, event) ?? { scheduled: false }
+    } catch {
+      return { scheduled: false, reason: 'scheduling-failed' }
     }
   }
 

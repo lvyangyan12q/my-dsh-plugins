@@ -1,6 +1,6 @@
 # 中枢 Agent v0.1（Host 侧协调层）
 
-`dsh-central-agent` 是中枢 Agent v0.1 的 Host 侧协调层。已实现六个垂直切片：
+`dsh-central-agent` 是中枢 Agent v0.1 的 Host 侧协调层。已实现七个垂直切片：
 
 - **票 09（只读分析）**：用户提交「工作区 + 分析需求」→ 中枢创建独立执行会话（显式 read-only）→ 执行只读分析 → 回报结构化摘要与证据引用 → 派发**执行会话之外的独立只读审查会话** → 记录审查结论 `passed` / `blocked` → 用户接受后任务完成。
 - **票 10（向原任务可靠补充要求）**：执行过程中用户可以对**原任务**补充约束、纠正方向或回答执行会话提出的问题。补充投递到原任务绑定的执行会话（不新建任务、不换工作区），消息状态按证据分级显示 `saved → admitted → seen → processed`；同一 `messageId` 重复提交不产生第二条业务命令；旧尝试/重复报告只进历史，不覆盖当前状态。
@@ -8,12 +8,14 @@
 - **票 14（实施结果独立审查 + 一轮自动返工）**：实施尝试结束后，中枢记录**执行自报**、由协调层读取**实际差异**与未验证项，派发执行会话之外的**只读审查会话**；审查 `passed` 才进入 `reviewed`，`blocked` 且在原批准范围内自动把问题交回**原实施会话**返工一轮并复审；第二轮仍阻断或审查要求扩大范围 → `needs_attention`，等待用户决定。审查尝试上的写/提交动作被拒绝，审查报告声称有写入即判边界违例。
 - **票 11（换会话恢复）**：新中枢会话可请求**恢复包**（活跃任务索引、每任务阶段与工作区、待决策项、批准引用、未交付结果摘要、最近失败/停止状态、待处理通知、记录缺口），只来自持久任务记录，不复制聊天/日志/报告正文；关键事件（待决策 / 失败 / 停止 / 交付）生成可恢复、可去重的通知记录，普通进度只落任务记录。
 - **票 17（输入投递中断后恢复）**：待投递正文先写入数据目录下的投递 outbox，消息记录以 `saved` 落盘后才调用宿主；重启时对未完成消息做一次对账：确认未投递才用同一 `messageId`/`requestId` 重投，已接纳/已消费的只按宿主证据推进、绝不重放业务命令，无法核实的进入 `needs_attention` 并说明缺口。每次恢复产出可查询的报告。
+- **票 22（独立复盘 + 用户确认）**：任务审查通过（实施审查）或纯分析任务验收后，只在任务记录里**登记**复盘待派发（同步、不建会话、不阻塞结果回传）；后台运行器单并发派发独立于执行者/审查者的只读复盘会话，依据不可变报告事件与审查结论生成草稿，区分「可确认结果 / 原因假设 / 可复用候选」；知识政策不可读时暂停知识提炼并标注「无知识依据，不可作为知识候选」；用户确认/纠正只追加任务记录中的确认状态（谁、何时、内容哈希），**不写 Vault/Wiki/索引/报告目录，不触发知识维护**。
 
 本包是纯 ESM JavaScript，**无构建步骤**，测试只依赖 Node 内置 `node --test`，不需要 `pnpm install`。
 
 ## 当前边界（重要）
 
-- 实现「分析闭环 + 补充要求通道 + 方案批准/进入实施 + 实施结果独立审查/一轮返工 + 换会话恢复 + 输入投递恢复 + 按索引最小知识背景」。**不实现停止（13）、验收/串行集成（15）、worktree 清理（16）、崩溃对账与副作用核查（18）、跨工作区（19/20）**。
+- 实现「分析闭环 + 补充要求通道 + 方案批准/进入实施 + 实施结果独立审查/一轮返工 + 换会话恢复 + 输入投递恢复 + 按索引最小知识背景 + 独立复盘草稿与用户确认」。**不实现停止（13）、验收/串行集成（15）、worktree 清理（16）、崩溃对账与副作用核查（18）、跨工作区（19/20）、知识维护（23）与知识复用验证（24）**。
+- 复盘是**后台旁路**：登记同步完成，实际会话由宿主适配层在回合结束后/启动时触发 `runRetrospectives()`（也可用 `POST /retrospective-run` 手动触发）。复盘失败、超时或迟到只记录在复盘自身（`retrospective.status='failed'` + `failure` 通知），**不改变任务业务状态、不重试同一事件**。没有定时器 worker、没有客户端面板；进程在「复盘会话运行中」崩溃会留下 `running` 记录，需要人工/票 18 对账。
 - 投递恢复（票 17）只覆盖**补充要求通道的消息**（票 10 的四级状态机记录）。票 09/12 的分析/审查出站请求仍在 `prompt` 返回后才写 `accepted` 消息记录，**没有做投递前持久化**；恢复报告会把这类遗留记录列入 `gaps`，但不改写其尝试状态（属后续票据）。
 - 恢复**不承诺外部副作用恰好执行一次**：只有「宿主日志确认没有该请求」或「从未发起投递」才重投；无法核实时一律停在 `needs_attention`。真实宿主上 `rpcId` / `turn` 语义与 `sessionPersistence.open` 读取能力**尚未做运行态验收**。
 - 换会话恢复只给**索引与摘要**，不做崩溃后的对账与副作用核查（票 18）：`capabilities.crashReconciliation=false`。记录缺失/不一致只写进恢复包 `gaps`，不由模型猜测补齐；`state.json` 版本不符时恢复请求显式失败（500 `store/bad-version`），不返回空包。
@@ -63,12 +65,13 @@ new CentralAgentService({
   store, gateway, clock, ids, inspector, reviewScheduler, // 票 09
   git, worktreeRoot, userActionResolver, implementationSandboxMode, implementationService, // 票 12
   implementationReviewService, // 票 14（可注入替代实现）
+  retrospectiveService, retrospective, // 票 22：{ enabled } 关闭后台复盘；可注入替代实现
   notificationMergeWindowMs, // 票 11（缺省 15 分钟）
   knowledge, // 票 21：{ source, topic?, limits? }；缺省无知识来源（降级）
 })
 ```
 
-依赖全部通过参数注入：`store`（任务存储）、`gateway`（会话网关）、`clock`（时钟）、`ids`（标识生成）、`reviewScheduler`（**分析**审查调度端口，缺省时用内置的独立只读审查派发）；`git`（worktree 端口：`inspect` / `ensureWorktree` / 只读 `summarizeChanges`）、`worktreeRoot`（任务 worktree 父目录）、`userActionResolver`（宿主真实用户动作校验端口）、`implementationSandboxMode`（缺省 `workspace-write`）。批准与实施编排住在 `src/implementation-service.js`，校验纯函数住在 `src/approval.js`，worktree 计划与真实 git 端口住在 `src/worktree.js`；补充要求通道住在 `src/followup-service.js`（状态机 `src/message-states.js`、历史 `src/history.js`、回执/提问解析 `src/followup-parser.js`）；**实施结果的审查与返工住在 `src/review-service.js`，审查结论的纯决策口径住在 `src/review-outcome.js`**。测试用 fake 实现这些端口。
+依赖全部通过参数注入：`store`（任务存储）、`gateway`（会话网关）、`clock`（时钟）、`ids`（标识生成）、`reviewScheduler`（**分析**审查调度端口，缺省时用内置的独立只读审查派发）；`git`（worktree 端口：`inspect` / `ensureWorktree` / 只读 `summarizeChanges`）、`worktreeRoot`（任务 worktree 父目录）、`userActionResolver`（宿主真实用户动作校验端口）、`implementationSandboxMode`（缺省 `workspace-write`）。批准与实施编排住在 `src/implementation-service.js`，校验纯函数住在 `src/approval.js`，worktree 计划与真实 git 端口住在 `src/worktree.js`；补充要求通道住在 `src/followup-service.js`（状态机 `src/message-states.js`、历史 `src/history.js`、回执/提问解析 `src/followup-parser.js`）；**实施结果的审查与返工住在 `src/review-service.js`，审查结论的纯决策口径住在 `src/review-outcome.js`**；**独立复盘编排住在 `src/retrospective-service.js`，草稿的纯函数（事实打包、解析、降级、内容哈希）住在 `src/retrospective-draft.js`**。测试用 fake 实现这些端口。
 
 | 方法 | 说明 |
 | --- | --- |
@@ -87,6 +90,10 @@ new CentralAgentService({
 | `assertAction(attemptIdOrSessionId, action)` | 动作边界校验：只读尝试上的实施类动作抛 403 `read-only-violation`；实施尝试（`workspace-write`）允许写入。 |
 | `recoveryPackage()` | 换会话恢复包：只从持久记录生成活跃任务索引、阶段/工作区、待决策项、批准引用、未交付结果摘要、最近失败/停止状态、待处理通知与缺口；不复制聊天/日志/报告正文。见下文「换会话恢复与通知」。 |
 | `listNotifications({ taskId?, type?, status? })` | 读取通知记录；默认 `status:'pending'`，`type` 为 `decision`/`failure`/`delivery`/`stop`，`status` 支持 `pending`/`acknowledged`/`all`。 |
+| `runRetrospectives()` | 后台复盘运行器（票 22）：单并发，同一时刻最多派发一个复盘会话；只派发已登记的复盘。开关关闭返回 `{outcome:'disabled'}`；无待派发返回 `idle`；有运行中复盘返回 `busy`。失败返回 `{outcome:'failed', error}` 且不改变任务结果。 |
+| `setRetrospectiveEnabled(enabled)` | 后台复盘开关（票 22）：关闭后不派发新复盘；已登记未派发的在重新开启后才运行。返回 `{enabled}`。 |
+| `getRetrospective(taskId)` | 任务复盘草稿与确认状态（只读）；未知任务 404，没有复盘返回 `null`。 |
+| `confirmRetrospective(taskId, { by, decision, note?, correction? })` | 用户确认/纠正复盘（票 22）：`decision` 为 `confirmed` / `corrected`（纠正必须给 `correction`）。**只追加任务记录中的确认状态**（谁、何时、内容哈希），不写 Vault/Wiki/索引/报告目录、不触发知识维护；草稿未就绪 409。 |
 
 ### HTTP 路由（`src/routes.js`）
 
@@ -106,6 +113,9 @@ new CentralAgentService({
 | `POST /api/central-agent/implement` | 显式开始修改，body：`{ taskId, planVersion?, workspace?, scopeSummary?, baselinePolicy?, handoffReason? }`。返回 `{ outcome, task }`；缺失批准 409、越界批准 403、非 Git 422、脏基线未决时 `outcome=baseline_confirmation_required`（200）。 |
 | `GET /api/central-agent/delivery-recovery` | 最近一次投递恢复报告 `{ report }`；从未恢复过为 `{ report: null }`。 |
 | `POST /api/central-agent/delivery-recover` | 手动触发一次投递恢复（可空 body）。返回 `{ report }`。 |
+| `GET /api/central-agent/retrospective?taskId=...` | 任务复盘草稿与确认状态 `{ retrospective }`（票 22）；未知任务 404，没有复盘为 `null`。 |
+| `POST /api/central-agent/retrospective-confirm` | 确认/纠正复盘，body：`{ taskId, by?, decision?, note?, correction? }`；返回 `{ retrospective, task }`；草稿未就绪 409。 |
+| `POST /api/central-agent/retrospective-run` | 手动触发后台复盘运行器（可空 body）。返回 `{ result }`（`dispatched` / `idle` / `busy` / `disabled` / `failed`）。 |
 
 错误体统一为 `{ code, message, details? }`：400（输入形状）、403（只读违例/来源不可信/越界批准）、404（未知任务/尝试/问题）、409（状态冲突：任务/尝试不接收补充、messageId 冲突、问题已回答、批准冲突等）、415（非 JSON）、422（路径/意图/内容校验）、500（内部）、503（服务未就绪）。
 
@@ -113,9 +123,9 @@ new CentralAgentService({
 
 ## 任务事实与状态
 
-数据落盘为 `<dataDir>/state.json`（版本化单文件，tmp + rename 原子替换，写入串行化），逻辑表：`tasks` / `attempts` / `messages` / `reports` / `reviews` / `questions` / `history` / `approvals` / `notifications` / `recovery`。待投递正文单独保存在 `<dataDir>/delivery-outbox/<sha256(messageId)>.json`（一消息一文件、原子替换），**不进入 `state.json`**。
+数据落盘为 `<dataDir>/state.json`（版本化单文件，tmp + rename 原子替换，写入串行化），逻辑表：`tasks` / `attempts` / `messages` / `reports` / `reviews` / `questions` / `history` / `approvals` / `notifications` / `recovery` / `retrospectives`。待投递正文单独保存在 `<dataDir>/delivery-outbox/<sha256(messageId)>.json`（一消息一文件、原子替换），**不进入 `state.json`**。
 
-兼容性：`STORE_VERSION` 仍为 1；`questions` / `history` / `approvals` / `notifications` / `recovery` 都是**追加表**，读取旧 `state.json` 时缺表即补空表，不需要迁移，旧实现也不会因多出的表报错。补充消息记录另带 `version` 字段（`MESSAGE_RECORD_VERSION = 1`），只有带该版本号的记录参与补充通道状态机；票 09 的旧出站消息（`status:'accepted'`）不受影响。
+兼容性：`STORE_VERSION` 仍为 1；`questions` / `history` / `approvals` / `notifications` / `recovery` / `retrospectives` 都是**追加表**，读取旧 `state.json` 时缺表即补空表，不需要迁移，旧实现也不会因多出的表报错。补充消息记录另带 `version` 字段（`MESSAGE_RECORD_VERSION = 1`），只有带该版本号的记录参与补充通道状态机；票 09 的旧出站消息（`status:'accepted'`）不受影响。
 
 分析切片状态（票 09 / 票 10，新增 `question_pending`）：
 
@@ -174,6 +184,7 @@ implementing ──实施会话回合结束──▶ review_pending ──▶ re
 - `task.handoffs` 记录分析会话 → 实施会话的交接：`from` / `to`（kind、attemptId、sessionId）、`reason`、`approvalId`、`planVersion`。
 - `task.implementation` 只在实施会话创建成功且请求被宿主接纳后写入；失败尝试只留在 `attempts` 里（不会伪造「已进入实施」）。
 - `task.implementationReview` 记录实施审查事实：`phase` / `round` / `maxReworks` / `status` / `rounds[]` / `rework`。每个 `round` 独立保存 `selfReport`（执行自报）、`objectiveVerification`（协调层读取的实际差异）、`unverified`（未验证项）与审查结论；**这四类事实互不替代**。
+- `task.retrospectiveId` 指向 `retrospectives` 表中的复盘记录；`retrospectives` 保存 `status`（`queued`/`dispatching`/`running`/`draft_ready`/`failed`/`confirmed`/`corrected`）、`factRefs`（复盘依据的不可变事实引用）、`knowledge`（政策读取状态与缺口）、`sections`（三段式草稿）、`contentHash`、`pausedExtraction`、`error` 与 `confirmations[]`（谁/何时/内容哈希/纠正内容）。**复盘状态与任务业务状态分开记录**，复盘失败不写任务 `needs_attention`。
 
 
 ### 补充要求通道（票 10）
@@ -449,6 +460,61 @@ config.knowledge = {
 
 政策/索引就绪后应替换为真实解析器；在此之前真实 Vault 一律走降级，不能把本约定当成真实知识政策。
 
+## 独立复盘与用户确认（票 22）
+
+### 触发与后台派发
+
+- **登记（同步、非阻塞）**：实施审查 `passed` → 任务进入 `reviewed` 时登记复盘（`trigger:'implementation-review'`）；纯分析任务 `acceptResult` → `completed` 时登记（`trigger:'accepted'`）。分析阶段审查通过但未验收**不生成**复盘，避免任务后续进入实施时产生过早复盘。
+- **后台运行器**：`runRetrospectives()` 单并发（同一时刻最多一个 `dispatching`/`running` 复盘）；宿主适配层在每次回合结束后（`handled.finally(runRetrospectives)`）与插件启动时异步触发，也可 `POST /retrospective-run` 手动触发。登记不创建会话，因此审查结果回传不被阻塞。
+- **可关闭**：构造配置 `retrospective.enabled=false` 或运行期 `setRetrospectiveEnabled(false)` 后不再派发新复盘；关闭期间的登记请求只写 `history`（`retrospective-skipped`），不产生复盘记录；已登记未派发的在重新开启后才运行。
+- **幂等**：同一任务同一报告事件最多一份默认复盘；每任务默认只保留一份复盘（分析→实施多阶段任务不会重复生成），后续事件只写历史（`retrospective-already-scheduled`）。重复/迟到的复盘回合结束只写 `history`，不覆盖已有草稿。
+
+### 复盘草稿内容
+
+独立于执行者与审查者的**新会话**（固定 `read-only`；宿主未确认只读生效则 fail closed，不投递请求），只接收：
+
+- 不可变报告事件（`reports` 的摘要/findings/证据引用）；
+- 审查结论（`reviews` 的 verdict/summary/blocking/unverified）；
+- 实施审查轮次（执行自报、客观验证状态、未验证项）；
+- 用户验收事实（`task.decision`）。
+
+**不接收完整会话转录**（测试断言转录标记不进入提示词与 `state.json`）。草稿分三段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `confirmedResults[]` | 可确认结果：来自报告事件与审查结论的事实，可带 `ref`（`report:<id>` / `review:<id>` / `implementation:<attemptId>`） |
+| `causalHypotheses[]` | 原因假设：明确是推测，带 `basis` |
+| `reusableCandidates[]` | 可复用候选：知识提炼，政策可读时才保留；带 `scope`（`global`/`project`）与可选 `ref` |
+| `gaps[]` | 缺口说明（含模型声明与协调层知识缺口） |
+
+协调层会校验 `ref` 是否属于本次复盘输入：未知引用标 `refVerified:false` 并写入 `unverified-ref` 缺口。草稿落库时计算 `contentHash`（sha256，覆盖三段文本、知识依据状态与降级标注），用户确认记录的就是这个哈希。
+
+### 知识政策缺失时的降级（契约 §5）
+
+派发复盘前只读知识政策（`knowledge.source.readPolicy`；未接入/缺失/读取异常一律降级）。`knowledge.status !== 'grounded'` 时：
+
+- 暂停知识提炼：`causalHypotheses` 与 `reusableCandidates` 被丢弃，只保留计数 `pausedExtraction`；
+- 保留执行事实、审查结论与缺口说明；
+- `note` 明确标注「无知识依据，不可作为知识候选」；
+- 不编造约束、不自行修复/补写知识政策或索引，也不读索引/文章正文。
+
+当前真实 Vault 未接入，默认部署必然降级为 `missingPolicy`（见「知识背景包（票 21）」）。
+
+### 用户确认语义
+
+- `confirmRetrospective(taskId, { by, decision, note?, correction? })`：`confirmed` 或 `corrected`（纠正必须给 `correction`，≤2000 字）。
+- 只**追加** `retrospectives[].confirmations[]`：`by` / `at` / `decision` / `contentHash`（草稿哈希）/ `note` / `correction` / `correctionHash`；当前 `status` 变为 `confirmed`/`corrected`。
+- **不写 Vault / Wiki / 索引 / 报告目录，不触发知识维护**：本模块没有写 API，确认路径不调用知识源、不创建文件；测试对比确认前后 Vault、工作区与数据目录快照。
+- 草稿未就绪（`queued`/`dispatching`/`running`/`failed`）时确认返回 409 `retrospective-not-ready`；未知任务 404。
+- `by` 与 `acceptResult` 一样由调用方传入，**不代表宿主真实用户事件鉴权**（真实用户动作注册表接入属后续票据）。
+
+### 失败与通知
+
+- 失败可查：`retrospective.status='failed'` + `error:{code,message}`；`GET /retrospective`、任务视图 `retrospective` 与 `listNotifications({type:'failure'})` 均可读。
+- 失败码：`retrospective-session-create-failed` / `session-id-missing` / `read-only-not-enforced` / `retrospective-prompt-not-accepted` / `retrospective-session-not-completed` / `retrospective-unstructured` / `retrospective-task-missing`。
+- 失败不改变任务业务状态、不进入 `needs_attention`、不自动重试同一事件。
+- 通知：`delivery/retrospective-ready`（复盘就绪）、`failure/retrospective-failed`（失败），复用票 11 的持久通知与窗口去重。
+
 ## 换会话恢复与通知（票 11）
 
 ### 恢复包（`recoveryPackage()` / `GET /api/central-agent/recovery`）
@@ -513,6 +579,18 @@ node --test "tests/*.test.mjs"
 - 覆盖接缝：`CentralAgentService`（提交/补充/回报/审查/验收/批准/进入实施/实施审查与返工/恢复包/通知/投递恢复）、批准校验纯函数、HTTP 路由映射、`HostSessionGateway` 端口映射与 `turn/end`/`user/message` 回报、`inspectDelivery` 会话日志核查、真实 git worktree 端口、插件包形态。
 - 崩溃/重启模拟：`delivery-recovery.test.mjs` 让宿主 `prompt` 悬挂制造「已 saved、正文已在 outbox、宿主未返回」的真实持久状态，然后用**同一数据目录重建服务实例**模拟重启；用可控的 `inspectDelivery` 证据表达「宿主收到/未收到/已回执/无法核查」。不伪造内部状态。
 - `recovery.test.mjs` 覆盖票 11：恢复包内容与字段、重启后恢复、缺口/孤儿记录与存储版本显式报错、通知分级（含提问与补充投递失败）与窗口去重、恢复后续作（批准/开始实施/澄清补充/补充要求/回答问题）与原尝试绑定、恢复/通知路由、旧 `state.json` 兼容。
+- `retrospective.test.mjs` 覆盖票 22：审查通过/验收后的复盘登记与独立只读会话派发、三段式草稿与内容哈希、幂等与迟到结果、单并发、开关关闭、失败可查且不改变业务结果、政策缺失/读取异常降级、确认只追加任务记录（Vault/工作区/数据目录快照不变）、确认边界与路由。
+
+## 票 22 验收项对应
+
+| 验收项 | 落点 | 测试 |
+| --- | --- | --- |
+| 每个任务使用独立于执行者与审查者的上下文生成简短复盘草稿，不阻塞已通过审查的结果回传 | 实施审查通过/纯分析验收后同步登记（不建会话）；`runRetrospectives()` 后台派发独立只读复盘会话，只接收事实引用与摘要 | `retrospective.test.mjs` |
+| 用户确认或纠正后只追加任务记录中的确认结果，不写 Vault/Wiki/索引/报告目录 | `confirmRetrospective` 只追加 `confirmations[]`（`by`/`at`/`contentHash`/纠正内容）；确认前后 Vault、工作区、数据目录快照一致 | `retrospective.test.mjs` |
+| 后台复盘单并发、可关闭；关闭后不派发新复盘，失败可见且不改变业务结果 | `runRetrospectives` 单并发与 `busy`；`setRetrospectiveEnabled(false)` 后 `disabled` 且不建会话；失败写 `retrospective.status='failed'` + failure 通知，任务业务状态不变 | `retrospective.test.mjs` |
+| 知识政策不可读时暂停知识提炼，仅保留执行事实、审查结论与缺口说明 | `composeRetrospectiveRecord` 降级：丢弃原因假设/可复用候选（保留计数）、保留执行事实与 `gaps`、`note` 标注；`readPolicy` 缺失/抛错均降级 | `retrospective.test.mjs` |
+| 同一任务同一报告事件最多一次默认复盘；重复/迟到结果只入历史 | `scheduleInDraft` 幂等 + 每任务一份复盘；重复审查/复盘回报只写 `history`，不覆盖草稿 | `retrospective.test.mjs` |
+| 复盘就绪、复盘失败产生关键事件通知 | `delivery/retrospective-ready`、`failure/retrospective-failed`（复用票 11 通知模块） | `retrospective.test.mjs` |
 
 ## 票 21 验收项对应
 
@@ -607,7 +685,9 @@ node --test "tests/*.test.mjs"
 
 - **真实 Vault 接入（票 21）**：现有政策、主索引、主题索引与整理 Skill 入口缺失（见 `research/vault-readiness.md`），本实现只在临时目录样例与 fake 上验证链路；真实 Vault 未读取、未验证，默认部署必然降级为 `missingPolicy`（任务照常派发、标注「无知识依据」）。不补写政策、不初始化 Vault、不新建索引。
 - **索引解析格式（票 21）**：`parseMarkdownIndex` 是本实现定义的临时约定（链接条目 + `## 全局` / `## 项目：<key>` 范围标题），不是真实知识政策。真实格式就绪后需替换解析器并回归；在此之前不能声称「真实知识索引读取通过」。
-- **知识提炼/维护/复用（22/23/24）**：不实现复盘、候选提炼、Wiki 维护与复用验证；知识源端口只读，`listDirectory` 只预留诊断能力，不在派发链路使用。
+- **知识维护/复用（23/24）**：不实现 Wiki 维护、候选入库与复用验证；复盘只生成草稿与确认状态，`reusableCandidates` 在政策可读时保留，但**不落 Vault、不写索引、不触发任何知识维护**。知识源端口只读，`listDirectory` 只预留诊断能力，不在派发链路使用。
+- **复盘的运行时边界（票 22）**：后台运行器由宿主适配层在回合结束/启动时触发（或手动路由触发），**没有定时器 worker**；进程在复盘会话运行中崩溃会留下 `running` 记录，需要人工/票 18 对账（启动时只补派 `queued`）。复盘会话超时、重试、取消未实现。
+- **复盘用户确认鉴权（票 22）**：`by` 由调用方传入，未接宿主真实用户动作注册表（与 `acceptResult` 相同缺口）；确认不触发报告保存或知识维护许可。
 - **背景包内容边界（票 21）**：只含引用与摘要，摘要取自主索引/主题索引；文章正文不进入任务记录、提示词与 `state.json`。索引没有摘要的条目只保留引用。ADR/决策没有独立解析，按主题索引条目处理。
 - **「必须依赖项目约束」判定（票 21）**：本实现没有「该任务必须依赖某项目约束」的输入或策略，因此知识缺口一律按契约降级继续（`degraded` + 提示词标注），不会自动暂停任务；若政策要求某些任务必须停等，需要新契约与输入字段。当前只保证不编造约束、不把缺口当依据。
 - **知识背景包上限与展示**：默认上限是工程选择（可配置）；无客户端知识面板/证据抽屉，只通过任务视图与提示词暴露。
@@ -668,3 +748,9 @@ node --test "tests/*.test.mjs"
 23. **项目归属匹配**：当前按工作区目录名或路径后缀（忽略大小写）匹配 `项目：<key>`；多项目别名、同一仓库子目录、多工作区总任务的项目归属尚无契约，需后续确认。
 24. **主题选择**：显式 `topic` 优先；未指定时取主索引中与当前项目匹配的主题（最多 `maxTopics`）。真实索引若按任务关键词/标签路由，需要新契约补充。
 25. **知识条目摘要来源**：只使用索引提供的摘要，不从文章正文摘录；索引条目无摘要时只有引用。是否允许从正文生成摘要需政策确认（避免把摘录当摘要）。
+26. **复盘记录表**：契约 §10 把 `reviews` / `retrospectives` 都写成任务级记录，未拆表；本实现新增 `retrospectives` 追加表（按事件键保存草稿、知识依据与确认），任务只保留 `retrospectiveId` 引用，`STORE_VERSION` 不变。
+27. **复盘触发口径**：契约只说「completed 后仍可有异步复盘」。本实现把登记点放在**实施审查 passed** 与**纯分析验收 completed**，分析阶段审查通过但未验收不生成；每任务默认只保留一份复盘。若后续契约要求每轮审查/每次交付都生成独立复盘，需要调整（当前选择是为避免分析→实施任务产生过早复盘）。
+28. **复盘后台触发方式**：契约 §8 要求「异步、单并发、可关闭」；单并发与开关在服务内保证，但后台运行器由宿主适配层在回合结束/启动时触发（或手动路由），**没有内建定时器**；多进程/多实例没有分布式锁（单文件存储本身按单进程设计）。
+29. **复盘确认语义与鉴权**：契约 §3 要求总结确认只记录确认结果、不构成报告保存或 Wiki 维护许可。本实现确认记录 `by` / `at` / `contentHash` / 纠正内容，但 `by` 未接宿主真实用户动作鉴权；「确认后如何进入知识维护」属票 23，本实现不提供入口。
+30. **复盘内容哈希**：契约未规定算法与覆盖范围。本实现用 sha256 覆盖三段草稿文本、知识依据状态与降级标注；草稿文本变化或知识状态变化都会改变哈希，便于用户确认“确认的是哪一版草稿”。
+31. **复盘草稿 JSON 契约**：`kind:'retrospective'` 的三段式结构由本实现定义（与 `analysis`/`implementation`/`review` 报告同属当前实现契约），客户端与真实模型适配未做，可能随 UI/复盘票调整。

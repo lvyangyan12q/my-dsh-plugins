@@ -1,14 +1,16 @@
 /**
  * 中枢任务协调服务（票 09 只读分析 + 票 10 补充要求 + 票 12 方案批准/进入实施
- * + 票 14 实施结果独立审查与一轮自动返工）。
+ * + 票 14 实施结果独立审查与一轮自动返工 + 票 22 独立复盘草稿与用户确认）。
  *
  * 对外提供应用边界：`submit()` 接收「工作区 + 任务描述」，`getTask()/listTasks()`
- * 提供任务视图，`onSessionTurnEnd()/onSessionEvent()` 接收执行/审查会话的回合结束与
+ * 提供任务视图，`onSessionTurnEnd()/onSessionEvent()` 接收执行/审查/复盘会话的回合结束与
  * 事件事实，`addFollowup()/getFollowups()` 处理对原任务的补充要求与执行会话提问，
- * `approvePlan()/startImplementation()` 完成方案批准与按需进入 worktree 的实施准入。
+ * `approvePlan()/startImplementation()` 完成方案批准与按需进入 worktree 的实施准入，
+ * `runRetrospectives()/confirmRetrospective()` 运行后台复盘并记录用户确认。
  * 宿主会话、时钟、标识生成、存储与 git 端口全部通过参数注入，测试用 fake。
  *
  * 实施编排在 implementation-service.js、实施审查/返工在 review-service.js、
+ * 独立复盘在 retrospective-service.js（草稿纯函数在 retrospective-draft.js）、
  * 补充通道在 followup-service.js、知识背景包在 context-pack.js（派发前按索引构建，票 21）；
  * 投递恢复（票 17）在 delivery-recovery.js，待投递正文的持久化在 delivery-outbox.js。
  * 本类只做应用边界与视图组装。停止/验收/集成/清理属后续票据，未实现。
@@ -37,6 +39,8 @@ import { appendHistory, taskHistoryView } from './history.js'
 import { findApproval, recordPlan } from './approval.js'
 import { ImplementationCoordinator } from './implementation-service.js'
 import { ImplementationReviewCoordinator } from './review-service.js'
+import { RetrospectiveCoordinator } from './retrospective-service.js'
+import { retrospectiveView } from './retrospective-draft.js'
 import { createDeliveryOutbox } from './delivery-outbox.js'
 import { createDeliveryRecovery } from './delivery-recovery.js'
 import { buildRecoveryPackage } from './recovery.js'
@@ -135,6 +139,8 @@ export class CentralAgentService {
     implementationSandboxMode = null,
     implementationService = null,
     implementationReviewService = null,
+    retrospectiveService = null,
+    retrospective = null,
     deliveryOutbox = null,
     deliveryRecovery = null,
     notificationMergeWindowMs = DEFAULT_NOTIFICATION_MERGE_WINDOW_MS,
@@ -223,6 +229,20 @@ export class CentralAgentService {
         ids,
         git,
         notify: (draft, event) => this.#notify(draft, event),
+        // 票 22：审查通过后只登记复盘待派发（同步、不建会话、不阻塞结果回传）。
+        scheduleRetrospective: (draft, event) => this.retrospectives.scheduleInDraft(draft, event),
+      })
+    // 独立复盘（票 22）：后台单并发、可关闭；确认只写任务记录，不写任何知识库/报告目录。
+    this.retrospectives =
+      retrospectiveService ??
+      new RetrospectiveCoordinator({
+        store,
+        gateway,
+        clock,
+        ids,
+        knowledge: this.knowledge,
+        notify: (draft, event) => this.#notify(draft, event),
+        enabled: retrospective?.enabled !== false,
       })
   }
 
@@ -399,6 +419,8 @@ export class CentralAgentService {
         at,
       }
       target.updatedAt = at
+      // 票 22：纯分析任务验收后才登记复盘（审查通过但未验收不生成）。
+      this.retrospectives.scheduleInDraft(current, { taskId, trigger: 'accepted' })
       this.#notify(current, {
         taskId,
         type: 'delivery',
@@ -473,6 +495,48 @@ export class CentralAgentService {
   /** 最近一次投递恢复报告；从未恢复过返回 null。 */
   async getRecoveryReport() {
     return this.recovery.getReport()
+  }
+
+  /**
+   * 运行后台复盘（票 22）：单并发，同一时刻最多一个复盘会话；只派发已登记的复盘。
+   * 开关关闭时返回 `{ outcome:'disabled' }` 且不派发；失败只记录在复盘自身，不改变任务结果。
+   * 宿主适配层在回合结束/启动时调用本方法作为后台运行器；测试可直接调用以收敛。
+   */
+  async runRetrospectives() {
+    return this.retrospectives.run()
+  }
+
+  /** 后台复盘开关：关闭后不派发新复盘（已登记未派发的在重新开启后才会运行）。 */
+  async setRetrospectiveEnabled(enabled) {
+    return this.retrospectives.setEnabled(enabled)
+  }
+
+  /**
+   * 任务复盘草稿与确认状态（只读）。未知任务 404；任务还没有复盘时返回 null。
+   * @param {string} taskId
+   */
+  async getRetrospective(taskId) {
+    if (!nonEmptyString(taskId)) {
+      throw new BadRequestError('task-id-required', '查询复盘需要 taskId', { details: { field: 'taskId' } })
+    }
+    const state = await this.store.read()
+    if (!state.tasks[taskId.trim()]) throw new NotFoundError('task-not-found', `未知任务：${taskId.trim()}`)
+    return this.retrospectives.get(taskId.trim())
+  }
+
+  /**
+   * 用户确认或纠正复盘草稿：只追加任务记录里的确认状态（谁、何时、内容哈希）。
+   * **不写 Vault / Wiki / 索引 / 报告目录，不触发知识维护**，也不改变任务业务结果。
+   * @param {string} taskId
+   * @param {{ by?: string, decision?: 'confirmed' | 'corrected', note?: string | null, correction?: string | null }} [input]
+   */
+  async confirmRetrospective(taskId, input = {}) {
+    if (!nonEmptyString(taskId)) {
+      throw new BadRequestError('task-id-required', '确认复盘需要 taskId', { details: { field: 'taskId' } })
+    }
+    const retrospective = await this.retrospectives.confirm(taskId.trim(), input)
+    const state = await this.store.read()
+    return { retrospective, task: this.#taskView(state, taskId.trim()) }
   }
 
   /**
@@ -569,6 +633,10 @@ export class CentralAgentService {
 
     try {
       const reason = payload.reason?.kind ?? 'unknown'
+      // 票 22：复盘是后台旁路，失败/迟到只记录在复盘自身，绝不改变任务业务结果。
+      if (attempt.kind === 'retrospective') {
+        return await this.#withTaskView(await this.retrospectives.onTurnEnd(attempt, payload))
+      }
       if (reason !== 'completed') {
         return await this.#attention(attempt.taskId, attempt.id, {
           code: 'execution-not-completed',
@@ -1238,6 +1306,9 @@ export class CentralAgentService {
       unverifiedItems,
       implementationReview,
       rework: implementationReview?.rework ?? null,
+      // 票 22：独立复盘草稿、知识依据与用户确认状态（只读记录，不含转录）。
+      retrospectiveId: task.retrospectiveId ?? null,
+      retrospective: retrospectiveView(state.retrospectives?.[task.retrospectiveId] ?? null),
       decision: task.decision ?? null,
       attention: task.attention ?? null,
       // 票 10：补充消息状态、执行会话问题与迟到/重复报告历史。
@@ -1274,6 +1345,11 @@ export class CentralAgentService {
       reviewRound: task.implementationReview?.round ?? null,
       implementationReviewStatus: task.implementationReview?.status ?? null,
       reworkRound: task.implementationReview?.rework?.round ?? null,
+      // 票 22：复盘状态（侧栏提示用；草稿与确认详情走 getRetrospective/getTask）。
+      retrospectiveStatus: state ? (state.retrospectives?.[task.retrospectiveId]?.status ?? null) : null,
+      retrospectiveConfirmed: state
+        ? ['confirmed', 'corrected'].includes(state.retrospectives?.[task.retrospectiveId]?.status)
+        : false,
       pendingQuestionCount: state
         ? questionIds.filter((id) => state.questions?.[id]?.status === 'pending').length
         : 0,
