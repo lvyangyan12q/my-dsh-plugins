@@ -3,7 +3,8 @@
  * + 票 13 停止与核实 + 票 14 实施结果独立审查与一轮自动返工 + 票 15 验收与串行集成
  * + 票 19 跨工作区分析/统一方案 + 票 22 独立复盘草稿与用户确认
  * + 票 20 按统一批准执行跨工作区实施/审查/联调/验收/串行集成
- * + 票 24 知识使用记录、后续任务复用验证与效果标注）。
+ * + 票 24 知识使用记录、后续任务复用验证与效果标注
+ * + 票 16 集成验证成功且安全条件满足后的任务环境清理）。
  *
  * 对外提供应用边界：`submit()` 接收「工作区 + 任务描述」，`getTask()/listTasks()`
  * 提供任务视图，`onSessionTurnEnd()/onSessionEvent()` 接收执行/审查/复盘会话的回合结束与
@@ -23,7 +24,8 @@
  * 知识使用事实在 knowledge-usage.js、复用验证与效果汇总在 reuse-verification.js、
  * 效果标注校验在 knowledge-effect.js（票 24）；
  * 投递恢复（票 17）在 delivery-recovery.js，待投递正文的持久化在 delivery-outbox.js。
- * 本类只做应用边界与视图组装。清理（票 16）、崩溃对账与副作用核查（票 18）属后续票据。
+ * 本类只做应用边界与视图组装。任务环境安全清理（票 16）在 cleanup-service.js；
+ * 崩溃对账与副作用核查（票 18）属后续票据。
  */
 import { join } from 'node:path'
 import { systemClock } from './clock.js'
@@ -58,6 +60,8 @@ import { RetrospectiveCoordinator } from './retrospective-service.js'
 import { retrospectiveView } from './retrospective-draft.js'
 import { KnowledgeMaintenanceCoordinator } from './knowledge-maintenance.js'
 import { IntegrationCoordinator } from './integration-service.js'
+import { CleanupCoordinator } from './cleanup-service.js'
+import { cleanupView } from './cleanup-checks.js'
 import { createSerialQueue } from './integration-queue.js'
 import {
   CrossWorkspaceExecutionCoordinator,
@@ -176,6 +180,9 @@ export class CentralAgentService {
     integrationService = null,
     integrationVerification = null,
     integrationQueue = null,
+    // 票 16：产物保存校验端口（清理前置条件）与清理协调器（可注入替代实现）。
+    artifacts = null,
+    cleanupService = null,
     crossWorkspaceService = null,
     deliveryOutbox = null,
     deliveryRecovery = null,
@@ -327,6 +334,19 @@ export class CentralAgentService {
         queue: serialQueue,
         notify: (draft, event) => this.#notify(draft, event),
         ...(resolvedImplementationSandbox ? { sandboxMode: resolvedImplementationSandbox } : {}),
+      })
+    // 环境安全清理（票 16）：先检查后删除；产物保存校验端口缺省时显式清理要求
+    // `preservedRefs` 声明，自动清理跳过（不写伪事实、不产生噪声通知）。
+    this.cleanup =
+      cleanupService ??
+      new CleanupCoordinator({
+        store,
+        clock,
+        ids,
+        git,
+        artifacts,
+        notify: (draft, event) => this.#notify(draft, event),
+        mergeWindowMs: this.notificationMergeWindowMs,
       })
     // 停止编排：持久派发栅栏、取消与残留处置、三态核实与恢复（票 13）。
     this.stop = new StopCoordinator({
@@ -556,12 +576,43 @@ export class CentralAgentService {
   async approveIntegration(taskId, input = {}) {
     const stateBefore = await this.store.read()
     const target = nonEmptyString(taskId) ? stateBefore.tasks?.[taskId.trim()] ?? null : null
-    const result =
+    const raw =
       target?.kind === 'cross-workspace'
         ? await this.crossWorkspace.approveIntegration(taskId, input)
         : await this.integration.approveIntegration(taskId, input)
+    const result = await this.#autoCleanAfterIntegration(raw)
     const state = await this.store.read()
     return { ...result, task: this.#taskView(state, result.taskId ?? String(taskId).trim()) }
+  }
+
+  /**
+   * 环境安全清理（票 16）：集成验证成功且安全条件全部满足后删除任务 worktree 与已合并
+   * 的本地任务分支；任一条件不满足只保留环境并报告缺失条件（含检查依据）。
+   *
+   * 只按任务记录定位路径，不接受调用方传入待删路径；`preservedRefs` 是“必要证据/产物
+   * 已保存到不随清理消失的位置”的显式声明。清理幂等：重复调用返回 `already-cleaned`。
+   * @param {string} taskId
+   * @param {{ preservedRefs?: string[], by?: string, note?: string }} [input]
+   */
+  async cleanEnvironment(taskId, input = {}) {
+    const result = await this.cleanup.clean(taskId, {
+      preservedRefs: input.preservedRefs,
+      by: input.by,
+      note: input.note,
+    })
+    const state = await this.store.read()
+    return { ...result, task: this.#taskView(state, result.taskId ?? String(taskId).trim()) }
+  }
+
+  /** 集成完成后的自动清理尝试：失败不影响集成结果，也不伪造清理事实。 */
+  async #autoCleanAfterIntegration(result) {
+    if (result?.outcome !== 'integration_completed') return result
+    try {
+      await this.cleanup.autoClean(result.taskId)
+    } catch {
+      // 自动清理是旁路动作：失败只保留环境，显式清理接口可再次触发。
+    }
+    return result
   }
 
   /**
@@ -1782,6 +1833,8 @@ export class CentralAgentService {
       acceptance: acceptanceView(task.acceptance),
       integrationApproval: integrationApprovalView(state, task),
       integration: integrationView(task),
+      // 票 16：环境清理事实（时间、范围、逐单元结果、保留原因与证据引用）。
+      cleanup: cleanupView(task.cleanup),
       attention: task.attention ?? null,
       // 票 13：停止代次、栅栏与三态核实结果（不自动回滚；影响只报告）。
       stopEpoch: currentStopEpoch(task),
@@ -1852,6 +1905,8 @@ export class CentralAgentService {
       acceptedAt: task.acceptance?.acceptedAt ?? null,
       integrationStatus: task.integration?.status ?? null,
       integrationTargetBranch: task.integration?.target?.branch ?? null,
+      // 票 16：环境清理状态（侧栏提示用；详情走 getTask().cleanup / 恢复包 cleanups）。
+      cleanupStatus: task.cleanup?.status ?? null,
       pendingQuestionCount: state
         ? questionIds.filter((id) => state.questions?.[id]?.status === 'pending').length
         : 0,

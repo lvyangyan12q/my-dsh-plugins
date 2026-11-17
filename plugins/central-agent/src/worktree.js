@@ -6,6 +6,12 @@
  * - `ensureWorktree({repoPath, worktreePath, branch, baseCommit})`：创建或复用任务 worktree
  *   与分支（`git worktree add`）。只有在 git 命令成功且回读确认后才返回 created:true。
  *
+ * 除实施与集成所需方法外，票 16 提供清理端口：
+ * - `inspectWorktree(...)`：只读检查 worktree 是否干净、任务分支是否已合入目标分支；
+ * - `removeWorktree(...)`：删除任务记录中已注册的 worktree（不加 `--force`）；
+ * - `deleteMergedBranch(...)`：只删除已合入的本地 `central-agent/` 任务分支（`branch -d`）。
+ * 三者都不 push、不部署、不删除远程分支，也不接受调用方指定的任意路径。
+ *
  * 命令通过注入的 `runGit(args, {cwd})` 执行；参数以数组传递，不经 shell。
  */
 import { execFile } from 'node:child_process'
@@ -326,6 +332,257 @@ export function createGitWorktreePort({ runGit = defaultRunGit } = {}) {
         targetCommit: commit,
         summary,
       }
+    },
+
+    /**
+     * 票 16：读取任务 worktree 的清理前置事实（只读）。
+     *
+     * 返回 worktree 是否仍注册在 git 中、是否脏、任务分支是否存在、是否已合入目标分支，
+     * 以及未合并提交清单。任何读取失败都返回 `dirty:null` / `merged:null`，由服务层按
+     * fail closed 处理（不把“读不到”当成“干净/已合并”）。
+     * @param {{ repoPath?: string | null, worktreePath?: string | null, branch?: string | null,
+     *   targetBranch?: string | null }} request
+     */
+    async inspectWorktree({ repoPath = null, worktreePath = null, branch = null, targetBranch = null } = {}) {
+      const cwd = nonEmpty(requestPath(repoPath)) ? String(repoPath).trim() : ''
+      const path = nonEmpty(requestPath(worktreePath)) ? String(worktreePath).trim() : ''
+      if (cwd === '' || path === '') {
+        throw new HubError('cleanup-request-invalid', '清理检查需要仓库路径与 worktree 路径', {
+          status: 400,
+          details: { repoPath: repoPath ?? null, worktreePath: worktreePath ?? null },
+        })
+      }
+      const branchName = nonEmpty(requestPath(branch)) ? String(branch).trim() : null
+      const target = nonEmpty(requestPath(targetBranch)) ? String(targetBranch).trim() : null
+
+      let entries = []
+      let listError = null
+      try {
+        entries = await listWorktrees(cwd)
+      } catch (error) {
+        listError = String(error?.message ?? error)
+      }
+      const found = entries.find(
+        (entry) => entry.path && canonicalPathKey(entry.path) === canonicalPathKey(path),
+      )
+      const result = {
+        source: 'git-worktree',
+        repoPath: cwd,
+        path,
+        exists: Boolean(found?.path),
+        registered: Boolean(found),
+        branch: branchName,
+        currentBranch: found?.branch ? found.branch.replace(/^refs\/heads\//, '') : null,
+        head: found?.head ?? null,
+        branchExists: null,
+        targetBranch: target,
+        targetBranchExists: null,
+        merged: null,
+        unmergedCommits: [],
+        dirty: null,
+        changes: [],
+        error: listError ? { stage: 'worktree-list', message: listError } : null,
+      }
+      if (listError) return result
+
+      const refExists = async (ref) => {
+        try {
+          await runGit(['rev-parse', '--verify', '--quiet', ref], { cwd })
+          return true
+        } catch {
+          return false
+        }
+      }
+      if (branchName !== null) result.branchExists = await refExists(`refs/heads/${branchName}`)
+      if (target !== null) result.targetBranchExists = await refExists(`refs/heads/${target}`)
+
+      if (result.exists) {
+        try {
+          const porcelain = await runGit(
+            ['-c', 'core.quotepath=false', 'status', '--porcelain', '--untracked-files=all'],
+            { cwd: path },
+          )
+          result.changes = String(porcelain)
+            .split(/\r?\n/)
+            .filter((line) => line.trim() !== '')
+            .map((line) => ({ status: line.slice(0, 2).trim() || line.slice(0, 2), path: line.slice(3).trim() }))
+          result.dirty = result.changes.length > 0
+          try {
+            result.head = (await runGit(['rev-parse', 'HEAD'], { cwd: path })).trim()
+          } catch {
+            // HEAD 读取失败不影响脏/合并判定，保留 worktree 列表里的 head。
+          }
+        } catch (error) {
+          result.dirty = null
+          result.error = { stage: 'worktree-status', message: String(error?.message ?? error) }
+        }
+      }
+
+      if (branchName !== null && branchName === target) {
+        result.merged = true
+      } else if (branchName !== null && target !== null && result.branchExists === true && result.targetBranchExists === true) {
+        try {
+          await runGit(['merge-base', '--is-ancestor', `refs/heads/${branchName}`, `refs/heads/${target}`], { cwd })
+          result.merged = true
+        } catch {
+          result.merged = false
+          try {
+            const log = String(
+              await runGit(
+                ['-c', 'core.quotepath=false', 'log', '--oneline', '--max-count=20', `${target}..${branchName}`, '--'],
+                { cwd },
+              ),
+            ).trim()
+            result.unmergedCommits = log === ''
+              ? []
+              : log.split(/\r?\n/).map((line) => {
+                  const space = line.indexOf(' ')
+                  return space < 0
+                    ? { commit: line.trim(), subject: null }
+                    : { commit: line.slice(0, space).trim(), subject: line.slice(space + 1).trim() }
+                })
+          } catch {
+            result.unmergedCommits = []
+          }
+        }
+      }
+      return result
+    },
+
+    /**
+     * 票 16：删除**任务记录中已注册**的 worktree（不加 `--force`）。
+     *
+     * 只删除 git 认得的 worktree；未注册路径一律视为无需删除（不做目录级 rm）。
+     * 仍脏的 worktree 由 git 拒绝删除，这里如实抛出 `worktree-remove-failed`，不隐式强删。
+     * @param {{ repoPath?: string | null, worktreePath?: string | null, branch?: string | null }} request
+     */
+    async removeWorktree({ repoPath = null, worktreePath = null, branch = null } = {}) {
+      const cwd = nonEmpty(requestPath(repoPath)) ? String(repoPath).trim() : ''
+      const path = nonEmpty(requestPath(worktreePath)) ? String(worktreePath).trim() : ''
+      if (cwd === '' || path === '') {
+        throw new HubError('cleanup-request-invalid', '删除 worktree 需要仓库路径与 worktree 路径', {
+          status: 400,
+          details: { repoPath: repoPath ?? null, worktreePath: worktreePath ?? null },
+        })
+      }
+      const branchName = nonEmpty(requestPath(branch)) ? String(branch).trim() : null
+      const entries = await listWorktrees(cwd)
+      const found = entries.find(
+        (entry) => entry.path && canonicalPathKey(entry.path) === canonicalPathKey(path),
+      )
+      if (!found) return { removed: false, alreadyAbsent: true, path }
+      const actualBranch = found.branch ? found.branch.replace(/^refs\/heads\//, '') : null
+      if (branchName !== null && actualBranch !== null && actualBranch !== branchName) {
+        throw new HubError('worktree-branch-mismatch', `worktree 实际绑定 ${actualBranch}，不是任务记录的分支 ${branchName}`, {
+          status: 409,
+          details: { worktreePath: path, expectedBranch: branchName, actualBranch },
+        })
+      }
+      try {
+        await runGit(['worktree', 'remove', path], { cwd })
+      } catch (error) {
+        throw new HubError('worktree-remove-failed', `git worktree remove 失败：${String(error?.message ?? error)}`, {
+          status: 500,
+          details: { worktreePath: path, branch: branchName },
+        })
+      }
+      const after = await listWorktrees(cwd)
+      if (after.some((entry) => entry.path && canonicalPathKey(entry.path) === canonicalPathKey(path))) {
+        throw new HubError('worktree-remove-failed', 'worktree 命令返回成功但仍在 git worktree 列表中', {
+          status: 500,
+          details: { worktreePath: path, branch: branchName },
+        })
+      }
+      return { removed: true, alreadyAbsent: false, path, branch: branchName, commit: found.head ?? null }
+    },
+
+    /**
+     * 票 16：删除**已合入目标分支**的本地任务分支（`git branch -d`，非 `-D`）。
+     *
+     * 只接受 `central-agent/` 前缀的任务分支；拒绝目标分支本身与非任务分支；
+     * 未合入时抛 `branch-not-merged`（409）并保留分支。只操作本地 refs/heads，不碰远程分支。
+     * @param {{ repoPath?: string | null, branch?: string | null, targetBranch?: string | null }} request
+     */
+    async deleteMergedBranch({ repoPath = null, branch = null, targetBranch = null } = {}) {
+      const cwd = nonEmpty(requestPath(repoPath)) ? String(repoPath).trim() : ''
+      const name = nonEmpty(requestPath(branch)) ? String(branch).trim() : ''
+      const target = nonEmpty(requestPath(targetBranch)) ? String(targetBranch).trim() : ''
+      if (cwd === '' || name === '' || target === '') {
+        throw new HubError('cleanup-request-invalid', '删除分支需要仓库路径、任务分支与目标分支', {
+          status: 400,
+          details: { repoPath: repoPath ?? null, branch: branch ?? null, targetBranch: targetBranch ?? null },
+        })
+      }
+      if (name === target) {
+        throw new HubError('branch-target-refused', '目标分支本身永远不是清理对象', {
+          status: 400,
+          details: { branch: name, targetBranch: target },
+        })
+      }
+      if (!name.startsWith(`${WORKTREE_BRANCH_PREFIX}/`)) {
+        throw new HubError('branch-not-task-branch', `只清理 ${WORKTREE_BRANCH_PREFIX}/ 前缀的本地任务分支`, {
+          status: 403,
+          details: { branch: name, expectedPrefix: `${WORKTREE_BRANCH_PREFIX}/` },
+        })
+      }
+      const refExists = async (ref) => {
+        try {
+          await runGit(['rev-parse', '--verify', '--quiet', ref], { cwd })
+          return true
+        } catch {
+          return false
+        }
+      }
+      if (!(await refExists(`refs/heads/${target}`))) {
+        throw new HubError('integration-target-branch-missing', `仓库中不存在目标分支 ${target}；不猜测合并依据`, {
+          status: 409,
+          details: { repoPath: cwd, targetBranch: target },
+        })
+      }
+      if (!(await refExists(`refs/heads/${name}`))) {
+        return { deleted: false, alreadyAbsent: true, branch: name, commit: null }
+      }
+      let merged = false
+      try {
+        await runGit(['merge-base', '--is-ancestor', `refs/heads/${name}`, `refs/heads/${target}`], { cwd })
+        merged = true
+      } catch {
+        merged = false
+      }
+      if (!merged) {
+        let unmergedCommits = []
+        try {
+          const log = String(
+            await runGit(
+              ['-c', 'core.quotepath=false', 'log', '--oneline', '--max-count=20', `${target}..${name}`, '--'],
+              { cwd },
+            ),
+          ).trim()
+          unmergedCommits = log === '' ? [] : log.split(/\r?\n/).map((line) => line.trim())
+        } catch {
+          unmergedCommits = []
+        }
+        throw new HubError('branch-not-merged', `任务分支 ${name} 尚未合入 ${target}；不删除未合并提交`, {
+          status: 409,
+          details: { branch: name, targetBranch: target, unmergedCommits },
+        })
+      }
+      const commit = (await runGit(['rev-parse', 'refs/heads/' + name], { cwd })).trim()
+      try {
+        await runGit(['branch', '-d', name], { cwd })
+      } catch (error) {
+        throw new HubError('branch-delete-failed', `删除已合并任务分支失败：${String(error?.message ?? error)}`, {
+          status: 500,
+          details: { branch: name, commit },
+        })
+      }
+      if (await refExists(`refs/heads/${name}`)) {
+        throw new HubError('branch-delete-failed', 'branch 命令返回成功但分支仍存在', {
+          status: 500,
+          details: { branch: name, commit },
+        })
+      }
+      return { deleted: true, alreadyAbsent: false, branch: name, commit }
     },
 
     /**

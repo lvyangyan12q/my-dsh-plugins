@@ -22,6 +22,8 @@ export const ROUTES = [
   { name: 'stop-verify', method: 'POST', path: '/api/central-agent/stop-verify' },
   { name: 'resume', method: 'POST', path: '/api/central-agent/resume' },
   { name: 'integrate', method: 'POST', path: '/api/central-agent/integrate' },
+  // 票 16：集成验证成功且安全条件满足后的任务环境清理（先检查后删除；条件不满足只保留）。
+  { name: 'cleanup', method: 'POST', path: '/api/central-agent/cleanup' },
   // 票 17：投递恢复报告与显式恢复（重启后由插件自动跑一次，这里也可手动触发）。
   // 注意与票 11 的换会话恢复包（`/recovery`）区分：这里是消息投递对账。
   { name: 'delivery-recovery', method: 'GET', path: '/api/central-agent/delivery-recovery' },
@@ -47,6 +49,7 @@ const POST_ROUTES = new Set([
   'approve',
   'implement',
   'integrate',
+  'cleanup',
   'delivery-recover',
   'retrospective-confirm',
   'retrospective-run',
@@ -202,6 +205,14 @@ export async function handleRoute(name, service, request, unavailableReason = nu
         }
         case 'delivery-recover': {
           return json(200, { report: await service.recoverDeliveries() })
+        }
+        case 'cleanup': {
+          const result = await service.cleanEnvironment(requireTaskId(body), {
+            preservedRefs: body.preservedRefs,
+            by: body.by,
+            note: body.note,
+          })
+          return json(200, result)
         }
         case 'retrospective-confirm': {
           const result = await service.confirmRetrospective(requireTaskId(body), {
