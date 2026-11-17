@@ -8,10 +8,74 @@ function evidenceSection(evidence) {
   return JSON.stringify(Array.isArray(evidence) ? evidence : [], null, 2)
 }
 
-export function buildAnalysisPrompt({ description, workspace }) {
+/** 背景包条目一行：只给范围、标题、摘要与引用路径，不含正文。 */
+function knowledgeEntryLine(entry) {
+  const scope = entry.scope === 'project' ? `项目：${entry.project ?? '未标注'}` : '全局'
+  const summary = entry.summary === '' ? '（无摘要，仅引用）' : entry.summary
+  const readAt = entry.readAt ? `，读取于 ${entry.readAt}` : entry.read ? '' : '，文章缺失'
+  return `- [${scope}] ${entry.title} — ${summary}（路径：${entry.path ?? '未知'}${readAt}）`
+}
+
+/**
+ * 知识背景段落（票 21）：只展示来源引用、摘要、读取链路与缺口，不传文章正文。
+ * 降级时明确标注“无知识依据”，避免执行会话把缺口当约束或自行补全。
+ */
+function knowledgeSection(knowledge) {
+  if (!knowledge || typeof knowledge !== 'object') return []
+  const lines = ['', '知识背景（按索引读取；只有引用与摘要，不含文章正文）：']
+  if (knowledge.status === 'grounded') {
+    lines.push(`状态：已按索引读取（${(knowledge.entries ?? []).length} 条；项目：${knowledge.project ?? '未识别'}）`)
+    if (knowledge.policy?.path) {
+      lines.push(`知识政策：${knowledge.policy.path}（读取于 ${knowledge.policy.readAt ?? '未知'}）`)
+    }
+    const trace = Array.isArray(knowledge.trace) ? knowledge.trace : []
+    if (trace.length > 0) {
+      lines.push('读取链路：')
+      for (const [index, item] of trace.entries()) {
+        const when = item.readAt ? `，读取于 ${item.readAt}` : ''
+        lines.push(`${index + 1}. ${item.step}：${item.path ?? '（缺失）'}（${item.outcome}${when}）`)
+      }
+    }
+    const entries = Array.isArray(knowledge.entries) ? knowledge.entries : []
+    const byId = new Map(entries.map((entry) => [entry.id, entry]))
+    const globalIds = knowledge.groups?.global ?? []
+    const projectIds = knowledge.groups?.project ?? []
+    if (globalIds.length > 0) {
+      lines.push('全局偏好 / 通用约束：')
+      for (const id of globalIds) {
+        const entry = byId.get(id)
+        if (entry) lines.push(knowledgeEntryLine(entry))
+      }
+    }
+    if (projectIds.length > 0) {
+      lines.push('当前项目约束：')
+      for (const id of projectIds) {
+        const entry = byId.get(id)
+        if (entry) lines.push(knowledgeEntryLine(entry))
+      }
+    }
+    if (knowledge.truncated) lines.push('背景包已按上限截断；未列出的条目不是已确认约束。')
+  } else {
+    const codes = (knowledge.gaps ?? []).map((gap) => gap.code).join(', ') || 'missingPolicy'
+    lines.push(`状态：无知识依据（${codes}）`)
+  }
+  const gaps = Array.isArray(knowledge.gaps) ? knowledge.gaps : []
+  if (gaps.length > 0) {
+    lines.push('知识缺口：')
+    for (const gap of gaps.slice(0, 8)) {
+      lines.push(`- ${gap.code}：${gap.message ?? '不可读'}（${gap.path ?? '未知路径'}）`)
+    }
+  }
+  lines.push('说明：背景包只含引用与摘要；需要正文时按上述路径在工作区内自行只读读取。')
+  lines.push('不得编造背景包以外的约束，不得自行修复知识索引；缺口表示知识未确认。')
+  return lines
+}
+
+export function buildAnalysisPrompt({ description, workspace, knowledge = null }) {
   return [
     '你是中枢任务（Central Agent）的独立执行会话，本任务处于只读分析阶段。',
     `工作区：${workspace}`,
+    ...knowledgeSection(knowledge),
     '',
     '任务需求：',
     description,

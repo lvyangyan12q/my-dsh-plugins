@@ -1,17 +1,19 @@
 # 中枢 Agent v0.1（Host 侧协调层）
 
-`dsh-central-agent` 是中枢 Agent v0.1 的 Host 侧协调层。已实现三个垂直切片：
+`dsh-central-agent` 是中枢 Agent v0.1 的 Host 侧协调层。已实现五个垂直切片：
 
 - **票 09（只读分析）**：用户提交「工作区 + 分析需求」→ 中枢创建独立执行会话（显式 read-only）→ 执行只读分析 → 回报结构化摘要与证据引用 → 派发**执行会话之外的独立只读审查会话** → 记录审查结论 `passed` / `blocked` → 用户接受后任务完成。
 - **票 10（向原任务可靠补充要求）**：执行过程中用户可以对**原任务**补充约束、纠正方向或回答执行会话提出的问题。补充投递到原任务绑定的执行会话（不新建任务、不换工作区），消息状态按证据分级显示 `saved → admitted → seen → processed`；同一 `messageId` 重复提交不产生第二条业务命令；旧尝试/重复报告只进历史，不覆盖当前状态。
 - **票 12（批准方案 → 按需进入 worktree）**：用户对具体方案版本批准后任务进入 `approved`（**此阶段不创建 worktree**）；只有显式「开始修改」动作才确认仓库身份/分支/基线提交/未提交修改处理方式，创建或复用任务 worktree 与分支，并切换到受限实施会话（`workspace-write`）；脏基线不自动 stash/提交/复制，非 Git 工作区拒绝进入实施。
 - **票 11（换会话恢复）**：新中枢会话可请求**恢复包**（活跃任务索引、每任务阶段与工作区、待决策项、批准引用、未交付结果摘要、最近失败/停止状态、待处理通知、记录缺口），只来自持久任务记录，不复制聊天/日志/报告正文；关键事件（待决策 / 失败 / 停止 / 交付）生成可恢复、可去重的通知记录，普通进度只落任务记录。
+- **票 21（按索引提供最小背景）**：分析任务派发前按「政策 → 主索引 → 主题索引 → 文章」读取相关约束与经验，构建只含引用与摘要的**最小背景包**，写入任务记录与提示词；项目专属经验按工作区隔离；政策/索引缺失时结构化报告缺口并降级为「无知识依据」，不阻塞派发、不编造约束、不写 Vault。
 
 本包是纯 ESM JavaScript，**无构建步骤**，测试只依赖 Node 内置 `node --test`，不需要 `pnpm install`。
 
 ## 当前边界（重要）
 
-- 实现「分析闭环 + 补充要求通道 + 方案批准/进入实施 + 换会话恢复」。**不实现停止（13）、独立审查返工（14）、验收/串行集成（15）、worktree 清理（16）、投递崩溃恢复（17）、崩溃对账与副作用核查（18）、跨工作区（19/20）**。
+- 实现「分析闭环 + 补充要求通道 + 方案批准/进入实施 + 换会话恢复 + 按索引最小背景」。**不实现停止（13）、独立审查返工（14）、验收/串行集成（15）、worktree 清理（16）、投递崩溃恢复（17）、崩溃对账与副作用核查（18）、跨工作区（19/20）、复盘（22）、知识维护（23）、知识复用验证（24）**。
+- 知识背景包（票 21）的**真实 Vault 接入未验证**：现有政策/主索引/主题索引入口缺失（见 `research/vault-readiness.md`），默认部署走降级（`missingPolicy`，任务照常派发但标注「无知识依据」）。索引解析格式是临时约定，等真实政策与索引就绪后替换；不补写政策、不新建索引、不写 Vault。
 - 换会话恢复只给**索引与摘要**，不做崩溃后的对账与副作用核查（票 18）：`capabilities.crashReconciliation=false`。记录缺失/不一致只写进恢复包 `gaps`，不由模型猜测补齐；`state.json` 版本不符时恢复请求显式失败（500 `store/bad-version`），不返回空包。
 - 通知只生成**持久化记录**，尚未实现通知投递/确认（ack）与真实唤醒宿主模型；待处理通知会保留到后续票据处理，不能把“有通知记录”当成“用户已收到”。
 - 批准后**不会**自动创建 worktree；worktree 只在 `startImplementation` 通过全部校验后创建或复用。失败时不会把未确认的 worktree 写成「已创建」。
@@ -44,7 +46,8 @@
 4. 补充通道事件：`HostSessionGateway` 订阅宿主 `session/event`，把 `user/message`（带 `source.rpcId`）上报给服务层的 `onSessionEvent`，用作消息 `seen` 证据；测试可直接调用该方法注入事件。
 5. 通知合并窗口：`notificationMergeWindowMs`（缺省 15 分钟，见 `src/notifications.js`）。
 6. 数据目录：`config.dataDir` > `<profileContext.dir>/central-agent`；不写被分析工作区。
-7. 缺少宿主服务时插件仍加载，路由返回 503 并说明缺哪些服务。
+7. 知识接入（票 21）：`config.knowledge` 可给 `source`（知识源端口），或给 `root` 由 `createFileKnowledgeSource` 创建只读文件源；缺省为无知识来源，派发时降级为「无知识依据」。详见下文「知识背景包」。
+8. 缺少宿主服务时插件仍加载，路由返回 503 并说明缺哪些服务。
 
 ## 对外 API
 
@@ -55,6 +58,7 @@ new CentralAgentService({
   store, gateway, clock, ids, inspector, reviewScheduler, // 票 09
   git, worktreeRoot, userActionResolver, implementationSandboxMode, implementationService, // 票 12
   notificationMergeWindowMs, // 票 11（缺省 15 分钟）
+  knowledge, // 票 21：{ source, topic?, limits? }；缺省无知识来源（降级）
 })
 ```
 
@@ -62,7 +66,7 @@ new CentralAgentService({
 
 | 方法 | 说明 |
 | --- | --- |
-| `submit({ workspace, workspaces?, description, title?, taskId?, intent? })` | 提交分析指令。返回 `{ outcome, task }`；`outcome` 为 `dispatched` / `clarification_required` / `attention_required`。 |
+| `submit({ workspace, workspaces?, description, title?, taskId?, intent?, topic? })` | 提交分析指令。`topic` 是可选知识主题提示（缺省按项目范围从主索引选择）。返回 `{ outcome, task }`；`outcome` 为 `dispatched` / `clarification_required` / `attention_required`。 |
 | `getTask(taskId)` | 任务视图；未知返回 `null`。 |
 | `listTasks()` | 任务侧栏摘要（按 `updatedAt` 倒序，含 `pendingQuestionCount`）。 |
 | `onSessionTurnEnd(sessionId, { requestId, reason, finalText })` | 接收执行/审查会话回合结束事实；只处理当前 `running` 尝试与匹配的 `requestId`，重复/迟到回报只进历史。 |
@@ -82,7 +86,7 @@ new CentralAgentService({
 
 | 方法与路径 | 作用 |
 | --- | --- |
-| `POST /api/central-agent/tasks` | 提交指令，body：`workspace` / `workspaces` / `description` / `taskId`；返回 `{ outcome, task }`。歧义时 `outcome=clarification_required`。 |
+| `POST /api/central-agent/tasks` | 提交指令，body：`workspace` / `workspaces` / `description` / `taskId` / `topic`；返回 `{ outcome, task }`。歧义时 `outcome=clarification_required`。 |
 | `GET /api/central-agent/tasks` | 任务侧栏摘要 `{ tasks: [...] }`。 |
 | `GET /api/central-agent/task?taskId=...` | 任务详情 `{ task }`；未知 404。 |
 | `GET /api/central-agent/recovery` | 换会话恢复包 `{ recovery }`（见下文）；存储版本不符时 500 `store/bad-version`。 |
@@ -249,6 +253,76 @@ saved（已持久化）──宿主接纳──▶ admitted（已投递/入队�
 7. **批准来源**：批准只认宿主记录的用户动作（注入 `userActionResolver`）；提示词、聊天摘要与模型输出不是许可。
 8. **提示词**：只说明任务、批准范围与输出格式，不作为权限边界。
 
+## 知识背景包（票 21）
+
+分析任务派发前按真实知识入口读取相关项目约束与经验，构建**最小背景包**：只附来源引用与摘要，不含文章正文；随任务记录持久化并写入分析提示词。政策/索引不可读时任务照常派发，但背景包明确标注「无知识依据」。复盘（22）、知识维护（23）、知识复用验证（24）与客户端展示不在本票范围。
+
+### 知识源端口（`src/knowledge-source.js`）
+
+服务通过构造参数 `knowledge` 注入：`{ source, topic?, limits? }`。`source` 是知识源端口，缺省即无知识来源（降级）。宿主配置 `config.knowledge` 也可直接给 `root`，由 `createFileKnowledgeSource` 创建只读文件源：
+
+```js
+config.knowledge = {
+  root: 'F:\\...\\vault',                // 真实 Vault 根（当前尚未验证）
+  policyPaths: ['knowledge-policy.md'],  // 政策候选路径，按顺序探测
+  masterIndexPath: 'wiki/_master-index.md',
+  topicIndexPattern: 'wiki/{topic}/_index.md',
+  articleRoot: '',                       // 文章路径相对根
+  topic: 'project-constraints',          // 可选主题提示
+  limits: { maxEntries: 8, maxChars: 2000 },
+}
+```
+
+端口契约（全部只读、缺失不抛异常）：
+
+| 方法 | 入参 | 返回 |
+| --- | --- | --- |
+| `readPolicy()` | — | `{ ok:true, path, content, readAt, tried }` 或 `{ ok:false, code:'missingPolicy', path, tried, message }` |
+| `readMasterIndex()` | — | 同上；缺失码 `missingIndex` |
+| `readTopicIndex({ topic, path })` | 主题名或主题索引路径 | 同上；缺失码 `missingIndex` |
+| `readArticle(path)` | 相对 Vault 根的文章路径 | `{ ok:true, path, content, readAt }` 或 `{ ok:false, code:'missingArticle', path, message }` |
+| `listDirectory(path)` | 相对目录 | `{ ok:true, path, entries:[{ name, path, type }] }`；只列元数据（诊断/后续维护票用） |
+
+文件实现用 `open(path, 'r')` 只读句柄读取，所有路径解析到 Vault 根内（越界按缺失处理）；本模块没有写 API，不创建/修改/删除任何文件。
+
+### 读取顺序与背景包字段
+
+顺序固定：**政策 → 主索引 → 主题索引 → 文章**。政策不可读即停（不读索引）；索引缺失/解析失败只报告缺口，不跳过索引直塞正文。
+
+任务记录的 `knowledge` 字段（同时出现在 `getTask` 视图与派发提示词中，不进入恢复包）：
+
+| 字段 | 内容 |
+| --- | --- |
+| `version` / `status` / `degraded` / `note` | 包版本（1）；`grounded` / `degraded`；降级时 `note` 说明「无知识依据」 |
+| `workspace` / `project` / `topic` / `builtAt` | 目标工作区、项目标识（工作区目录名）、主题提示、构建时间 |
+| `policy` | 政策引用 `{ path, readAt, title, summary }`；不可读时 `null` |
+| `trace[]` | 读取链路 `{ step, path, readAt, outcome, title }`；`step` 为 `policy` / `master-index` / `topic-index` / `article` |
+| `entries[]` | 背景条目（只含摘要）：`{ id, scope, project, title, path, sourcePath, summary, chars, read, readAt }` |
+| `groups` | `{ global:[entryId], project:[entryId] }`：全局偏好与项目约束分开标注 |
+| `selectedTopics[]` / `omittedTopics[]` | 实际读取的、以及未读取的主题索引与原因（`project-mismatch` / `scope-unknown` / `topic-limit`） |
+| `gaps[]` | 结构化缺口 `{ code, step, path, message }` |
+| `limits` / `omitted[]` / `truncated` | 生效上限、省略条目（`entry-limit` / `char-limit` / `project-mismatch` / `scope-unknown`）、是否截断 |
+
+上限是工程默认值（`DEFAULT_KNOWLEDGE_LIMITS`：主题 3、条目 8、摘要总字符 2000、单条摘要 240），应按模型上下文窗口配置；超出时截图并报告省略项，不整库加载。
+
+### 范围与降级规则
+
+- **项目隔离**：主题索引用 `## 全局` 与 `## 项目：<key>` 二级标题标注范围；项目条目只在 `<key>` 与当前工作区（目录名或路径后缀，忽略大小写）匹配时注入，其余进 `omitted`（`project-mismatch`）。范围未知的标题下条目一律隔离（`scope-unknown`）。
+- **缺口码**：`missingPolicy`（政策不可读，直接降级）、`missingIndex`（主/主题索引缺失或主题不匹配）、`missingArticle`（索引列出但文章缺失；条目保留索引摘要并标 `read:false`）、`parseError`（索引格式无法解析、知识源端口异常）。
+- **降级**：政策、主索引或全部主题索引不可读时 `status='degraded'`；分析任务照常派发，提示词明确「无知识依据 / 不得编造 / 不得自行修复索引」。知识缺失不会让任务进入 `needs_attention`。
+- **不写回**：读取路径不创建、不修改、不删除 Vault 文件；不补写政策、不新建索引（知识维护属票 23）。
+
+### 索引格式（临时约定，待政策确认）
+
+真实政策、主索引与主题索引的格式尚未确认（见 `research/vault-readiness.md`），当前解析器只是让链路可测试的**临时约定**：
+
+- 条目：`- [标题](相对路径.md) — 摘要`（摘要可省略）；
+- 范围：`## 全局`、`## 项目：<key>`；其它二级标题下的条目按范围未知隔离；
+- 没有范围标题时，条目按全局条目处理；
+- 非法链接条目、或整篇没有任何索引项，判为 `parseError`。
+
+政策/索引就绪后应替换为真实解析器；在此之前真实 Vault 一律走降级，不能把本约定当成真实知识政策。
+
 ## 换会话恢复与通知（票 11）
 
 ### 恢复包（`recoveryPackage()` / `GET /api/central-agent/recovery`）
@@ -258,7 +332,7 @@ saved（已持久化）──宿主接纳──▶ admitted（已投递/入队�
 | 字段 | 内容 |
 | --- | --- |
 | `kind` / `version` / `generatedAt` | `hub-recovery` / `1` / 生成时间 |
-| `capabilities` | `{ stop:false, crashReconciliation:false, knowledgeContext:false }`：未实现能力如实标注 |
+| `capabilities` | `{ stop:false, crashReconciliation:false, knowledgeContext:false }`：未实现能力如实标注；`knowledgeContext:false` 指恢复包不含知识背景（背景包在派发时生成，见票 21） |
 | `tasks[]` | 活跃任务索引（状态非 `completed`），按 `updatedAt` 倒序，默认最多 50 条。每项：`taskId`、`title`、`status`、`phase`（`clarification`/`analysis`/`review`/`decision`/`approved`/`implementation`/`attention`/`unknown`；`question_pending` 归入 `analysis`）、`workspacePath`、`planVersion`、`activeApprovalId`、`currentAttempt`（`attemptId`/`kind`/`status`/`sessionId` 绑定）、`worktree`、`latestResult`（`reportId`/`summary`/计数/审查结论）、`attentionCode`、`integrity` |
 | `pendingDecisions[]` | 待用户决策项：`kind` 为 `clarification` / `acceptance`（若存在方案，`kinds` 同时含 `plan-approval`）/ `question-answer`（含 `questions[]`：问题 ID、文本、选项）/ `implementation-start` / `review-rework` / `needs-attention`；含 `actions`、`ask`、`askedAt`、`attempt.available` |
 | `approvals[]` | 批准引用：`approvalId`、`planVersion`、`workspaces`、`scopeSummary`、`grantedAt`、`grantedBy`、`status`（`active`/`expired`/`missing`） |
@@ -311,7 +385,18 @@ node --test "tests/*.test.mjs"
 - 测试使用临时目录与 fake 网关/Host/git/用户动作来源，不接触真实 profile、会话存储或工作区之外的数据。
 - `worktree.test.mjs` 在**临时 git 仓库**上验证真实 `git worktree add` / 复用 / 脏文件识别；环境没有 git 时该文件整体 skip。**不会操作本仓库或其他真实 worktree。**
 - 覆盖接缝：`CentralAgentService`（提交/补充/回报/审查/验收/批准/进入实施/恢复包/通知）、批准校验纯函数、HTTP 路由映射、`HostSessionGateway` 端口映射与 `turn/end`/`user/message` 回报、真实 git worktree 端口、插件包形态。
+- `knowledge-source.test.mjs` / `knowledge-context.test.mjs` / `knowledge-dispatch.test.mjs` 覆盖票 21：临时目录样例 Vault 上的只读读取、路径越界、读取顺序与来源记录、项目隔离、条数/字符截断、`missingPolicy`/`missingIndex`/`missingArticle`/`parseError` 缺口、知识源异常降级、派发接入与「文章正文不进入任务记录/提示词」。不接触真实 Vault（`F:\dsh-space\aiCenter`）。
 - `recovery.test.mjs` 覆盖票 11：恢复包内容与字段、重启后恢复、缺口/孤儿记录与存储版本显式报错、通知分级（含提问与补充投递失败）与窗口去重、恢复后续作（批准/开始实施/澄清补充/补充要求/回答问题）与原尝试绑定、恢复/通知路由、旧 `state.json` 兼容。
+
+## 票 21 验收项对应
+
+| 验收项 | 落点 | 测试 |
+| --- | --- | --- |
+| 按主索引、主题索引、具体文章次序读取，记录实际路径、来源与适用范围 | `buildKnowledgeContext` 的 `trace`（路径/读取时间/来源摘要）+ `entries[].scope/project/sourcePath`；政策不可读不读索引 | `knowledge-context.test.mjs`、`knowledge-source.test.mjs` |
+| 只构建当前任务所需最小背景包，不整库加载、不注入无关项目专属经验 | `DEFAULT_KNOWLEDGE_LIMITS`（主题/条目/字符）+ `omitted`/`truncated`；`## 项目：<key>` 范围匹配与 `project-mismatch` 隔离 | `knowledge-context.test.mjs` |
+| 政策/索引/文章不可读时展示缺口并降级；不编造、不自行修复 | `gaps` 四类缺口码；`status='degraded'` + `note`；不跳过索引读取；不写回 | `knowledge-context.test.mjs` |
+| 不因读取而修改 Wiki、索引或原始资料 | 文件知识源只用 `open(path,'r')`；测试对比读取前后目录、mtime 与内容 | `knowledge-source.test.mjs` |
+| 派发时背景包附到任务记录与提示词，无知识来源时标注降级且不阻塞 | `#dispatch` 构建 `task.knowledge` 并传入 `buildAnalysisPrompt`；读取失败仍 `dispatched` | `knowledge-dispatch.test.mjs` |
 
 ## 票 11 验收项对应
 
@@ -359,6 +444,11 @@ node --test "tests/*.test.mjs"
 
 ## 明确未实现 / 降级
 
+- **真实 Vault 接入（票 21）**：现有政策、主索引、主题索引与整理 Skill 入口缺失（见 `research/vault-readiness.md`），本实现只在临时目录样例与 fake 上验证链路；真实 Vault 未读取、未验证，默认部署必然降级为 `missingPolicy`（任务照常派发、标注「无知识依据」）。不补写政策、不初始化 Vault、不新建索引。
+- **索引解析格式（票 21）**：`parseMarkdownIndex` 是本实现定义的临时约定（链接条目 + `## 全局` / `## 项目：<key>` 范围标题），不是真实知识政策。真实格式就绪后需替换解析器并回归；在此之前不能声称「真实知识索引读取通过」。
+- **知识提炼/维护/复用（22/23/24）**：不实现复盘、候选提炼、Wiki 维护与复用验证；知识源端口只读，`listDirectory` 只预留诊断能力，不在派发链路使用。
+- **背景包内容边界（票 21）**：只含引用与摘要，摘要取自主索引/主题索引；文章正文不进入任务记录、提示词与 `state.json`。索引没有摘要的条目只保留引用。ADR/决策没有独立解析，按主题索引条目处理。
+- **知识背景包上限与展示**：默认上限是工程选择（可配置）；无客户端知识面板/证据抽屉，只通过任务视图与提示词暴露。
 - **客户端面板与批准 UI**：无对话主区、侧栏、证据抽屉、批准按钮；批准/开始实施/补充/恢复只有服务函数与 HTTP 路由。路由层没有鉴权与 Origin 校验（由宿主连接层负责）。
 - **通知投递与确认**：只生成持久化通知记录并支持读取，**未实现投递状态流转（ack）、按通知唤醒宿主模型或面板角标**。待处理通知会一直保留；后续票需要定义“已投递/已确认”并清理，避免把记录当已通知。
 - **停止（13）**：未实现；`recentStops` 当前恒为空、`capabilities.stop=false`，`notifications` 尚无 `stop` 生产者。
@@ -396,3 +486,8 @@ node --test "tests/*.test.mjs"
 15. **通知投递状态**：契约 §10 的 `notifications` 含“已投递状态”；本实现只记录 `pending`，没有 ack/投递状态流转与唤醒机制。属后续票（与票 17 的消息消费证据相邻）。
 16. **恢复包范围与上限**：契约只列恢复内容，未规定条数/排序。本实现按 `updatedAt` 倒序、任务 50 / 通知 20 / 最近失败 5，省略数量在 `summary` 报告；已完成任务不进入活跃索引，用查询接口读取详情。
 17. **恢复包不等价于对账**：契约 §6 的恢复顺序包含 in-flight 核查与副作用核查；本票只做“记录视图 + 缺口报告”，票 18 才做对账。`capabilities` 明确标注，避免把“能恢复任务索引”当成“已确认执行结果”。
+18. **背景包上限**：契约要求上限按模型上下文窗口确定、不凭空固定。本实现给工程默认值（主题 3 / 条目 8 / 摘要总字符 2000 / 单条摘要 240）并允许配置，但具体数值仍需模型侧确认。
+19. **索引格式**：`parseMarkdownIndex` 的链接条目与 `## 全局` / `## 项目：<key>` 范围约定是临时约定，不是真实政策；真实入口就绪后必须替换解析器并回归，否则只能维持降级。
+20. **项目归属匹配**：当前按工作区目录名或路径后缀（忽略大小写）匹配 `项目：<key>`；多项目别名、同一仓库子目录、多工作区总任务的项目归属尚无契约，需后续确认。
+21. **主题选择**：显式 `topic` 优先；未指定时取主索引中与当前项目匹配的主题（最多 `maxTopics`）。真实索引若按任务关键词/标签路由，需要新契约补充。
+22. **知识条目摘要来源**：只使用索引提供的摘要，不从文章正文摘录；索引条目无摘要时只有引用。是否允许从正文生成摘要需政策确认（避免把摘录当摘要）。

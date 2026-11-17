@@ -7,8 +7,9 @@
  * `approvePlan()/startImplementation()` 完成方案批准与按需进入 worktree 的实施准入。
  * 宿主会话、时钟、标识生成、存储与 git 端口全部通过参数注入，测试用 fake。
  *
- * 实施编排在 implementation-service.js、补充通道在 followup-service.js；
- * 本类只做应用边界与视图组装。停止/集成/清理/知识读取属后续票据，未实现。
+ * 实施编排在 implementation-service.js、补充通道在 followup-service.js、
+ * 知识背景包在 context-pack.js（派发前按索引构建，票 21）；
+ * 本类只做应用边界与视图组装。停止/集成/清理属后续票据，未实现。
  */
 import { systemClock } from './clock.js'
 import { createIdFactory } from './ids.js'
@@ -21,6 +22,7 @@ import {
 import { inspectWorkspace, pathKey, samePath } from './workspace.js'
 import { assertActionAllowed } from './read-only-policy.js'
 import { buildAnalysisPrompt, buildReviewPrompt } from './prompts.js'
+import { buildKnowledgeContext } from './context-pack.js'
 import { parseAnalysisReport, parseReviewVerdict } from './report-parser.js'
 import {
   collectTaskFollowups,
@@ -45,6 +47,21 @@ const ANALYSIS = 'analysis'
 const READ_ONLY_SANDBOX = 'read-only'
 
 const nonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
+
+/**
+ * 知识接入配置（票 21）：`source` 是可注入知识源端口；未注入即降级为无知识依据。
+ * `topic` 是可选主题提示，`limits` 覆盖背景包条数/字符上限。
+ * @param {any} knowledge
+ */
+function normalizeKnowledgeConfig(knowledge) {
+  if (!knowledge || typeof knowledge !== 'object') return { source: null, topic: null, limits: null }
+  const directSource = typeof knowledge.readPolicy === 'function' ? knowledge : null
+  return {
+    source: knowledge.source && typeof knowledge.source === 'object' ? knowledge.source : directSource,
+    topic: nonEmptyString(knowledge.topic) ? knowledge.topic.trim() : null,
+    limits: knowledge.limits && typeof knowledge.limits === 'object' ? knowledge.limits : null,
+  }
+}
 
 export function taskTitle(description) {
   const firstLine = String(description ?? '')
@@ -94,6 +111,7 @@ export class CentralAgentService {
     implementationSandboxMode = null,
     implementationService = null,
     notificationMergeWindowMs = DEFAULT_NOTIFICATION_MERGE_WINDOW_MS,
+    knowledge = null,
   } = {}) {
     if (!store) throw new Error('CentralAgentService 需要任务存储（store）')
     if (!gateway) throw new Error('CentralAgentService 需要会话网关（gateway）')
@@ -102,6 +120,8 @@ export class CentralAgentService {
     this.clock = clock
     this.ids = ids
     this.inspector = inspector
+    // 知识接入（票 21）：source 缺省时背景包降级为“无知识依据”，不阻塞任务派发。
+    this.knowledge = normalizeKnowledgeConfig(knowledge)
     // 通知合并窗口：同一任务同一事件类型在窗口内合并，不逐条唤醒中枢。
     this.notificationMergeWindowMs =
       Number.isFinite(notificationMergeWindowMs) && notificationMergeWindowMs >= 0
@@ -216,7 +236,7 @@ export class CentralAgentService {
       })
     }
 
-    return this.#dispatch({ task, description, title: input.title, intent, target })
+    return this.#dispatch({ task, description, title: input.title, intent, target, topic: input.topic })
   }
 
   /** 查询单个任务视图；不存在返回 null。 */
@@ -770,6 +790,7 @@ export class CentralAgentService {
           readOnly: true,
           status: 'clarification_required',
           workspace: null,
+          knowledge: null,
           clarification: null,
           attention: null,
           decision: null,
@@ -791,6 +812,7 @@ export class CentralAgentService {
       }
       current.clarification = { reason, message, candidates, askedAt: now }
       if (!keepStatus) current.status = 'clarification_required'
+      current.knowledge ??= null
       current.updatedAt = now
       this.#notify(state, {
         taskId,
@@ -806,14 +828,22 @@ export class CentralAgentService {
     return { outcome: 'clarification_required', task: this.#taskView(state, taskId) }
   }
 
-  async #dispatch({ task, description, title, intent, target }) {
+  async #dispatch({ task, description, title, intent, target, topic = null }) {
     const startedAt = this.clock.now()
     const taskId = task?.id ?? this.ids.task()
     const attemptId = this.ids.attempt()
     const requestedSessionId = this.ids.session()
     const requestId = `${taskId}:analysis:1`
     const workspace = { path: target.canonical, requestedPath: target.requested, isGit: target.isGit }
-    const prompt = buildAnalysisPrompt({ description, workspace: target.canonical })
+    // 知识背景包（票 21）：政策/索引不可读时降级为“无知识依据”，任务照常派发。
+    const knowledge = await buildKnowledgeContext({
+      source: this.knowledge.source,
+      workspace: target.canonical,
+      topic: nonEmptyString(topic) ? topic.trim() : this.knowledge.topic,
+      limits: this.knowledge.limits,
+      clock: this.clock,
+    })
+    const prompt = buildAnalysisPrompt({ description, workspace: target.canonical, knowledge })
 
     await this.store.mutate((state) => {
       let current = state.tasks[taskId]
@@ -826,6 +856,7 @@ export class CentralAgentService {
           readOnly: true,
           status: 'dispatching',
           workspace,
+          knowledge: null,
           clarification: null,
           attention: null,
           decision: null,
@@ -846,6 +877,7 @@ export class CentralAgentService {
         state.tasks[taskId] = current
       }
       current.workspace = workspace
+      current.knowledge = knowledge
       current.clarification = null
       current.attention = null
       current.status = 'dispatching'
@@ -1051,6 +1083,7 @@ export class CentralAgentService {
       readOnly: task.readOnly,
       status: task.status,
       workspace: task.workspace,
+      knowledge: task.knowledge ?? null,
       plan: task.plan ?? null,
       approval: approval ? approvalView(approval) : null,
       activeApprovalId: task.activeApprovalId ?? null,
@@ -1104,6 +1137,8 @@ export class CentralAgentService {
       intent: task.intent,
       workspacePath: task.workspace?.path ?? null,
       isGit: task.workspace?.isGit ?? null,
+      knowledgeStatus: task.knowledge?.status ?? null,
+      knowledgeGapCodes: (task.knowledge?.gaps ?? []).map((gap) => gap.code),
       planVersion: task.plan?.version ?? null,
       worktreePath: task.worktree?.path ?? null,
       worktreeBranch: task.worktree?.branch ?? null,
