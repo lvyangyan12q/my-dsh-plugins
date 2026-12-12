@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>学习课堂 · 条件概率交互样例</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#202521;background:#fafbf9;font:15px/1.75 system-ui,"Microsoft YaHei",sans-serif}
+header,footer,.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{background:white;border-bottom:1px solid #e5e9e4;padding:14px 4%}
+main{max-width:990px;margin:6vh auto;padding:0 22px;display:grid;grid-template-columns:210px 1fr;gap:36px}
+main:has(nav[hidden]){display:block;max-width:690px;margin-top:13vh}
+article{min-width:0}h1{font-size:clamp(25px,4vw,36px);line-height:1.3;letter-spacing:-.04em;margin:14px 0 22px}
+small,nav,p{color:#59665e}small{font-size:13px}strong{color:#166646}button,input,textarea{font:inherit;color:inherit}
+button{cursor:pointer;background:white;border:1px solid #d8ded8;border-radius:9px;padding:8px 15px}
+button:hover,button[aria-current=true]{background:#e6f5e9;color:#125933}
+button.primary{background:#202723;color:white;border-color:#202723}
+button:disabled{opacity:.45;cursor:default}nav button{font-size:14px;text-align:left;width:100%;margin:4px 0;background:transparent;border-color:transparent}
+.paper,textarea{border-radius:16px;border:1px solid #dfe5df;background:white;padding:22px;margin:16px 0}
+textarea{display:block;width:100%;resize:vertical;min-height:105px}footer{margin-top:24px;border-top:1px solid #dce4dc;padding:20px 0}
+.grid{display:grid;grid-template-columns:repeat(10,1fr);gap:5px;max-width:240px;margin:20px auto}
+i{aspect-ratio:1;border-radius:50%;background:#e0e4e2;transition:opacity .35s}
+i.metro{background:#7da9d8}i.umbrella{background:#168456}i.dim{opacity:.12}
+input[type=range]{width:100%;accent-color:#168456}label{display:block;margin:12px 0}
+output{font-size:22px;font-weight:650;color:#166646}.flow{text-align:center;display:grid;gap:9px}.flow button{padding:16px}
+@media(max-width:720px){main{display:block;margin:22px auto}nav{margin-bottom:20px}nav button{width:auto;padding:5px 9px}nav small{display:block}.paper{padding:16px}}
+@media(prefers-reduced-motion:reduce){i{transition:none}}
+</style>
+<header><b>◒　学习课堂</b><small>条件概率 · 离线交互样例</small><button onclick="location.reload()">重新体验</button></header>
+<main><nav hidden></nav><article tabindex="-1"></article></main>
+<script>
+const article = document.querySelector('article')
+const nav = document.querySelector('nav')
+const titles = ['找出同时发生的事','为什么分母变了？','换个情境试一试']
+const goals = ['从 100 人中找出交集','区分联合概率和条件概率','独立判断该从谁中抽取']
+let lesson = 0, count = 40, filtered = false, prediction = '', answer = null, question = '', side = null
+let returnY = 0
+const button = (text, action, primary=false) =>
+  '<button class="'+(primary?'primary':'')+'" onclick="'+action+'">'+text+'</button>'
+function show(html) {
+  article.innerHTML = html
+  article.focus({preventScroll:true})
+  window.scrollTo(0,0)
+}
+function start() {
+  show('<small>新课程　/　示例目标</small><h1>你想学会做什么？</h1><div class="paper">我想看懂条件概率，遇到题目能自己判断该用哪个分母。</div><footer><small>零基础 · 每次 10 分钟</small>'+button('设计课程 →','plan()',true)+'</footer>')
+}
+function plan() {
+  show('<small>3 节课　·　约 25 分钟</small><h1>学会判断概率的分母</h1><p>最后，你会在一个新例子里独立找出抽取范围。</p>'+
+    titles.map((title,index)=>'<div class="paper"><b>0'+(index+1)+'　'+title+'</b><br><small>'+goals[index]+'</small></div>').join('')+
+    '<footer><small>完成一节后接着进入下一节，可随时暂停。</small>'+button('开始第一课 →','learn()',true)+'</footer>')
+}
+function learn() {
+  nav.hidden = false
+  nav.innerHTML = '<small>课程大纲　·　已完成 '+lesson+'/3</small>'+titles.map((title,index)=>
+    '<button aria-current="'+(index===lesson)+'" onclick="preview('+index+')">'+(index<lesson?'✓ ':index+1+'　')+title+'</button>').join('')+
+    '<hr>'+button('课程脉络','mapView()')+(side?button('课外课堂 · 1','reopenSide()'):'')
+  if (lesson===3) {
+    show('<small>3 / 3　·　课程结束</small><h1>先找抽取范围，再数符合条件的对象。</h1><div class="paper">从全体中抽，分母是 100。已知坐地铁，分母就变成坐地铁的人数。<p>迁移练习中，已知抽到小说，所以只看 20 本小说。</p></div>'+button('回顾分母变化','preview(1)'))
+    return
+  }
+  const heading='<small>第 '+(lesson+1)+' 课 / 3</small><h1>'+titles[lesson]+'</h1>'
+  if(lesson===0) show(heading+'<p>100 人里，40 人坐地铁。其中 30 人还带了伞。随机从全部人里抽一人，同时坐地铁又带伞的概率是多少？</p><div class="paper">'+button('30%','checkFirst(true)')+'　'+button('75%','checkFirst(false)')+'<p id="feedback" role="status"></p></div>')
+  if(lesson===1) {
+    show(heading+'<p>现在已知抽到的人坐地铁。他带伞的概率是多少？</p>'+
+      (prediction?'<div class="paper"><small id="hint"></small><div class="grid" aria-hidden="true"></div><small>绿色为带伞的地铁乘客，蓝色为其他地铁乘客，灰色为其余人。</small><label>地铁乘客 <b id="people"></b> 人<input type="range" min="30" max="100" value="'+count+'" oninput="count=Number(this.value);draw()"></label><div class="row">'+button('切换观察范围','filtered=!filtered;draw()')+'<output></output></div></div>'+button('问老师','ask()')+'<footer><small>下一课 · 换个情境试一试</small>'+button('完成并继续 →','advance()',true)+'</footer>':
+      '<div class="row">'+['30%','75%','还不确定'].map((v,i)=>button(v,'predict('+i+')')).join('')+'</div>'))
+    if(prediction) draw()
+  }
+  if(lesson===2) show(heading+'<p>80 本书里有 20 本小说，其中 5 本获奖。随机抽一本小说，获奖概率是多少？</p><div class="paper">'+button('5 / 80','checkLast(false)')+'　'+button('5 / 20','checkLast(true)')+'<p id="feedback" role="status"></p></div>')
+  if(answer!==null && lesson===0) checkFirst(answer)
+  if(answer!==null && lesson===2) checkLast(answer)
+}
+function checkFirst(ok) {
+  answer=ok
+  document.querySelector('#feedback').innerHTML=ok?'对，抽取范围是全部 100 人。下一步，只从坐地铁的人中抽。<br>'+button('完成并继续 →','advance()',true):'75% 用了 40 作分母。题目从全部 100 人中抽，请再试一次。'
+}
+function checkLast(ok) {
+  answer=ok
+  document.querySelector('#feedback').innerHTML=ok?'对，只有 20 本小说可能被抽到，5 / 20 = 25%。<br>'+button('完成课程','advance()',true):'抽到的一定是小说。其余 60 本还有可能被抽到吗？'
+}
+function advance(){answer=null;lesson++;learn()}
+function predict(index){prediction=['30%','75%','还不确定'][index];learn()}
+function reading(){const total=filtered?count:100;return '30 / '+total+' = '+Number((3000/total).toFixed(1))+'%'}
+function draw(){
+  document.querySelector('#hint').textContent='最初的预测为「'+prediction+'」。'+(filtered?'只看地铁乘客，绿色人数没有变。':'现在看全体。切换观察范围，看看谁退出了分母。')
+  document.querySelector('#people').textContent=count
+  document.querySelector('output').textContent=reading()
+  const grid=document.querySelector('.grid')
+  if(!grid.children.length) grid.innerHTML='<i></i>'.repeat(100)
+  Array.from(grid.children).forEach((dot,i)=>dot.className=i<30?'umbrella':i<count?'metro':filtered?'dim':'')
+}
+function ask(){
+  returnY=window.scrollY
+  show('<small>第 2 课 · 随堂答疑</small><h1>哪里没想通？</h1><p>实验快照 · '+count+' 人坐地铁，30 人同时带伞。当前为 '+reading()+'</p><textarea aria-label="疑问" oninput="question=this.value"></textarea><div class="row">'+button('回到实验','resume()')+button('查看示例解答','explain()',true)+'</div><div id="reply"></div>')
+  document.querySelector('textarea').value=question||'为什么人数没变，概率却变了？'
+}
+function explain(){
+  question=document.querySelector('textarea').value
+  document.querySelector('#reply').innerHTML='<div class="paper">带伞且坐地铁的仍是 30 人。改变的是谁有资格被抽到。若只在地铁乘客中抽，分母就变成 '+count+'。<p>还想深挖分母的含义吗？</p>'+button('开课外课堂','supplement()')+'</div>'
+}
+function supplement(){
+  side={question,count}
+  reopenSide()
+}
+function reopenSide(){
+  nav.hidden=true
+  show('<small>课外课堂 · 来自第 2 课</small><h1>谁有机会被抽到？</h1><p id="question"></p><div class="paper">把 100 个人的名字写在纸条上。先拿走所有没坐地铁的纸条，盒子里还剩几张？<p>'+button('揭晓','reveal()')+'</p><strong id="result"></strong></div>'+button(lesson===1?'返回第 2 课 · 比较分母':'返回主课','resume()',true))
+  document.querySelector('#question').textContent=side.question
+}
+function reveal(){document.querySelector('#result').textContent='剩下 '+side.count+' 张，其中 30 张属于带伞的人。分母就是盒子里剩下的纸条数。'}
+function resume(){learn();window.scrollTo(0,returnY)}
+function preview(index){
+  if(index===lesson){learn();return}
+  show('<small>课程预览 · 主课进度已保留</small><h1>'+titles[index]+'</h1><div class="paper">'+goals[index]+'<p>'+['同时发生看交集，从全体抽取用总人数作分母。','已知坐地铁，观察范围就缩小到地铁乘客。','试着把人换成书，判断哪些书会被抽到。'][index]+'</p></div>'+button('返回主课','learn()',true))
+}
+function mapView(){
+  show('<small>课程脉络 · 点击节点预览</small><h1>抽取范围是怎么变的？</h1><div class="paper flow">'+button('交集','preview(0)')+'↓ 先修'+button('条件概率','preview(1)')+'↓ 应用'+button('小说获奖问题','preview(2)')+'</div>'+button('返回主课','learn()',true))
+}
+start()
+</script>
+</html>
+
