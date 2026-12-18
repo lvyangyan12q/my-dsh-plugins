@@ -55,6 +55,7 @@ export interface ClassroomClient {
    * client can omit them; the panel then hides those affordances instead of
    * pretending they work.
    */
+  startLesson?(input: Extract<ClassroomCommand, { action: 'lesson-start' }>, signal?: AbortSignal): Promise<CoursePlan>
   readPlan?(spaceId: string, signal?: AbortSignal): Promise<CoursePlan | null>
   startPlan?(spaceId: string, previous: string | null, signal?: AbortSignal): Promise<CoursePlan>
   readTopic?(spaceId: string, signal?: AbortSignal): Promise<TopicView>
@@ -110,6 +111,7 @@ export function createClassroomClient(fetchImpl: FetchLike = (input, init) => fe
     command: (input, signal) => post<ClassroomView>(input, signal),
     listLectures: (spaceId, signal) => post<LectureListView>({ action: 'lecture-list', spaceId }, signal),
     readLecture: (spaceId, path, signal) => post<LectureReadView>({ action: 'lecture-read', spaceId, path }, signal),
+    startLesson: (input, signal) => post<CoursePlan>(input, signal),
     readPlan: (spaceId, signal) => post<CoursePlan | null>({ action: 'plan-read', spaceId }, signal),
     startPlan: (spaceId, previous, signal) => post<CoursePlan>({ action: 'plan-start', spaceId, previous }, signal),
     readTopic: (spaceId, signal) => post<TopicView>({ action: 'topic-read', spaceId }, signal),

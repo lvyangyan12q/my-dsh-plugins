@@ -3,6 +3,7 @@ import { lectureFileKind, lectureFolder } from './lectures.ts'
 
 /** Lecture path helpers and the sourced Markdown writer. */
 export interface LectureDraft {
+  lessonRequestId?: string
   fileName: string
   title: string
   order?: number
@@ -93,6 +94,7 @@ const commonDraft = {
 }
 
 export const lectureDraftSchema = z.object({
+  lessonRequestId: z.uuid().optional(),
   fileName: filePathSchema('markdown'),
   body: z.string()
     .refine(value => value.trim() !== '', '讲义解释正文不能为空。')

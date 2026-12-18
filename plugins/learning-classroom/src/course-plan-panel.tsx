@@ -10,14 +10,82 @@ interface PlanProps {
   sessions?: SessionsLike
   space: ClassroomSpaceView
   designSpace: { current: string | null }
+  onLecture: (path: string) => void
   onView: (view: ClassroomView) => void
 }
 
-export function CoursePlanPanel({ client, sessions, space, designSpace, onView }: PlanProps) {
+export function CoursePlanPanel({ client, sessions, space, designSpace, onView, onLecture }: PlanProps) {
   const [plan, setPlan] = useState<CoursePlan | null>(null)
   const [error, setError] = useState('')
   const [sending, setSending] = useState(false)
   const current = useRef<AbortController>()
+
+  const [manual, setManual] = useState(false)
+  const [waiting, setWaiting] = useState(false)
+
+  async function startLesson(lessonId: string) {
+    if (!client.startLesson || plan?.status !== 'draft' || waiting) return
+    const existing = plan.lessons.find(row => row.id === lessonId)?.lecturePath
+    if (!existing && manual && !window.confirm('确认发送本课讲义请求给老师？')) return
+    current.current?.abort()
+    const controller = new AbortController()
+    current.current = controller
+    const { signal } = controller
+    setWaiting(true)
+    setError('')
+    try {
+      const started = await client.startLesson({
+        action: 'lesson-start', spaceId: space.id, lessonId, version: plan.version,
+        requestId: plan.requestId, previous: plan.lessonRequestId ?? null,
+      }, signal)
+      signal.throwIfAborted()
+      if (started.status !== 'draft') throw new Error('请重新读取课程计划。')
+      setPlan(started)
+      const request = started.lessonRequestId
+      const index = started.lessons.findIndex(row => row.id === lessonId)
+      const row = started.lessons[index]
+      if (row.lecturePath) {
+        onLecture(row.lecturePath)
+        setWaiting(false)
+        return
+      }
+      const text = [
+        '只生成当前一节讲义，调用 classroom_lecture_write，必须带上以下 lessonRequestId。请用例子讲解并给出一道练习，缺少资料时 sources 写「未提供来源」。',
+        'lessonRequestId = ' + started.lessonRequestId,
+        '学习目标：' + started.goal,
+        '第 ' + (index + 1) + ' 课：' + JSON.stringify(row),
+      ].join('\n')
+      await sendTeacherPrompt({ client, sessions, space, onView, signal, text })
+      signal.throwIfAborted()
+      async function checkPublication() {
+        const saved = await client.readPlan?.(space.id, signal)
+        signal.throwIfAborted()
+        if (saved?.status !== 'draft' || saved.requestId !== started.requestId || saved.version !== started.version
+          || saved.activeLessonId !== lessonId || (saved.lessonRequestId && saved.lessonRequestId !== request)) {
+          throw new Error('课程已改变，请重新读取课表。')
+        }
+        const path = saved.lessons.find(item => item.id === lessonId)?.lecturePath
+        if (path) {
+          setPlan(saved)
+          setWaiting(false)
+          onLecture(path)
+          return
+        }
+        const timer = setTimeout(() => {
+          signal.removeEventListener('abort', cancel)
+          void checkPublication().catch(report)
+        }, 1500)
+        const cancel = () => clearTimeout(timer)
+        signal.addEventListener('abort', cancel, { once: true })
+      }
+      await checkPublication()
+    } catch (cause) { report(cause) }
+    function report(cause: unknown) {
+      if (signal.aborted) return
+      setWaiting(false)
+      setError(cause instanceof Error ? cause.message : '讲义请求失败')
+    }
+  }
 
   async function refresh(design = false) {
     current.current?.abort()
@@ -75,13 +143,31 @@ export function CoursePlanPanel({ client, sessions, space, designSpace, onView }
     return () => { active = false; current.current?.abort() }
   }, [space.id, client])
 
+  const active = plan?.status === 'draft'
+    ? plan.lessons.find(row => row.id === plan.activeLessonId) ?? plan.lessons[0]
+    : null
   if (!plan && !error && !sending) return null
   return (
     <section aria-label="课程计划" style={{ overflow: 'auto', overflowWrap: 'anywhere', maxHeight: '40%', flexShrink: 0 }}>
       {error && <p role="alert">{error} <button onClick={() => void refresh()}>重新读取</button></p>}
       {plan?.status === 'draft' ? (
-        <details open>
-          <summary>课程草稿 · 第 {plan.version} 版 · 共 {plan.lessons.length} 节</summary>
+        <>
+        {!plan.confirmed && <p>开始即确认课表。讲义逐课生成，本次只请求第一课，已有讲义会直接打开。</p>}
+        {waiting ? (
+          <p role="status">等待讲义发布，可在老师会话审批或停止。
+            <button onClick={() => { current.current?.abort(); setWaiting(false) }}>停止等待</button>
+          </p>
+        ) : active && client.startLesson && (
+          <>
+            <button onClick={() => void startLesson(active.id)}>
+              {active.lecturePath && plan.confirmed ? '打开本课' : plan.confirmed ? '重试生成本课' : '开始第一课'}
+            </button>
+            {!active.lecturePath && <label><input type="checkbox" checked={manual}
+              onChange={event => setManual(event.target.checked)} />每次生成讲义前手动确认</label>}
+          </>
+        )}
+        <details open={!plan.confirmed}>
+          <summary>{plan.confirmed ? '已确认课表' : '课程草稿'} · 第 {plan.version} 版 · 共 {plan.lessons.length} 节</summary>
           <p style={{ whiteSpace: 'pre-wrap' }}>{plan.goal}</p>
           <p><strong>结课任务</strong> {plan.finalTask}</p>
           <p>排课依据 · {plan.rationale}</p>
@@ -97,6 +183,7 @@ export function CoursePlanPanel({ client, sessions, space, designSpace, onView }
             ))}
           </ol>
         </details>
+        </>
       ) : (
         <>
           {plan && <p style={{ whiteSpace: 'pre-wrap' }}>{plan.goal}</p>}
