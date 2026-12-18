@@ -72,13 +72,26 @@ test('真实宿主 ToolRuntime 注册两个老师工具并暴露绑定条件', {
   const SystemPrompt = (await import(pathToFileURL(join(source, 'packages/core/system-prompt/lib/index.js')).href)).default
   const ToolRuntime = (await import(pathToFileURL(join(source, 'packages/core/tools/lib/index.js')).href)).ToolsService
   const ctx = new Context()
+  const { projectToolSchema } = await validationModule()
+  const scoped = SystemPrompt.inject?.includes('sessionProjections')
+  const load = path => import(pathToFileURL(join(source, 'packages', path, 'lib/index.js')).href)
+  if (scoped) {
+    await ctx.plugin((await load('session/session-data-persisted')).default)
+    await ctx.plugin((await load('session/session-projection')).default)
+  }
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  const disposers = createTeacherTools(host).map(entry => ctx.tools.register(entry.definition, {
-    when: context => entry.visibleFor(context.agent.id),
-  }))
+  if (scoped) await ctx.plugin(await load('core/tool-registry-native'))
+  const { registerTeacherTools } = await import('../src/teacher-tools.ts')
+  const disposers = registerTeacherTools(ctx.tools, { ...host, hasBoundSession: id => id === 'teacher' })
   try {
-    const schemas = ctx.tools.schemas()
+    if (scoped) {
+      assert.deepEqual(ctx.tools.getAll({ id: 'other' }), [])
+      assert.equal(ctx.tools.get('classroom_lecture_write', { id: 'other' }), undefined)
+    }
+    const schemas = scoped
+      ? ctx.tools.getAll({ id: 'teacher' }).map(tool => projectToolSchema(tool, false))
+      : ctx.tools.schemas()
     assert.deepEqual(schemas.map(schema => schema.name).sort(), ['classroom_experiment_write', 'classroom_lecture_write'])
     for (const schema of schemas) {
       assert.equal(schema.parameters.additionalProperties, false)

@@ -299,3 +299,29 @@ export function createTeacherTools(host: TeacherToolHost): TeacherToolEntry[] {
     ...(host.writePlan ? [{ definition: plan, visibleFor }] : []),
   ]
 }
+
+type TeacherScope = { id?: string }
+interface TeacherRegistry {
+  register(definition: TeacherToolDefinition, options: { when(context: { agent: { id: string } }): boolean }): () => void
+  include?(registry: {
+    get(name: string, scope?: TeacherScope): TeacherToolDefinition | undefined
+    getAll(scope?: TeacherScope): TeacherToolDefinition[]
+  }): () => void
+}
+
+export function registerTeacherTools(tools: TeacherRegistry, host: TeacherToolHost) {
+  const entries = createTeacherTools(host)
+  // DSH 0.3 uses the calling Agent as the lookup scope and ignores register's old when option.
+  if (tools.include) {
+    const getAll = (scope?: TeacherScope) => entries
+      .filter(entry => entry.visibleFor(scope?.id ?? ''))
+      .map(entry => entry.definition)
+    return [tools.include({
+      get: (name, scope) => getAll(scope).find(tool => tool.name === name),
+      getAll,
+    })]
+  }
+  return entries.map(entry => tools.register(entry.definition, {
+    when: context => entry.visibleFor(context.agent.id),
+  }))
+}
