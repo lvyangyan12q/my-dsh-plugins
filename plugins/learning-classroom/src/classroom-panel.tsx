@@ -1,3 +1,4 @@
+import { CoursePlanPanel } from './course-plan-panel.tsx'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { annotationBlockFor, type AnnotationSourceInput } from './annotation-flow.ts'
 import type { ClassroomSpaceView, ClassroomView, ClassroomViewCommand } from './contract.ts'
@@ -210,6 +211,7 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
   const [spaceTitle, setSpaceTitle] = useState('')
   const [showNewTopic, setShowNewTopic] = useState(false)
   const [preferences, setPreferences] = useState<Record<string, string>>({})
+  const designSpace = useRef<string | null>(null)
   const [spaceGoal, setSpaceGoal] = useState('')
   const [showVaultForm, setShowVaultForm] = useState(false)
   const [mode, setMode] = useState<'classroom' | 'canvas'>('classroom')
@@ -270,6 +272,7 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
       if (!alive.current) return
       setView(next)
       if (command.action === 'space-create') {
+        designSpace.current = next.currentSpaceId
         setSpaceTitle('')
         setSpaceGoal('')
         setPreferences({})
@@ -567,6 +570,8 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
           {space !== undefined
             ? (
               <>
+                {api.readPlan && <CoursePlanPanel key={space.id} space={space} client={api} sessions={sessions}
+                  designSpace={designSpace} onView={setView} />}
                 <div className="lc-view-tabs" role="tablist" aria-label="主内容视图">
                   <button
                     type="button"

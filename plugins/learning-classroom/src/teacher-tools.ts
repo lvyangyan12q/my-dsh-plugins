@@ -278,12 +278,23 @@ export function createTeacherTools(host: TeacherToolHost): TeacherToolEntry[] {
     }
   }
 
+  const string = { type: 'string' }
+  const strings = { type: 'array', items: string }
+  const object = (properties: Record<string, unknown>) => ({
+    type: 'object', properties, required: Object.keys(properties), additionalProperties: false,
+  })
   const plan: TeacherToolDefinition<{ requestId: string }> = {
     name: 'classroom_plan_write',
     description: '仅在收到排课请求时保存整门课程草稿。用唯一 id 和先修 id 列表，rationale 解释基础、时间和资料如何影响安排。缺少来源用空数组。',
-    parameters: z.toJSONSchema(planSubmission),
+    parameters: object({
+      requestId: string, finalTask: string, rationale: string,
+      lessons: { type: 'array', items: object({
+        id: string, question: string, outcome: string, minutes: { type: 'integer' },
+        prerequisites: strings, concepts: strings, sources: strings,
+      }) },
+    }),
     output: {
-      schema: z.toJSONSchema(z.strictObject({ requestId: z.uuid() })),
+      schema: { type: 'object', properties: { requestId: { type: 'string' } }, required: ['requestId'], additionalProperties: false },
       render: () => [{ type: 'text', text: '课程草稿已保存，请查看课表。' }],
     },
     async execute(args, exec) {
@@ -302,10 +313,10 @@ export function createTeacherTools(host: TeacherToolHost): TeacherToolEntry[] {
 
 type TeacherScope = { id?: string }
 interface TeacherRegistry {
-  register(definition: TeacherToolDefinition, options: { when(context: { agent: { id: string } }): boolean }): () => void
+  register(definition: TeacherToolEntry['definition'], options: { when(context: { agent: { id: string } }): boolean }): () => void
   include?(registry: {
-    get(name: string, scope?: TeacherScope): TeacherToolDefinition | undefined
-    getAll(scope?: TeacherScope): TeacherToolDefinition[]
+    get(name: string, scope?: TeacherScope): TeacherToolEntry['definition'] | undefined
+    getAll(scope?: TeacherScope): TeacherToolEntry['definition'][]
   }): () => void
 }
 

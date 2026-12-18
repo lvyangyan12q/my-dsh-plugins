@@ -55,6 +55,7 @@ export function apply(ctx: Context) {
     const { tools } = child as unknown as { tools: Parameters<typeof registerTeacherTools>[0] }
     const disposers = registerTeacherTools(tools, {
       hasBoundSession: sessionId => app.hasBoundSession(sessionId),
+      writePlan: app.writePlan,
       writeGenerated: (sessionId, kind, draft, options) => app.writeGenerated(sessionId, kind, draft, options),
     })
     handler = (req, res) => app.handle(req, res)

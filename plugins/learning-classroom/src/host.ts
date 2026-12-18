@@ -1855,6 +1855,8 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
     | LectureListView
     | LectureReadView
     | LectureCandidatesView
+    | CoursePlan
+    | null
     | TopicView
     | SummaryView
     | NoteListView

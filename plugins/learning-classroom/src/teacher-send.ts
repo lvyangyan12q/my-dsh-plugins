@@ -6,7 +6,7 @@ interface NativeBinding {
   sessionId: string
   session: {
     sessionId: string
-    getSnapshot(): { openState: string; removed?: boolean; openError?: string }
+    getSnapshot(): { openState: string; removed?: boolean; openError?: { message: string } | null }
     prompt(parts: { type: 'text'; text: string }[], mode: 'queue', signal: AbortSignal):
       Promise<{ ok: true } | { ok: false; error: { message: string } }>
   }
@@ -44,7 +44,7 @@ export async function sendTeacherPrompt(options: {
       throw new Error('老师会话身份已改变')
     }
     const snapshot = binding.session.getSnapshot()
-    if (snapshot.openState !== 'open' || snapshot.removed) throw new Error(snapshot.openError || '无法打开老师会话')
+    if (snapshot.openState !== 'open' || snapshot.removed) throw new Error(snapshot.openError?.message || '无法打开老师会话')
     const result = await binding.session.prompt([{ type: 'text', text }], 'queue', signal)
     if (!result.ok) throw new Error(result.error.message)
   } finally {
