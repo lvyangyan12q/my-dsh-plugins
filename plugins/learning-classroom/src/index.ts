@@ -48,26 +48,15 @@ export function apply(ctx: Context) {
   ctx.inject(['storageDomain', 'connection', 'connection.authentication', 'tools'], child => child.effect(async function* () {
     const { openClassroomStateStore } = await import('./state.ts')
     const { installClassroom } = await import('./host.ts')
-    const { createTeacherTools } = await import('./teacher-tools.ts')
+    const { registerTeacherTools } = await import('./teacher-tools.ts')
     const store = await openClassroomStateStore(child)
     const connection = (child as unknown as { connection: ConnectionService }).connection
     const app = installClassroom({ store, rejection: req => requestRejection(connection, req) })
-    const tools = (child as unknown as {
-      tools: {
-        register(
-          definition: unknown,
-          options?: { when?: (context: { agent: { id: string } }) => boolean },
-        ): () => void
-      }
-    }).tools
-    const disposers = createTeacherTools({
+    const { tools } = child as unknown as { tools: Parameters<typeof registerTeacherTools>[0] }
+    const disposers = registerTeacherTools(tools, {
       hasBoundSession: sessionId => app.hasBoundSession(sessionId),
       writeGenerated: (sessionId, kind, draft, options) => app.writeGenerated(sessionId, kind, draft, options),
-    }).map(entry => tools.register(entry.definition, {
-      // A teacher tool is only declared to the exact Session bound to a space;
-      // the execute path still re-resolves and rejects, never trusting the model.
-      when: context => entry.visibleFor(context.agent.id),
-    }))
+    })
     handler = (req, res) => app.handle(req, res)
     yield async () => {
       for (const dispose of disposers) dispose()

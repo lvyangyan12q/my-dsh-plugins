@@ -24,6 +24,7 @@ test('Host 入口在公开路径注册路由，并用 learning_classroom v1 提�
         }
       },
     },
+    'connection.authentication': {},
     connection: { requestRejection: () => undefined },
     tools: {
       register(definition, options) {
