@@ -1,4 +1,5 @@
-import { validatePlan, type CoursePlan, type PlanSubmission } from './course-plan.ts'
+import { revisedPlan, checkOrder } from './plan-revision.ts'
+import { revisionSchema, validatePlan, type CoursePlan, type PlanSubmission } from './course-plan.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { link, lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -104,13 +105,14 @@ const generationStagingSuffix = '.learning-classroom.tmp'
 const knownActions = [
   'vault-choose', 'space-create', 'space-open', 'session-open',
   'lecture-list', 'lecture-read', 'lecture-candidates', 'lecture-link', 'lecture-unlink',
-  'plan-start', 'plan-read', 'topic-read', 'topic-save', 'summary-read', 'summary-save',
+  'plan-start', 'plan-read', 'plan-revise', 'topic-read', 'topic-save', 'summary-read', 'summary-save',
   'position-save', 'note-select',
   'note-list', 'note-read', 'note-save', 'canvas-read', 'layout-save',
   'link-resolve',
 ] as const
 
 const commandSchema = z.discriminatedUnion('action', [
+  revisionSchema,
   z.object({ action: z.literal('vault-choose'), path: z.string().min(1).max(4096) }).strict(),
   z.object({
     action: z.literal('space-create'),
@@ -1884,6 +1886,37 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
       case 'lecture-candidates': return listCandidates(command.spaceId)
       case 'lecture-link': return linkLecture(command.spaceId, command.path)
       case 'lecture-unlink': return unlinkLecture(command.spaceId, command.path)
+      case 'plan-revise': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { plan, hash } = await loadPlan(root, space)
+        if (!plan && !command.base) {
+          const { lectures } = await buildLectureList(state, root, space)
+          const available = new Set(lectures.filter(row => !row.missing).map(row => row.path))
+          for (const row of command.lessons) {
+            if (!row.lecturePath || !available.delete(row.lecturePath)) {
+              throw new ClassroomError('plan-invalid', '请为每一课选择不同的现有讲义：' + row.question)
+            }
+          }
+          const relative = space.directory + '/' + topicGoalFileName
+          const topic = await readKnowledgeFile(await resolveVaultPath(root, relative, probe), relative, topicFileCodes, maxTopicBytes)
+          const goal = topic?.content.trim() || space.title
+          const draft = validatePlan({
+            spaceId: space.id, requestId: randomUUID(), status: 'draft', version: 1, goal,
+            finalTask: goal, rationale: '按手选讲义与顺序整理', lessons: command.lessons,
+          }, space.id)
+          checkOrder(command.lessons)
+          await savePlan(root, space, draft, hash)
+          return draft
+        }
+        if (plan?.status !== 'draft' || JSON.stringify(plan) !== JSON.stringify(command.base)) {
+          throw new ClassroomError('plan-conflict', '原课表已变化，请重新读取后比较。', 409)
+        }
+        const next = revisedPlan(plan, command.lessons)
+        await savePlan(root, space, next, hash)
+        return next
+      })
       case 'plan-start': return startPlan(command.spaceId, command.previous)
       case 'plan-read': return enqueue(async () => {
         const state = store.read()

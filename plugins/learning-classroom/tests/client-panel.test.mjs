@@ -318,3 +318,66 @@ test('设计课程自动请求排课，老师不可用仍保留原目标和重�
     assert.equal(client.calls.length, 1)
   } finally { await ui.unmount() }
 })
+test('调整时即时比较时长、增删和先修冲突，取消后原计划仍生效', async () => {
+  const client = fakeClient({ ...readyView, currentSpaceId:'s', spaces:[{ id:'s', title:'概率', directory:'概率', notePath:'笔记/我的笔记.md' }] })
+  const a = { id:'a', question:'分母？', minutes:15, outcome:'选取样本空间', concepts:['分母'], sources:[], prerequisites:[], lecturePath:null }
+  client.readPlan = async () => ({
+    spaceId:'s', status:'draft', requestId:crypto.randomUUID(), version:1, goal:'理解概率', rationale:'短课', finalTask:'判断分母',
+    lessons:[a,{...a,id:'b',question:'分子？',prerequisites:['a']}]
+  })
+  const saved = []
+  client.revisePlan = async input => { saved.push(input); return {...input.base, version:2, lessons:input.lessons} }
+  const ui = await mount(client)
+  const click = label => ui.click(findButton(ui.document,label))
+  try {
+    await click('调整课程')
+    await ui.type(ui.document.querySelector('input[aria-label="分母？ 用时"]'),'20')
+    assert.match(ui.text(),/15 → 20 分钟/)
+    await click('下移')
+    assert.match(ui.text(),/分子？.*先修.*分母？/)
+    assert.ok(findButton(ui.document,'确认调整').disabled)
+    await click('删除')
+    assert.match(ui.text(),/删除 · 分子？/)
+    await click('添加课节')
+    assert.match(ui.text(),/新增 ·/)
+    await click('取消调整')
+    assert.equal(saved.length,0)
+    assert.match(ui.text(),/分母？ · 15 分钟/)
+    await click('调整课程')
+    const prerequisite = ui.document.querySelector('[aria-label="课程计划"] input[type="checkbox"]')
+    await ui.click(prerequisite)
+    assert.match(ui.text(),/先修循环.*分母？.*分子？/)
+    await ui.click(prerequisite)
+    await click('下移')
+    await click('上移')
+    await ui.type(ui.document.querySelector('input[aria-label="分母？ 用时"]'),'20')
+    await click('确认调整')
+    assert.equal(saved[0].lessons[0].minutes,20)
+    assert.match(ui.text(),/第 2 版/)
+  } finally { await ui.unmount() }
+})
+test('旧主题同名讲义须手选路径，取消整理不会保存', async () => {
+  const client = fakeClient({ ...readyView, currentSpaceId:'s', spaces:[{ id:'s', title:'概率', directory:'概率', notePath:'笔记/我的笔记.md' }] })
+  client.readPlan = async () => null
+  client.listLectures = async spaceId => ({spaceId, lectures:['甲','乙'].map(chapter => ({
+    chapter,title:'分母',path:'讲义/'+chapter+'/分母.md',fileName:'分母.md',kind:'markdown',source:'lectures',missing:false
+  }))})
+  const saved = []
+  client.revisePlan = async input => { saved.push(input); return {...input, status:'draft', version:1} }
+  const ui = await mount(client)
+  const click = label => ui.click(findButton(ui.document,label))
+  try {
+    await click('整理为课程')
+    assert.ok(findButton(ui.document,'确认整理').disabled)
+    await click('取消整理')
+    assert.equal(saved.length,0)
+    await click('整理为课程')
+    const select = ui.document.querySelector('select[aria-label="分母 讲义"]')
+    await act(async () => {
+      select.value = '讲义/乙/分母.md'
+      select.dispatchEvent(new dom.window.Event('change',{bubbles:true}))
+    })
+    await click('确认整理')
+    assert.deepEqual(saved[0].lessons.map(row=>row.lecturePath),['讲义/乙/分母.md'])
+  } finally { await ui.unmount() }
+})

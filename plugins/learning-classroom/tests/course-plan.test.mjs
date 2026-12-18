@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { readFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { classroomFixture } from './support/fixture.mjs'
 import { createTeacherTools } from '../src/teacher-tools.ts'
@@ -65,4 +65,50 @@ test('老师会话真实绑定后才发送，宿主拒收时释放引用', async
   } }
   await assert.rejects(sendTeacherPrompt({ sessions, space, client, text:'排课', signal:new AbortController().signal }), /服务不可用/)
   assert.deepEqual(events,['session-open',[[{ type:'text',text:'排课' }],'queue'],'released'])
+})
+
+test('确认调整只更新未学部分，保留进度与旧讲义，拒绝冲突或过期预览', async t => {
+  const { f, space, publish } = await setup(t)
+  await publish(['a','b','c','d'].map(id => ({ ...lesson, id })))
+  const file = join(space.cwd,'课程计划.json')
+  const base = JSON.parse(await readFile(file,'utf8'))
+  Object.assign(base,{ confirmed:true, activeLessonId:'b', completedLessonIds:['a'] })
+  const [a,b,c,d] = base.lessons
+  a.lecturePath = '讲义/已完成.md'
+  d.lecturePath = '讲义/曾预习.md'
+  await writeFile(file, JSON.stringify(base))
+  const revise = lessons => f.post({ action:'plan-revise', spaceId:space.id, base, lessons })
+  const added = { ...c, id:'e', question:'如何迁移？', prerequisites:['c'] }
+  const changed = { ...c, minutes:20 }
+  const result = await revise([a,b,changed,added])
+  assert.equal(result.status,200,JSON.stringify(result.body))
+  assert.deepEqual(result.body,{ ...base, version:2, lessons:[a,b,changed,added], archivedLessons:[d] })
+  await f.restart()
+  assert.equal((await revise([a,b,c])).status,409)
+  Object.assign(base,result.body)
+  for (const rows of [[b,c],[a,c],[a,{...b,minutes:30},c],[a,b,added,c],[a,b,d]]) {
+    assert.ok((await revise(rows)).status >= 400)
+  }
+  assert.deepEqual(JSON.parse(await readFile(file,'utf8')),result.body)
+})
+test('整理只接受目录中的讲义，保留旧主题文件、批注和老师会话', async t => {
+  const f = await classroomFixture()
+  t.after(() => f.close())
+  const { id:spaceId, cwd, notePath } = (await f.post({ action:'space-create', vaultPath:f.vault, title:'旧主题', goal })).body.spaces[0]
+  await f.post({ action:'session-open', spaceId, sessionId:'original' })
+  const lecturePath = '讲义/原稿.md'
+  const files = [[lecturePath,'# 原文'],[notePath,'笔记与批注'],['脉络.canvas','{"nodes":[],"edges":[]}']]
+  for (const [path,content] of files) await writeFile(join(cwd,path), content)
+  assert.equal((await f.post({action:'lecture-read',spaceId,path:lecturePath})).status,200)
+  const before = (await f.get()).body
+  const organize = path => f.post({action:'plan-revise',spaceId,base:null,lessons:[{...lesson,lecturePath:path}]})
+  assert.ok((await organize(notePath)).status >= 400)
+  const result = await organize(lecturePath)
+  assert.equal(result.status,200,JSON.stringify(result.body))
+  assert.equal(result.body.goal,goal)
+  assert.equal(result.body.lessons[0].lecturePath,lecturePath)
+  assert.equal((await organize(lecturePath)).status,409)
+  await f.restart()
+  assert.deepEqual((await f.get()).body,before)
+  for (const [path,content] of files) assert.equal(await readFile(join(cwd,path),'utf8'),content)
 })

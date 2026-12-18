@@ -192,6 +192,7 @@ export type ClassroomCommand =
   | { action: 'lecture-candidates'; spaceId: string }
   | { action: 'lecture-link'; spaceId: string; path: string }
   | { action: 'lecture-unlink'; spaceId: string; path: string }
+  | import('./course-plan.ts').Revision
   | { action: 'plan-read'; spaceId: string }
   | { action: 'plan-start'; spaceId: string; previous: string | null }
   | { action: 'topic-read'; spaceId: string }
