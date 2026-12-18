@@ -42,6 +42,7 @@ export interface ClassroomVaultView {
 }
 
 export interface ClassroomView {
+  suggestedVaultPath?: string
   vault: ClassroomVaultView
   spaces: ClassroomSpaceView[]
   currentSpaceId: string | null
@@ -179,7 +180,7 @@ export interface GeneratedContentView {
 /** Commands that return the whole classroom view (navigation/identity state). */
 export type ClassroomViewCommand =
   | { action: 'vault-choose'; path: string }
-  | { action: 'space-create'; title: string; goal?: string }
+  | { action: 'space-create'; title: string; goal?: string; vaultPath?: string }
   | { action: 'space-open'; spaceId: string }
   | { action: 'session-open'; spaceId: string; sessionId: string }
   | { action: 'layout-save'; spaceId: string; layout: ClassroomLayout }

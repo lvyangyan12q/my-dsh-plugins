@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { link, lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { z } from 'zod'
 import {
@@ -114,6 +115,7 @@ const commandSchema = z.discriminatedUnion('action', [
     action: z.literal('space-create'),
     title: z.string().min(1).max(120),
     goal: z.string().max(maxTopicBytes).optional(),
+    vaultPath: z.string().min(1).max(4096).optional(),
   }).strict(),
   z.object({ action: z.literal('space-open'), spaceId: z.string().min(1).max(64) }).strict(),
   z.object({
@@ -178,6 +180,7 @@ const commandSchema = z.discriminatedUnion('action', [
 
 export interface ClassroomHostOptions {
   store: ClassroomStateStore
+  homeDir?: string
   probe?: VaultProbe
   /** Same-origin gate supplied by the DSH connection service in production. */
   rejection?: (req: IncomingMessage) => number | undefined
@@ -220,6 +223,7 @@ function contentVersion(content: string): string {
 /** Host-side classroom application: state, vault validation and the HTTP seam. */
 export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
   const { store } = options
+  const suggestedVaultPath = join(options.homeDir ?? homedir(), '学习课堂')
   const probe = options.probe ?? nodeVaultProbe
   const linkFile = options.linkFile ?? link
   let closed = false
@@ -247,6 +251,7 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
   const view = async (state: ClassroomState = store.read()): Promise<ClassroomView> => {
     if (state.vaultPath === null) {
       return {
+        suggestedVaultPath,
         vault: { path: null, status: 'unset', reason: null, hint: unsetVaultHint },
         spaces: spaceViews(null, state.spaces),
         currentSpaceId: state.currentSpaceId,
@@ -291,11 +296,32 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
     }
   }
 
-  const createSpace = (title: string, goal?: string): Promise<ClassroomView> => enqueue(async () => {
+  const createSpace = (title: string, goal?: string, vaultPath?: string): Promise<ClassroomView> => enqueue(async () => {
     const state = store.read()
-    const root = await requireVault(state)
     const directory = spaceDirectoryName(title)
+    if (state.vaultPath !== null && vaultPath !== undefined && state.vaultPath !== vaultPath) {
+      throw new ClassroomError('vault-unavailable', '知识文件库已更换，请重新选择保存位置。', 409)
+    }
+    // Only create the exact host suggestion. Custom vaults must already exist.
+    if (state.vaultPath === null && vaultPath === suggestedVaultPath) {
+      try {
+        await mkdir(suggestedVaultPath)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+          throw new ClassroomError('vault-unwritable', '无法创建建议目录，请更换知识文件库。', 409)
+        }
+      }
+      if ((await lstat(suggestedVaultPath)).isSymbolicLink()) {
+        throw new ClassroomError('vault-unavailable', '建议目录是链接，请选择实际保存位置。', 409)
+      }
+    }
+    const root = state.vaultPath === null && vaultPath !== undefined
+      ? await inspectVaultRoot(vaultPath, probe)
+      : await requireVault(state)
     const existing = state.spaces.find(space => space.directory === directory)
+    if (existing !== undefined && vaultPath !== undefined) {
+      throw new ClassroomError('space-directory-exists', '已有同名主题，请在「补充信息」里更改学习空间名称，或打开已有主题继续学习。', 409)
+    }
     if (existing !== undefined) return view(state)
     if (goal !== undefined && Buffer.byteLength(goal, 'utf8') > maxTopicBytes) {
       throw new ClassroomError('topic-too-large', `学习目标超过 ${Math.round(maxTopicBytes / 1024)} KB 上限。`, 413)
@@ -344,7 +370,7 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
       layout: defaultLayout(),
       readingPosition: { path: null, scrollTop: 0 },
     }
-    const next: ClassroomState = { ...state, spaces: [...state.spaces, space], currentSpaceId: space.id }
+    const next: ClassroomState = { ...state, vaultPath: root, spaces: [...state.spaces, space], currentSpaceId: space.id }
     try {
       await store.write(next)
     } catch (error) {
@@ -1795,7 +1821,7 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
     const command = parsed.data
     switch (command.action) {
       case 'vault-choose': return chooseVault(command.path)
-      case 'space-create': return createSpace(command.title, command.goal)
+      case 'space-create': return createSpace(command.title, command.goal, command.vaultPath)
       case 'space-open': return openSpace(command.spaceId)
       case 'session-open': return bindSession(command.spaceId, command.sessionId)
       case 'lecture-list': return listLectures(command.spaceId)
