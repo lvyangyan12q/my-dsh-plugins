@@ -605,7 +605,7 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
                     mainView={mode === 'canvas' ? 'canvas' : 'lecture'}
                     canvas={canvasMounted
                       ? (
-                        <CanvasZone
+                        <CanvasZone active={mode === 'canvas'} key={space.id}
                           client={api}
                           space={space}
                           vaultPath={view.vault.path}

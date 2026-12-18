@@ -66,3 +66,21 @@ test('老师会话真实绑定后才发送，宿主拒收时释放引用', async
   await assert.rejects(sendTeacherPrompt({ sessions, space, client, text:'排课', signal:new AbortController().signal }), /服务不可用/)
   assert.deepEqual(events,['session-open',[[{ type:'text',text:'排课' }],'queue'],'released'])
 })
+test('确认后失效讲义重新关联已有文件，旧版本不能覆盖', async t => {
+  const { writeFile, mkdir } = await import('node:fs/promises')
+  const { f, space, publish } = await setup(t)
+  await publish([lesson])
+  const read = () => f.post({ action:'plan-read', spaceId:space.id })
+  const plan = (await read()).body
+  plan.confirmed = true
+  plan.lessons[0].lecturePath = '讲义/old.md'
+  await writeFile(join(space.cwd,'课程计划.json'),JSON.stringify(plan))
+  await mkdir(join(space.cwd,'讲义'), {recursive:true})
+  await writeFile(join(space.cwd,'讲义/new.md'),'# new')
+  const fix = { action:'plan-relink', spaceId:space.id, requestId:plan.requestId, version:1, lessonId:'a', path:'讲义/new.md' }
+  assert.notEqual((await f.post({...fix,path:'讲义/gone.md'})).status,200)
+  assert.equal((await f.post(fix)).status,200)
+  assert.equal((await f.post(fix)).status,409)
+  await f.restart()
+  assert.equal((await read()).body.lessons[0].lecturePath,'讲义/new.md')
+})

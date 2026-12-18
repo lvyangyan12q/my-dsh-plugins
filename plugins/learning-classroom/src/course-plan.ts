@@ -17,7 +17,7 @@ const identity = {
 const planSchema = z.discriminatedUnion('status', [
   z.strictObject({ ...identity, status: z.literal('pending') }),
   planSubmission.extend({
-    ...identity, status: z.literal('draft'),
+    ...identity, status: z.literal('draft'), confirmed: z.boolean().optional(),
     lessons: z.array(lesson.extend({ lecturePath: text.nullable() })).min(1).max(100),
   }),
 ])

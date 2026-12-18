@@ -188,10 +188,11 @@ export type ClassroomViewCommand =
 export type ClassroomCommand =
   | ClassroomViewCommand
   | { action: 'lecture-list'; spaceId: string }
-  | { action: 'lecture-read'; spaceId: string; path: string }
+  | { action: 'lecture-read'; preview?: boolean; spaceId: string; path: string }
   | { action: 'lecture-candidates'; spaceId: string }
   | { action: 'lecture-link'; spaceId: string; path: string }
   | { action: 'lecture-unlink'; spaceId: string; path: string }
+  | { action: 'plan-relink'; spaceId: string; requestId: string; version: number; lessonId: string; path: string }
   | { action: 'plan-read'; spaceId: string }
   | { action: 'plan-start'; spaceId: string; previous: string | null }
   | { action: 'topic-read'; spaceId: string }

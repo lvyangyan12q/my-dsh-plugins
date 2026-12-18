@@ -49,12 +49,14 @@ export interface ClassroomClient {
   load(signal?: AbortSignal): Promise<ClassroomView>
   command(input: ClassroomViewCommand, signal?: AbortSignal): Promise<ClassroomView>
   listLectures(spaceId: string, signal?: AbortSignal): Promise<LectureListView>
+  previewLecture?(spaceId: string, path: string, signal?: AbortSignal): Promise<LectureReadView>
   readLecture(spaceId: string, path: string, signal?: AbortSignal): Promise<LectureReadView>
   /**
    * Topic goal and existing-file association. Optional so an injected/older
    * client can omit them; the panel then hides those affordances instead of
    * pretending they work.
    */
+  relinkPlan?(input: Extract<ClassroomCommand, { action: 'plan-relink' }>): Promise<CoursePlan>
   readPlan?(spaceId: string, signal?: AbortSignal): Promise<CoursePlan | null>
   startPlan?(spaceId: string, previous: string | null, signal?: AbortSignal): Promise<CoursePlan>
   readTopic?(spaceId: string, signal?: AbortSignal): Promise<TopicView>
@@ -109,7 +111,9 @@ export function createClassroomClient(fetchImpl: FetchLike = (input, init) => fe
     load: async signal => payload<ClassroomView>(await fetchImpl(classroomEndpoint, { method: 'GET', credentials: 'same-origin', signal })),
     command: (input, signal) => post<ClassroomView>(input, signal),
     listLectures: (spaceId, signal) => post<LectureListView>({ action: 'lecture-list', spaceId }, signal),
+    previewLecture: (spaceId, path, signal) => post<LectureReadView>({ action: 'lecture-read', spaceId, path, preview: true }, signal),
     readLecture: (spaceId, path, signal) => post<LectureReadView>({ action: 'lecture-read', spaceId, path }, signal),
+    relinkPlan: input => post<CoursePlan>(input),
     readPlan: (spaceId, signal) => post<CoursePlan | null>({ action: 'plan-read', spaceId }, signal),
     startPlan: (spaceId, previous, signal) => post<CoursePlan>({ action: 'plan-start', spaceId, previous }, signal),
     readTopic: (spaceId, signal) => post<TopicView>({ action: 'topic-read', spaceId }, signal),
