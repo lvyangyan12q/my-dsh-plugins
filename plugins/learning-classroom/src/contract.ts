@@ -194,6 +194,7 @@ export type ClassroomCommand =
   | { action: 'lecture-unlink'; spaceId: string; path: string }
   | { action: 'lesson-start'; spaceId: string; lessonId: string; requestId: string; version: number; previous: string | null }
   | { action: 'plan-relink'; spaceId: string; requestId: string; version: number; lessonId: string; path: string }
+  | import('./course-plan.ts').Revision
   | { action: 'plan-read'; spaceId: string }
   | { action: 'plan-start'; spaceId: string; previous: string | null }
   | { action: 'topic-read'; spaceId: string }

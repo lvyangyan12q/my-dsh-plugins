@@ -1,4 +1,4 @@
-import type { CoursePlan } from './course-plan.ts'
+import type { CoursePlan, Draft, Revision } from './course-plan.ts'
 import type {
   CanvasReadView,
   ClassroomCommand,
@@ -58,6 +58,7 @@ export interface ClassroomClient {
    */
   startLesson?(input: Extract<ClassroomCommand, { action: 'lesson-start' }>, signal?: AbortSignal): Promise<CoursePlan>
   relinkPlan?(input: Extract<ClassroomCommand, { action: 'plan-relink' }>): Promise<CoursePlan>
+  revisePlan?(input: Revision): Promise<Draft>
   readPlan?(spaceId: string, signal?: AbortSignal): Promise<CoursePlan | null>
   startPlan?(spaceId: string, previous: string | null, signal?: AbortSignal): Promise<CoursePlan>
   readTopic?(spaceId: string, signal?: AbortSignal): Promise<TopicView>
@@ -116,6 +117,7 @@ export function createClassroomClient(fetchImpl: FetchLike = (input, init) => fe
     readLecture: (spaceId, path, signal) => post<LectureReadView>({ action: 'lecture-read', spaceId, path }, signal),
     startLesson: (input, signal) => post<CoursePlan>(input, signal),
     relinkPlan: input => post<CoursePlan>(input),
+    revisePlan: input => post<Draft>(input),
     readPlan: (spaceId, signal) => post<CoursePlan | null>({ action: 'plan-read', spaceId }, signal),
     startPlan: (spaceId, previous, signal) => post<CoursePlan>({ action: 'plan-start', spaceId, previous }, signal),
     readTopic: (spaceId, signal) => post<TopicView>({ action: 'topic-read', spaceId }, signal),

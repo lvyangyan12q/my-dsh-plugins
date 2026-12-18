@@ -3,6 +3,8 @@ import type { ClassroomClient } from './classroom-client.ts'
 import type { ClassroomSpaceView, ClassroomView } from './contract.ts'
 import type { CoursePlan } from './course-plan.ts'
 import type { SessionsLike } from './session-zone.tsx'
+import { LegacyImport } from './legacy-import.tsx'
+import { PlanEditor } from './plan-editor.tsx'
 import { sendTeacherPrompt } from './teacher-send.ts'
 
 interface PlanProps {
@@ -17,6 +19,7 @@ interface PlanProps {
 export function CoursePlanPanel({ client, sessions, space, designSpace, onView, onLecture }: PlanProps) {
   const [plan, setPlan] = useState<CoursePlan | null>(null)
   const [error, setError] = useState('')
+  const [loaded, setLoaded] = useState(false)
   const [sending, setSending] = useState(false)
   const current = useRef<AbortController>()
 
@@ -112,6 +115,7 @@ export function CoursePlanPanel({ client, sessions, space, designSpace, onView, 
         const saved = await client.readPlan?.(space.id, signal)
         if (signal.aborted) return
         setPlan(saved ?? null)
+        setLoaded(true)
         if (saved?.status === 'pending') {
           const timer = setTimeout(() => {
             signal.removeEventListener('abort', cancel)
@@ -146,7 +150,9 @@ export function CoursePlanPanel({ client, sessions, space, designSpace, onView, 
   const active = plan?.status === 'draft'
     ? plan.lessons.find(row => row.id === plan.activeLessonId) ?? plan.lessons[0]
     : null
-  if (!plan && !error && !sending) return null
+  if (!plan && !error && !sending) return loaded && client.revisePlan
+    ? <LegacyImport client={client} spaceId={space.id} save={client.revisePlan} onSaved={setPlan} />
+    : null
   return (
     <section aria-label="课程计划" style={{ overflow: 'auto', overflowWrap: 'anywhere', maxHeight: '40%', flexShrink: 0 }}>
       {error && <p role="alert">{error} <button onClick={() => void refresh()}>重新读取</button></p>}
@@ -171,6 +177,10 @@ export function CoursePlanPanel({ client, sessions, space, designSpace, onView, 
           <p style={{ whiteSpace: 'pre-wrap' }}>{plan.goal}</p>
           <p><strong>结课任务</strong> {plan.finalTask}</p>
           <p>排课依据 · {plan.rationale}</p>
+          {client.revisePlan && <PlanEditor base={plan} spaceId={space.id} save={client.revisePlan} onSaved={setPlan} />}
+          {plan.archivedLessons?.length ? <details><summary>历史课节</summary>
+            {plan.archivedLessons.map(row => <p key={row.id}>{row.question} · {row.lecturePath ?? '未生成讲义'}</p>)}
+          </details> : null}
           <ol>
             {plan.lessons.map(row => (
               <li key={row.id}>
