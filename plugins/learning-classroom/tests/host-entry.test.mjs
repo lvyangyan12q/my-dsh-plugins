@@ -59,7 +59,7 @@ test('Host 入口在公开路径注册路由，并用 learning_classroom v1 提�
     assert.equal(routes[0].path, classroomRoute)
     assert.equal(opened.name, 'learning_classroom')
     assert.equal(opened.version, 1)
-    assert.deepEqual(tools.map(tool => tool.definition.name).sort(), ['classroom_experiment_write', 'classroom_lecture_write'])
+    assert.deepEqual(tools.map(tool => tool.definition.name).sort(), ['classroom_experiment_write', 'classroom_lecture_write', 'classroom_plan_write'])
     assert.equal(tools.every(tool => typeof tool.options?.when === 'function'), true)
     assert.equal(tools[0].options.when({ agent: { id: '未绑定会话' } }), false)
 
