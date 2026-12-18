@@ -286,3 +286,35 @@ test('目录不可写时保留目标和选填项，改用已有库再次提交',
     await ui.unmount()
   }
 })
+test('重开课表展示排课依据、缺失来源和先修，无须生成正文', async () => {
+  const client = fakeClient({ ...readyView, currentSpaceId:'s', spaces:[{ id:'s', title:'概率', directory:'概率', notePath:'笔记/我的笔记.md' }] })
+  client.readPlan = async () => ({
+    spaceId:'s', status:'draft', version:1, goal:'理解概率', rationale:'控制在15分钟内', finalTask:'判断分母',
+    lessons:[{ id:'a', question:'分母是什么？', minutes:15, outcome:'选取样本空间', concepts:['分母'], sources:[], prerequisites:[], lecturePath:null }]
+  })
+  const ui = await mount(client)
+  try {
+    assert.match(ui.text(), /控制在15分钟内/)
+    assert.match(ui.text(), /未提供来源/)
+    assert.match(ui.text(), /分母是什么？/)
+  } finally { await ui.unmount() }
+})
+test('设计课程自动请求排课，老师不可用仍保留原目标和重试入口', async () => {
+  const client = fakeClient(readyView)
+  let pending = null
+  client.readPlan = async () => pending
+  client.startPlan = async (spaceId, previous) => {
+    pending = { spaceId, status:'pending', goal:'识别分母', requestId:previous ? 'second' : 'first' }
+    return pending
+  }
+  const ui = await mount(client)
+  try {
+    await ui.type(ui.document.querySelector('input[aria-label="学习目标"]'), '识别分母')
+    await ui.click(findButton(ui.document, '设计课程'))
+    assert.equal(pending.requestId, 'first')
+    assert.match(ui.document.querySelector('[aria-label="课程计划"]').textContent, /不可用.*识别分母/)
+    await ui.click(findButton(ui.document, '重新排课'))
+    assert.equal(pending.requestId, 'second')
+    assert.equal(client.calls.length, 1)
+  } finally { await ui.unmount() }
+})

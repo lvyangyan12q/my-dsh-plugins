@@ -1,3 +1,5 @@
+import { planSubmission } from './course-plan.ts'
+import type { ClassroomHost } from './host.ts'
 import { z } from 'zod'
 import type { GeneratedContentView } from './contract.ts'
 import {
@@ -12,6 +14,7 @@ import { lectureDraftSchema, type LectureDraft } from './teacher-content.ts'
  * Host resolves it to at most one bound learning space.
  */
 export interface TeacherToolHost {
+  writePlan?: ClassroomHost['writePlan']
   hasBoundSession(sessionId: string): boolean
   writeGenerated(
     sessionId: string,
@@ -27,21 +30,21 @@ export interface TeacherToolExecution {
   signal: AbortSignal
 }
 
-export interface TeacherToolDefinition {
+export interface TeacherToolDefinition<T = GeneratedContentView> {
   name: string
   description: string
   parameters: Record<string, unknown>
   output: {
     schema: Record<string, unknown>
-    render(args: unknown, value: GeneratedContentView): Array<{ type: 'text'; text: string }>
+    render(args: unknown, value: T): Array<{ type: 'text'; text: string }>
   }
   /** Compact native card for the pending call; the raw body/HTML is not shown. */
   presentCall?(args: unknown): Record<string, unknown>
-  execute(args: unknown, exec: TeacherToolExecution): Promise<GeneratedContentView>
+  execute(args: unknown, exec: TeacherToolExecution): Promise<T>
 }
 
 export interface TeacherToolEntry {
-  definition: TeacherToolDefinition
+  definition: TeacherToolDefinition | TeacherToolDefinition<{ requestId: string }>
   /** Step-time visibility: only a Session already bound to a space may write. */
   visibleFor(sessionId: string): boolean
 }
@@ -275,18 +278,45 @@ export function createTeacherTools(host: TeacherToolHost): TeacherToolEntry[] {
     }
   }
 
+  const string = { type: 'string' }
+  const strings = { type: 'array', items: string }
+  const object = (properties: Record<string, unknown>) => ({
+    type: 'object', properties, required: Object.keys(properties), additionalProperties: false,
+  })
+  const plan: TeacherToolDefinition<{ requestId: string }> = {
+    name: 'classroom_plan_write',
+    description: '仅在收到排课请求时保存整门课程草稿。用唯一 id 和先修 id 列表，rationale 解释基础、时间和资料如何影响安排。缺少来源用空数组。',
+    parameters: object({
+      requestId: string, finalTask: string, rationale: string,
+      lessons: { type: 'array', items: object({
+        id: string, question: string, outcome: string, minutes: { type: 'integer' },
+        prerequisites: strings, concepts: strings, sources: strings,
+      }) },
+    }),
+    output: {
+      schema: { type: 'object', properties: { requestId: { type: 'string' } }, required: ['requestId'], additionalProperties: false },
+      render: () => [{ type: 'text', text: '课程草稿已保存，请查看课表。' }],
+    },
+    async execute(args, exec) {
+      assertLive(exec)
+      if (!host.writePlan) throw new Error('排课不可用')
+      return host.writePlan(sessionOf(exec), planSubmission.parse(args), exec.signal)
+    },
+  }
+
   return [
     { definition: lecture, visibleFor },
     { definition: experiment, visibleFor },
+    ...(host.writePlan ? [{ definition: plan, visibleFor }] : []),
   ]
 }
 
 type TeacherScope = { id?: string }
 interface TeacherRegistry {
-  register(definition: TeacherToolDefinition, options: { when(context: { agent: { id: string } }): boolean }): () => void
+  register(definition: TeacherToolEntry['definition'], options: { when(context: { agent: { id: string } }): boolean }): () => void
   include?(registry: {
-    get(name: string, scope?: TeacherScope): TeacherToolDefinition | undefined
-    getAll(scope?: TeacherScope): TeacherToolDefinition[]
+    get(name: string, scope?: TeacherScope): TeacherToolEntry['definition'] | undefined
+    getAll(scope?: TeacherScope): TeacherToolEntry['definition'][]
   }): () => void
 }
 

@@ -192,6 +192,8 @@ export type ClassroomCommand =
   | { action: 'lecture-candidates'; spaceId: string }
   | { action: 'lecture-link'; spaceId: string; path: string }
   | { action: 'lecture-unlink'; spaceId: string; path: string }
+  | { action: 'plan-read'; spaceId: string }
+  | { action: 'plan-start'; spaceId: string; previous: string | null }
   | { action: 'topic-read'; spaceId: string }
   | { action: 'topic-save'; spaceId: string; goal: string; version: string | null }
   | { action: 'summary-read'; spaceId: string }

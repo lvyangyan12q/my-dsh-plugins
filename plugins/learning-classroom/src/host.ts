@@ -1,3 +1,4 @@
+import { validatePlan, type CoursePlan, type PlanSubmission } from './course-plan.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { link, lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -103,7 +104,7 @@ const generationStagingSuffix = '.learning-classroom.tmp'
 const knownActions = [
   'vault-choose', 'space-create', 'space-open', 'session-open',
   'lecture-list', 'lecture-read', 'lecture-candidates', 'lecture-link', 'lecture-unlink',
-  'topic-read', 'topic-save', 'summary-read', 'summary-save',
+  'plan-start', 'plan-read', 'topic-read', 'topic-save', 'summary-read', 'summary-save',
   'position-save', 'note-select',
   'note-list', 'note-read', 'note-save', 'canvas-read', 'layout-save',
   'link-resolve',
@@ -128,6 +129,8 @@ const commandSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('lecture-candidates'), spaceId: z.string().min(1).max(64) }).strict(),
   z.object({ action: z.literal('lecture-link'), spaceId: z.string().min(1).max(64), path: z.string().min(1).max(400) }).strict(),
   z.object({ action: z.literal('lecture-unlink'), spaceId: z.string().min(1).max(64), path: z.string().min(1).max(400) }).strict(),
+  z.strictObject({ action: z.literal('plan-read'), spaceId: z.string().min(1).max(64) }),
+  z.strictObject({ action: z.literal('plan-start'), spaceId: z.string().min(1).max(64), previous: z.uuid().nullable() }),
   z.object({ action: z.literal('topic-read'), spaceId: z.string().min(1).max(64) }).strict(),
   z.object({
     action: z.literal('topic-save'),
@@ -197,6 +200,7 @@ export interface ClassroomHost {
    * Persist one teacher-authored lecture or experiment. The Session id is the
    * real executing identity, never a model-supplied topic id.
    */
+  writePlan(sessionId: string, input: PlanSubmission, signal: AbortSignal): Promise<{ requestId: string }>
   writeGenerated(
     sessionId: string,
     kind: 'lecture' | 'experiment',
@@ -1088,6 +1092,55 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
     return { updatedAt: saved?.mtime.toISOString() ?? new Date().toISOString() }
   }
 
+  const planFile = '课程计划.json'
+  const planCodes = { ...topicFileCodes, label: '课程计划', conflict: 'plan-conflict' }
+  const planLimit = 512 * 1024
+  const loadPlan = async (root: string, space: ClassroomSpace) => {
+    await spaceFolderOf(root, space)
+    const relative = space.directory + '/' + planFile
+    const file = await readKnowledgeFile(await resolveVaultPath(root, relative, probe), relative, planCodes, planLimit)
+    if (!file) return { plan: null, hash: null }
+    let input: unknown
+    try { input = JSON.parse(file.content) } catch { throw new ClassroomError('plan-invalid', '课程计划.json 格式错误，请检查文件。') }
+    return { plan: validatePlan(input, space.id), hash: contentVersion(file.content) }
+  }
+
+  const savePlan = (root: string, space: ClassroomSpace, plan: CoursePlan, hash: string | null) =>
+    saveKnowledgeFile(root, space, planFile, JSON.stringify(plan, null, 2), hash, planCodes, planLimit)
+
+  const startPlan = (spaceId: string, previous: string | null) => enqueue(async () => {
+    const state = store.read()
+    const root = await requireVault(state)
+    const space = spaceOf(state, spaceId)
+    const { plan, hash } = await loadPlan(root, space)
+    if (plan?.status === 'draft' || (plan?.requestId ?? null) !== previous) {
+      throw new ClassroomError('plan-conflict', '排课状态已更新，请重新读取课表。', 409)
+    }
+    const relative = space.directory + '/' + topicGoalFileName
+    const goal = (await readKnowledgeFile(await resolveVaultPath(root, relative, probe), relative, topicFileCodes, maxTopicBytes))?.content
+    if (!goal?.trim()) throw new ClassroomError('plan-goal', '请先保存学习目标。')
+    const pending: CoursePlan = { status: 'pending', requestId: randomUUID(), spaceId, goal, version: 1 }
+    await savePlan(root, space, pending, hash)
+    return pending
+  })
+
+  const writePlan: ClassroomHost['writePlan'] = (sessionId, input, signal) => enqueue(async () => {
+    const state = store.read()
+    const space = spaceOfSession(state, sessionId)
+    const root = await requireVault(state)
+    const { plan, hash } = await loadPlan(root, space)
+    if (!plan || plan.requestId !== input.requestId) throw new ClassroomError('plan-stale', '排课请求已过期。', 409)
+    if (plan.status === 'pending') {
+      const draft = validatePlan({
+        ...plan, status: 'draft', finalTask: input.finalTask, rationale: input.rationale,
+        lessons: input.lessons.map(row => ({ ...row, lecturePath: null })),
+      }, space.id)
+      signal.throwIfAborted()
+      await savePlan(root, space, draft, hash)
+    }
+    return { requestId: plan.requestId }
+  })
+
   const readTopic = (spaceId: string): Promise<TopicView> => enqueue(async () => {
     const state = store.read()
     const root = await requireVault(state)
@@ -1802,6 +1855,8 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
     | LectureListView
     | LectureReadView
     | LectureCandidatesView
+    | CoursePlan
+    | null
     | TopicView
     | SummaryView
     | NoteListView
@@ -1829,6 +1884,11 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
       case 'lecture-candidates': return listCandidates(command.spaceId)
       case 'lecture-link': return linkLecture(command.spaceId, command.path)
       case 'lecture-unlink': return unlinkLecture(command.spaceId, command.path)
+      case 'plan-start': return startPlan(command.spaceId, command.previous)
+      case 'plan-read': return enqueue(async () => {
+        const state = store.read()
+        return (await loadPlan(await requireVault(state), spaceOf(state, command.spaceId))).plan
+      })
       case 'topic-read': return readTopic(command.spaceId)
       case 'topic-save': return saveTopic(command.spaceId, command.goal, command.version)
       case 'summary-read': return readSummary(command.spaceId)
@@ -1899,6 +1959,7 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
     handle,
     getView: () => enqueue(() => view()),
     hasBoundSession,
+    writePlan,
     writeGenerated,
     close: async () => {
       if (closed) return

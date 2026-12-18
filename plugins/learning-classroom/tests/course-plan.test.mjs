@@ -1,0 +1,68 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { classroomFixture } from './support/fixture.mjs'
+import { createTeacherTools } from '../src/teacher-tools.ts'
+
+const goal = '理解概率\n每天时长：15分钟'
+const lesson = { id:'a', question:'分母是什么？', outcome:'选取样本空间', minutes:15, prerequisites:[], concepts:['分母'], sources:[] }
+async function setup(t) {
+  const f = await classroomFixture()
+  t.after(() => f.close())
+  const space = (await f.post({ action:'space-create', vaultPath:f.vault, title:'概率', goal })).body.spaces[0]
+  const spaceId = space.id
+  await f.post({ action:'session-open', spaceId, sessionId:'teacher' })
+  const start = previous => f.post({ action:'plan-start', spaceId, previous })
+  const pending = await start(null)
+  assert.equal(pending.status, 200, JSON.stringify(pending.body))
+  const tool = createTeacherTools(f.app).find(t => t.definition.name === 'classroom_plan_write').definition
+  const publish = (lessons, requestId = pending.body.requestId) => tool.execute({
+    requestId, lessons, finalTask:'判断分母', rationale:'每节15分钟'
+  }, { agent:{ id:'teacher' }, signal:new AbortController().signal })
+  return { f, space, publish, start, pending:pending.body }
+}
+
+test('排课工具保留目标与稳定课节，重启可读，无讲义也能查看', async t => {
+  const { f, space, publish } = await setup(t)
+  await publish([lesson])
+  await f.restart()
+  const plan = (await f.post({ action:'plan-read', spaceId:space.id })).body
+  assert.equal(plan.goal, goal)
+  assert.equal(plan.status, 'draft')
+  assert.deepEqual(plan.lessons, [{ ...lesson, lecturePath:null }])
+  assert.equal(plan.version, 1)
+  assert.deepEqual(JSON.parse(await readFile(join(space.cwd,'课程计划.json'),'utf8')), plan)
+})
+test('重复、悬空和循环先修逐节报错，重试后拒收旧结果', async t => {
+  const { start, publish, pending } = await setup(t)
+  await assert.rejects(publish([lesson,lesson]), /重复.*a/)
+  await assert.rejects(publish([{...lesson,prerequisites:['x']}]), /a.*x/)
+  await assert.rejects(publish([{...lesson,prerequisites:['b']},{...lesson,id:'b',prerequisites:['a']}]), /循环.*a.*b/)
+  const next = await start(pending.requestId)
+  await assert.rejects(publish([lesson]), /过期/)
+  await publish([lesson], next.body.requestId)
+})
+test('老师会话真实绑定后才发送，宿主拒收时释放引用', async () => {
+  const { sendTeacherPrompt } = await import('../src/teacher-send.ts')
+  const events = []
+  const sessionId = 'teacher'
+  const session = {
+    sessionId, getSnapshot: () => ({ openState:'open' }),
+    prompt: async (parts, mode) => {
+      events.push([parts,mode])
+      return { ok:false, error:{ message:'服务不可用' } }
+    }
+  }
+  const sessions = {
+    create:async () => sessionId,
+    retain:() => ({ sessionId, ready:Promise.resolve(), binding:{ sessionId, session }, release:() => events.push('released') })
+  }
+  const space = { id:'a', cwd:'here', sessionId:null }
+  const client = { command:async cmd => {
+    events.push(cmd.action)
+    return { spaces:[{...space,sessionId}] }
+  } }
+  await assert.rejects(sendTeacherPrompt({ sessions, space, client, text:'排课', signal:new AbortController().signal }), /服务不可用/)
+  assert.deepEqual(events,['session-open',[[{ type:'text',text:'排课' }],'queue'],'released'])
+})

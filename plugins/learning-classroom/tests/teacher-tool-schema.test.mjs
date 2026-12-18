@@ -15,17 +15,18 @@ async function validationModule() {
 }
 
 const host = {
+  writePlan: async () => { throw new Error('schema test') },
   hasBoundSession: () => true,
   writeGenerated: async () => {
     throw new Error('schema test does not write')
   },
 }
 
-test('真实宿主 ToolsService 接受两个老师工具的输入/输出 schema，并拒绝自报主题字段', { skip }, async () => {
+test('真实宿主 ToolsService 接受三个老师工具的输入/输出 schema，并拒绝自报主题字段', { skip }, async () => {
   const { assertObjectJsonSchema, assertSupportedJsonSchema, validateJsonSchemaValue } = await validationModule()
-  const [lecture, experiment] = createTeacherTools(host).map(entry => entry.definition)
+  const [lecture, experiment, plan] = createTeacherTools(host).map(entry => entry.definition)
 
-  for (const tool of [lecture, experiment]) {
+  for (const tool of [lecture, experiment, plan]) {
     assert.doesNotThrow(() => assertObjectJsonSchema(tool.parameters), `${tool.name} 参数必须是对象根 schema`)
     assert.doesNotThrow(() => assertSupportedJsonSchema(tool.output.schema), `${tool.name} 输出 schema 必须被真实宿主接受`)
   }
@@ -67,7 +68,7 @@ test('真实宿主 ToolsService 接受两个老师工具的输入/输出 schema�
   assert.deepEqual(validateJsonSchemaValue(experiment.parameters, goodExperiment, ''), [])
 })
 
-test('真实宿主 ToolRuntime 注册两个老师工具并暴露绑定条件', { skip }, async () => {
+test('真实宿主 ToolRuntime 注册三个老师工具并暴露绑定条件', { skip }, async () => {
   const { Context } = await import('@deepseek-ai/cordis')
   const SystemPrompt = (await import(pathToFileURL(join(source, 'packages/core/system-prompt/lib/index.js')).href)).default
   const ToolRuntime = (await import(pathToFileURL(join(source, 'packages/core/tools/lib/index.js')).href)).ToolsService
@@ -92,7 +93,7 @@ test('真实宿主 ToolRuntime 注册两个老师工具并暴露绑定条件', {
     const schemas = scoped
       ? ctx.tools.getAll({ id: 'teacher' }).map(tool => projectToolSchema(tool, false))
       : ctx.tools.schemas()
-    assert.deepEqual(schemas.map(schema => schema.name).sort(), ['classroom_experiment_write', 'classroom_lecture_write'])
+    assert.deepEqual(schemas.map(schema => schema.name).sort(), ['classroom_experiment_write', 'classroom_lecture_write', 'classroom_plan_write'])
     for (const schema of schemas) {
       assert.equal(schema.parameters.additionalProperties, false)
       assert.equal(Object.keys(schema.parameters.properties).includes('spaceId'), false)
