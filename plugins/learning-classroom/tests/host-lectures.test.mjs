@@ -263,3 +263,15 @@ test('讲义路径被限制在该空间讲义目录内，章节子目录可正�
     await fixture.close()
   }
 })
+
+test('预览另一节的正文保留课堂选择', async t => {
+  const f = await classroomFixture()
+  t.after(() => f.close())
+  const space = await prepare(f)
+  await addLectures(f, space, { 'a.md': '# A', 'b.md': '# B' })
+  const read = { action: 'lecture-read', spaceId: space.id }
+  await f.post({ ...read, path: '讲义/a.md' })
+  const preview = await f.post({ ...read, path: '讲义/b.md', preview: true })
+  assert.equal(preview.body.content, '# B')
+  assert.equal((await f.post({ action: 'lecture-list', spaceId: space.id })).body.selectedPath, '讲义/a.md')
+})

@@ -112,3 +112,21 @@ test('主课会话创建成功后绑定失败，原地重试复用同一会话',
   await send()
   assert.deepEqual([creates, attempts, sends], [1, 2, 1])
 })
+test('确认后失效讲义重新关联已有文件，旧版本不能覆盖', async t => {
+  const { writeFile, mkdir } = await import('node:fs/promises')
+  const { f, space, publish } = await setup(t)
+  await publish([lesson])
+  const read = () => f.post({ action:'plan-read', spaceId:space.id })
+  const plan = (await read()).body
+  plan.confirmed = true
+  plan.lessons[0].lecturePath = '讲义/old.md'
+  await writeFile(join(space.cwd,'课程计划.json'),JSON.stringify(plan))
+  await mkdir(join(space.cwd,'讲义'), {recursive:true})
+  await writeFile(join(space.cwd,'讲义/new.md'),'# new')
+  const fix = { action:'plan-relink', spaceId:space.id, requestId:plan.requestId, version:1, lessonId:'a', path:'讲义/new.md' }
+  assert.notEqual((await f.post({...fix,path:'讲义/gone.md'})).status,200)
+  assert.equal((await f.post(fix)).status,200)
+  assert.equal((await f.post(fix)).status,409)
+  await f.restart()
+  assert.equal((await read()).body.lessons[0].lecturePath,'讲义/new.md')
+})

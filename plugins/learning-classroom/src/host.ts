@@ -104,7 +104,7 @@ const generationStagingSuffix = '.learning-classroom.tmp'
 const knownActions = [
   'vault-choose', 'space-create', 'space-open', 'session-open',
   'lecture-list', 'lecture-read', 'lecture-candidates', 'lecture-link', 'lecture-unlink',
-  'lesson-start', 'plan-start', 'plan-read', 'topic-read', 'topic-save', 'summary-read', 'summary-save',
+  'lesson-start', 'plan-relink', 'plan-start', 'plan-read', 'topic-read', 'topic-save', 'summary-read', 'summary-save',
   'position-save', 'note-select',
   'note-list', 'note-read', 'note-save', 'canvas-read', 'layout-save',
   'link-resolve',
@@ -125,10 +125,12 @@ const commandSchema = z.discriminatedUnion('action', [
     sessionId: z.string().trim().min(1).max(200),
   }).strict(),
   z.object({ action: z.literal('lecture-list'), spaceId: z.string().min(1).max(64) }).strict(),
-  z.object({ action: z.literal('lecture-read'), spaceId: z.string().min(1).max(64), path: z.string().min(1).max(400) }).strict(),
+  z.object({ action: z.literal('lecture-read'), spaceId: z.string().min(1).max(64), path: z.string().min(1).max(400), preview: z.boolean().optional() }).strict(),
   z.object({ action: z.literal('lecture-candidates'), spaceId: z.string().min(1).max(64) }).strict(),
   z.object({ action: z.literal('lecture-link'), spaceId: z.string().min(1).max(64), path: z.string().min(1).max(400) }).strict(),
   z.object({ action: z.literal('lecture-unlink'), spaceId: z.string().min(1).max(64), path: z.string().min(1).max(400) }).strict(),
+  z.strictObject({ action: z.literal('plan-relink'), spaceId: z.string().min(1).max(64), requestId: z.uuid(),
+    version: z.int().positive(), lessonId: z.string().min(1).max(64), path: z.string().min(1).max(400) }),
   z.strictObject({ action: z.literal('plan-read'), spaceId: z.string().min(1).max(64) }),
   z.strictObject({ action: z.literal('lesson-start'), spaceId: z.string().min(1).max(64),
     lessonId: z.string().min(1).max(64), requestId: z.uuid(), version: z.int().positive(), previous: z.uuid().nullable() }),
@@ -765,7 +767,7 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
     throw new ClassroomError('lecture-invalid', `该文件尚未关联到本学习空间：${input}`)
   }
 
-  const readLecture = (spaceId: string, inputPath: string): Promise<LectureReadView> => enqueue(async () => {
+  const readLecture = (spaceId: string, inputPath: string, preview = false): Promise<LectureReadView> => enqueue(async () => {
     const state = store.read()
     const root = await requireVault(state)
     const space = spaceOf(state, spaceId)
@@ -809,7 +811,7 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
     const parsedExperiment = kind === 'experiment' ? readExperimentFile(rawExperiment ?? '') : null
     const experiment = parsedExperiment?.spec ?? null
     const experimentError = parsedExperiment?.error ?? null
-    await saveLectureSelection(state, space, relative)
+    if (!preview) await saveLectureSelection(state, space, relative)
 
     return {
       spaceId: space.id,
@@ -1899,7 +1901,7 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
       case 'space-open': return openSpace(command.spaceId)
       case 'session-open': return bindSession(command.spaceId, command.sessionId)
       case 'lecture-list': return listLectures(command.spaceId)
-      case 'lecture-read': return readLecture(command.spaceId, command.path)
+      case 'lecture-read': return readLecture(command.spaceId, command.path, command.preview)
       case 'lecture-candidates': return listCandidates(command.spaceId)
       case 'lecture-link': return linkLecture(command.spaceId, command.path)
       case 'lecture-unlink': return unlinkLecture(command.spaceId, command.path)
@@ -1924,6 +1926,26 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
         return plan
       })
       case 'plan-start': return startPlan(command.spaceId, command.previous)
+      case 'plan-relink': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { plan, hash } = await loadPlan(root, space)
+        if (plan?.status !== 'draft' || !plan.confirmed || plan.requestId !== command.requestId || plan.version !== command.version) {
+          throw new ClassroomError('plan-conflict', '课表已变化，请重新打开脉络。', 409)
+        }
+        const row = plan.lessons.find(item => item.id === command.lessonId)
+        if (!row?.lecturePath) throw new ClassroomError('plan-invalid', '没有可替换的讲义引用。')
+        const { relative, kind } = courseFileOf(space, command.path)
+        const target = await resolveSpaceFile(root, space, relative)
+        if (kind !== 'markdown' || !(await stat(target).catch(() => null))?.isFile()) {
+          throw new ClassroomError('lecture-missing', '请选择课程内已有的 Markdown 讲义。', 409)
+        }
+        row.lecturePath = relative
+        plan.version++
+        await savePlan(root, space, plan, hash)
+        return plan
+      })
       case 'plan-read': return enqueue(async () => {
         const state = store.read()
         return (await loadPlan(await requireVault(state), spaceOf(state, command.spaceId))).plan
