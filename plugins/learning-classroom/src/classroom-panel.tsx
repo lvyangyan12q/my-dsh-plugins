@@ -47,6 +47,8 @@ export interface ClassroomPanelProps {
   nativeOpen?: NativeOpenSeam
 }
 
+const preferenceLabels = ['已有基础', '每天时长', '参考资料']
+
 const styles = `
 .lc-root{box-sizing:border-box;display:flex;flex-direction:column;gap:12px;height:100%;min-height:0;max-width:100%;min-width:0;padding:16px;color:var(--dsh-text-primary,#1f2328)}
 .lc-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;min-width:0}
@@ -55,6 +57,9 @@ const styles = `
 .lc-form{display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px;min-width:0;padding:8px;border:1px solid var(--dsh-border,#d8dee4);border-radius:8px}
 .lc-form label{display:flex;flex-direction:column;gap:4px;flex:1 1 240px;min-width:0;font-size:13px}
 .lc-form input{box-sizing:border-box;display:block;flex:none;width:100%;height:32px;min-height:32px;max-width:100%;min-width:0;padding:4px 8px;border:1px solid var(--dsh-border,#d8dee4);border-radius:6px;background:var(--dsh-surface,#fff);color:inherit;font:inherit}
+.lc-form details{flex:1 1 100%;min-width:0;font-size:13px}
+.lc-form summary{cursor:pointer}
+.lc-form .lc-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:8px;margin-top:8px}
 .lc-form .lc-hint{flex:1 1 100%}
 .lc-form button,.lc-secondary{padding:6px 12px;border:1px solid var(--dsh-border,#d8dee4);border-radius:6px;background:var(--dsh-surface,#fff);color:inherit;cursor:pointer}
 .lc-form button[type="submit"]{background:var(--dsh-accent,#0969da);border-color:var(--dsh-accent,#0969da);color:#fff}
@@ -203,6 +208,8 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
   const [reloadKey, setReloadKey] = useState(0)
   const [vaultInput, setVaultInput] = useState('')
   const [spaceTitle, setSpaceTitle] = useState('')
+  const [showNewTopic, setShowNewTopic] = useState(false)
+  const [preferences, setPreferences] = useState<Record<string, string>>({})
   const [spaceGoal, setSpaceGoal] = useState('')
   const [showVaultForm, setShowVaultForm] = useState(false)
   const [mode, setMode] = useState<'classroom' | 'canvas'>('classroom')
@@ -236,7 +243,10 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
     const controller = new AbortController()
     setLoadError('')
     api.load(controller.signal).then(next => {
-      if (!controller.signal.aborted && alive.current) setView(next)
+      if (!controller.signal.aborted && alive.current) {
+        setView(next)
+        setVaultInput(next.suggestedVaultPath ?? '')
+      }
     }).catch(cause => {
       if (!controller.signal.aborted && alive.current) {
         setView(null)
@@ -259,8 +269,12 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
       const next = await api.command(command)
       if (!alive.current) return
       setView(next)
-      setSpaceTitle('')
-      setSpaceGoal('')
+      if (command.action === 'space-create') {
+        setSpaceTitle('')
+        setSpaceGoal('')
+        setPreferences({})
+        setShowNewTopic(false)
+      }
       setVaultInput('')
       setShowVaultForm(false)
       // Space/vault navigation always returns to the classroom; stale canvas
@@ -460,6 +474,9 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
           <h1>学习课堂</h1>
           <p>{view?.vault.path ? `知识文件库：${view.vault.path}` : '把讲义、笔记和对话放在同一个学习空间里。'}</p>
         </div>
+        {space && !showVaultForm && (
+          <button className="lc-secondary" disabled={busy} onClick={() => setShowNewTopic(!showNewTopic)}>{showNewTopic ? '收起新主题' : '新建主题'}</button>
+        )}
         {vaultStatus === 'ready' && !showVaultForm && (
           <button className="lc-secondary" disabled={busy} onClick={() => { setShowVaultForm(true); setVaultInput(view?.vault.path ?? '') }}>更换知识文件库</button>
         )}
@@ -476,7 +493,7 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
 
       {error !== '' && <div className="lc-alert" role="alert">{error}</div>}
 
-      {view !== null && vaultStatus === 'unset' && (
+      {view !== null && vaultStatus === 'unset' && !view.suggestedVaultPath && (
         <>
           <div className="lc-empty">
             <h2>选择知识文件库</h2>
@@ -500,27 +517,53 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
         <VaultForm busy={busy} value={vaultInput} onChange={setVaultInput} onSubmit={() => { if (vaultInput.trim()) void run({ action: 'vault-choose', path: vaultInput.trim() }) }} />
       )}
 
+      {view && !showVaultForm && (vaultStatus === 'ready' || view.suggestedVaultPath) && (!space || showNewTopic) && (
+        <form className="lc-form" aria-label="创建学习空间" onSubmit={event => {
+          event.preventDefault()
+          const goal = spaceGoal.trim()
+          const vaultPath = view.vault.path ?? vaultInput.trim()
+          if (!goal || !vaultPath) return
+          const derived = Array.from(goal).slice(0, 30).join('').replace(/[\\/]/g, '-')
+          const title = spaceTitle.trim() || (/^[.\s-]*$|^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(derived) ? '学习主题' : derived)
+          const details = preferenceLabels.flatMap(label => {
+            const value = preferences[label]?.trim()
+            return value ? [label + '：' + value] : []
+          })
+          void run({ action: 'space-create', title, goal: details.length ? goal + '\n\n' + details.join('\n') : goal, vaultPath })
+        }}>
+          <label>
+            你想学会什么？
+            <input aria-label="学习目标" required value={spaceGoal} disabled={busy} maxLength={2000} onChange={event => setSpaceGoal(event.target.value)} placeholder="例如：会判断条件概率的分母" />
+          </label>
+          {!view.vault.path && (
+            <label>
+              保存位置（可改为已有知识文件库）
+              <input aria-label="知识文件库路径" value={vaultInput} disabled={busy} onChange={event => setVaultInput(event.target.value)} />
+            </label>
+          )}
+          <button type="submit" disabled={busy || !spaceGoal.trim() || !(view.vault.path || vaultInput.trim())}>设计课程</button>
+          <details>
+            <summary>补充信息（可选）</summary>
+            <div className="lc-options">
+              {preferenceLabels.map(label => (
+                <label key={label}>
+                  {label}
+                  <input aria-label={label} value={preferences[label] ?? ''} disabled={busy} maxLength={1000}
+                    onChange={event => setPreferences({ ...preferences, [label]: event.target.value })} />
+                </label>
+              ))}
+              <label>
+                学习空间名称
+                <input aria-label="学习空间名称" value={spaceTitle} disabled={busy} maxLength={120} onChange={event => setSpaceTitle(event.target.value)} placeholder="默认采用目标前 30 字" />
+              </label>
+            </div>
+          </details>
+          <p className="lc-hint">提交后才会创建主题文件夹，保存学习目标、讲义和笔记。</p>
+        </form>
+      )}
+
       {view !== null && vaultStatus === 'ready' && !showVaultForm && (
         <>
-          <form className="lc-form" aria-label="创建学习空间" onSubmit={event => {
-            event.preventDefault()
-            const title = spaceTitle.trim()
-            if (!title) return
-            const goal = spaceGoal.trim()
-            void run(goal === '' ? { action: 'space-create', title } : { action: 'space-create', title, goal })
-          }}>
-            <label>
-              学习空间名称
-              <input aria-label="学习空间名称" value={spaceTitle} disabled={busy} maxLength={120} onChange={event => setSpaceTitle(event.target.value)} placeholder="例如：线性代数" />
-            </label>
-            <label>
-              学习目标（可选）
-              <input aria-label="学习目标（可选）" value={spaceGoal} disabled={busy} maxLength={2000} onChange={event => setSpaceGoal(event.target.value)} placeholder="例如：能独立完成条件概率题" />
-            </label>
-            <button type="submit" disabled={busy || spaceTitle.trim() === ''}>创建学习空间</button>
-            <p className="lc-hint">会在知识文件库根目录下建立一个同名文件夹，包含讲义、笔记、附件和学习目标文件。</p>
-          </form>
-
           {space !== undefined
             ? (
               <>
@@ -583,10 +626,9 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
                 </div>
               </>
             )
-            : (
+            : view.spaces.length > 0 && (
               <div className="lc-empty">
-                <h2>{view.spaces.length === 0 ? '还没有学习空间' : '选择一个学习空间'}</h2>
-                <p>{view.spaces.length === 0 ? '创建一个学习空间开始。文件夹会出现在知识文件库根目录下。' : '从上方输入框创建，或在课程目录里选择已有空间。'}</p>
+                <h2>继续学习</h2>
                 {view.spaces.length > 0 && (
                   <ul>
                     {view.spaces.map(row => <li key={row.id}><button className="lc-secondary" disabled={busy} onClick={() => void run({ action: 'space-open', spaceId: row.id })}>{row.title}</button></li>)}

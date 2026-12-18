@@ -15,7 +15,7 @@ export async function classroomFixture(options = {}) {
   const stateFile = join(folder, 'state.json')
   let app
   const open = async () => {
-    app = installClassroom({ store: await createFileStore(stateFile, initialState), ...options })
+    app = installClassroom({ homeDir: folder, store: await createFileStore(stateFile, initialState), ...options })
     return app
   }
   await open()

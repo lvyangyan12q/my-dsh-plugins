@@ -100,6 +100,22 @@ function findButton(document, label) {
   return [...document.querySelectorAll('button')].find(button => button.textContent.includes(label))
 }
 
+test('首次打开只填目标即可提交，在此之前不创建空间', async () => {
+  const client = fakeClient({ ...unsetView, suggestedVaultPath: 'D:/学习课堂' })
+  const ui = await mount(client)
+  try {
+    const submit = findButton(ui.document, '设计课程')
+    assert.ok(submit?.disabled)
+    assert.equal(ui.document.querySelector('[aria-label="知识文件库路径"]').value, 'D:/学习课堂')
+    await ui.type(ui.document.querySelector('input[aria-label="学习目标"]'), '理解 30/40 的分母')
+    assert.deepEqual(client.calls, [])
+    await ui.click(submit)
+    assert.deepEqual(client.calls, [{ action: 'space-create', title: '理解 30-40 的分母', goal: '理解 30/40 的分母', vaultPath: 'D:/学习课堂' }])
+  } finally {
+    await ui.unmount()
+  }
+})
+
 test('未选择知识库时显示可操作空状态，不出现四区课堂', async () => {
   const client = fakeClient(unsetView)
   const ui = await mount(client)
@@ -123,7 +139,7 @@ test('选择已存在目录后进入创建学习空间流程', async () => {
     await ui.click(findButton(ui.document, '选择此目录'))
     assert.deepEqual(client.calls[0], { action: 'vault-choose', path: 'D:/知识库' })
     assert.match(ui.text(), /D:\/知识库/)
-    assert.ok(ui.document.querySelector('input[aria-label="学习空间名称"]'))
+    assert.ok(ui.document.querySelector('input[aria-label="学习目标"]'))
   } finally {
     await ui.unmount()
   }
@@ -133,10 +149,10 @@ test('创建学习空间后显示四区骨架，会话服务缺失时是真实�
   const client = fakeClient(readyView)
   const ui = await mount(client)
   try {
-    const input = ui.document.querySelector('input[aria-label="学习空间名称"]')
+    const input = ui.document.querySelector('input[aria-label="学习目标"]')
     await ui.type(input, '线性代数')
     await ui.submit(ui.document.querySelector('form[aria-label="创建学习空间"]'))
-    assert.deepEqual(client.calls[0], { action: 'space-create', title: '线性代数' })
+    assert.deepEqual(client.calls[0], { action: 'space-create', title: '线性代数', goal: '线性代数', vaultPath: 'D:/知识库' })
 
     for (const label of ['课程目录', '讲义', '我的笔记', '老师对话']) {
       assert.ok(ui.document.querySelector(`[aria-label="${label}"]`), `${label} 区应存在`)
@@ -159,9 +175,9 @@ test('创建学习空间时可填写学习目标并随创建命令保存', async
   const ui = await mount(client)
   try {
     await ui.type(ui.document.querySelector('input[aria-label="学习空间名称"]'), '线性代数')
-    await ui.type(ui.document.querySelector('input[aria-label="学习目标（可选）"]'), '会算行列式')
+    await ui.type(ui.document.querySelector('input[aria-label="学习目标"]'), '会算行列式')
     await ui.submit(ui.document.querySelector('form[aria-label="创建学习空间"]'))
-    assert.deepEqual(client.calls[0], { action: 'space-create', title: '线性代数', goal: '会算行列式' })
+    assert.deepEqual(client.calls[0], { action: 'space-create', title: '线性代数', goal: '会算行列式', vaultPath: 'D:/知识库' })
   } finally {
     await ui.unmount()
   }
@@ -172,7 +188,7 @@ test('操作失败时显示可操作错误而不是裸异常', async () => {
   client.command = async () => { throw new Error('知识文件库目录不可写：D:/知识库') }
   const ui = await mount(client)
   try {
-    await ui.type(ui.document.querySelector('input[aria-label="学习空间名称"]'), '线性代数')
+    await ui.type(ui.document.querySelector('input[aria-label="学习目标"]'), '线性代数')
     await ui.submit(ui.document.querySelector('form[aria-label="创建学习空间"]'))
     const alert = ui.document.querySelector('[role="alert"]')
     assert.ok(alert)
@@ -241,4 +257,32 @@ test('侧栏登记「学习课堂」，主面板使用同名 key 并声明自有
   const injected = main.spec.inject()
   assert.deepEqual(await injected.nativeOpen.probe(), { available: true, reason: null })
   for (const dispose of disposers.reverse()) dispose()
+})
+
+test('目录不可写时保留目标和选填项，改用已有库再次提交', async () => {
+  const client = fakeClient({ ...unsetView, suggestedVaultPath: 'D:/学习课堂' })
+  const send = client.command
+  client.command = async input => {
+    if (input.vaultPath === 'D:/学习课堂') throw new Error('知识文件库不可写')
+    return send(input)
+  }
+  const ui = await mount(client)
+  const input = name => ui.document.querySelector('input[aria-label="' + name + '"]')
+  try {
+    await ui.type(input('学习目标'), '学会条件概率')
+    await ui.click(ui.document.querySelector('summary'))
+    await ui.type(input('已有基础'), '懂分数')
+    await ui.type(input('每天时长'), '20 分钟')
+    await ui.type(input('参考资料'), '概率论第 3 章')
+    await ui.click(findButton(ui.document, '设计课程'))
+    assert.match(ui.document.querySelector('[role="alert"]').textContent, /不可写/)
+    await ui.type(input('知识文件库路径'), 'D:/已有库')
+    await ui.click(findButton(ui.document, '设计课程'))
+    assert.deepEqual(client.calls, [{
+      action: 'space-create', title: '学会条件概率', vaultPath: 'D:/已有库',
+      goal: '学会条件概率\n\n已有基础：懂分数\n每天时长：20 分钟\n参考资料：概率论第 3 章',
+    }])
+  } finally {
+    await ui.unmount()
+  }
 })

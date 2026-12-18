@@ -161,3 +161,38 @@ test('目标保存沿用 HTTP 边界：未知字段、过大内容与不可用�
     await fixture.close()
   }
 })
+
+test('首次打开只建议目录，提交后才建库且能重启读回目标', async () => {
+  const fixture = await classroomFixture()
+  try {
+    const vaultPath = join(fixture.folder, '学习课堂')
+    const initial = await fixture.get()
+    assert.equal(initial.body.suggestedVaultPath, vaultPath)
+    assert.ok(!(await readdir(fixture.folder)).includes('学习课堂'))
+    const goal = '能判断 30/40 的分母'
+    const result = await fixture.post({ action: 'space-create', title: '条件概率', goal, vaultPath })
+    assert.equal(result.status, 200)
+    await fixture.restart()
+    const restored = await fixture.get()
+    assert.equal(restored.body.currentSpaceId, result.body.currentSpaceId)
+    assert.equal((await fixture.post({ action: 'topic-read', spaceId: restored.body.currentSpaceId })).body.goal, goal)
+  } finally {
+    await fixture.close()
+  }
+})
+
+test('从首页创建同名主题时明确提示改名，不覆盖旧目标或误开其他主题', async () => {
+  const fixture = await classroomFixture()
+  try {
+    const first = await prepare(fixture, '概率', '原目标')
+    const other = await prepare(fixture, '代数')
+    const vaultPath = (await fixture.get()).body.vault.path
+    const result = await fixture.post({ action: 'space-create', title: '概率', goal: '新目标', vaultPath })
+    assert.equal(result.status, 409)
+    assert.match(result.body.error, /学习空间名称/)
+    assert.equal((await fixture.get()).body.currentSpaceId, other.id)
+    assert.equal((await fixture.post({ action: 'topic-read', spaceId: first.id })).body.goal, '原目标')
+  } finally {
+    await fixture.close()
+  }
+})
