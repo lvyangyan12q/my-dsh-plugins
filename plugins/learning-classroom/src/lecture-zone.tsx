@@ -573,6 +573,14 @@ export function LectureZone(props: LectureZoneProps) {
       const doc = await client.readLecture(spaceId, path)
       if (!alive.current || generation.current !== mine) return
       setReader({ status: 'ready', doc, fragment })
+      if (!row) {
+        // A freshly published lesson can arrive before the directory knows it.
+        void client.listLectures(spaceId).then(next => {
+          if (alive.current && generation.current === mine) setListState({ status: 'ready', list: next })
+        }).catch(() => {
+          if (alive.current && generation.current === mine) setNotice('讲义已打开，目录更新失败，请刷新目录。')
+        })
+      }
     } catch (error) {
       if (!alive.current || generation.current !== mine) return
       setSelected(null)

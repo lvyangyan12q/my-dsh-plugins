@@ -59,6 +59,7 @@ const lectureParameters = {
   type: 'object',
   additionalProperties: false,
   properties: {
+    lessonRequestId: { type: 'string', description: '按课表生成时必须原样传回本次课节请求的 lessonRequestId。' },
     fileName: {
       type: 'string',
       description: '相对「讲义/」的文件名，可含章节子目录，必须以 .md 结尾；例如「第一章/02-条件概率.md」。不得覆盖已有文件。',
@@ -233,7 +234,7 @@ export function createTeacherTools(host: TeacherToolHost): TeacherToolEntry[] {
     name: 'classroom_lecture_write',
     description:
       '为当前学习空间写一节带来源的 Markdown 讲义。只写入这个老师会话已绑定的学习空间，不能选择或自报其他主题。'
-      + '文件成功落盘前不会出现在课程目录；不得覆盖同名讲义。生成后请让学习者刷新目录。',
+      + '文件成功落盘前不会出现在课程目录；不得覆盖同名讲义。按课表生成时会自动打开讲义。',
     parameters: lectureParameters,
     output: {
       schema: generatedOutputSchema,

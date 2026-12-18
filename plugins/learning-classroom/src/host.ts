@@ -104,7 +104,7 @@ const generationStagingSuffix = '.learning-classroom.tmp'
 const knownActions = [
   'vault-choose', 'space-create', 'space-open', 'session-open',
   'lecture-list', 'lecture-read', 'lecture-candidates', 'lecture-link', 'lecture-unlink',
-  'plan-start', 'plan-read', 'topic-read', 'topic-save', 'summary-read', 'summary-save',
+  'lesson-start', 'plan-start', 'plan-read', 'topic-read', 'topic-save', 'summary-read', 'summary-save',
   'position-save', 'note-select',
   'note-list', 'note-read', 'note-save', 'canvas-read', 'layout-save',
   'link-resolve',
@@ -130,6 +130,8 @@ const commandSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('lecture-link'), spaceId: z.string().min(1).max(64), path: z.string().min(1).max(400) }).strict(),
   z.object({ action: z.literal('lecture-unlink'), spaceId: z.string().min(1).max(64), path: z.string().min(1).max(400) }).strict(),
   z.strictObject({ action: z.literal('plan-read'), spaceId: z.string().min(1).max(64) }),
+  z.strictObject({ action: z.literal('lesson-start'), spaceId: z.string().min(1).max(64),
+    lessonId: z.string().min(1).max(64), requestId: z.uuid(), version: z.int().positive(), previous: z.uuid().nullable() }),
   z.strictObject({ action: z.literal('plan-start'), spaceId: z.string().min(1).max(64), previous: z.uuid().nullable() }),
   z.object({ action: z.literal('topic-read'), spaceId: z.string().min(1).max(64) }).strict(),
   z.object({
@@ -1408,6 +1410,16 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
       throw new ClassroomError('generation-too-large', `生成文件超过 ${Math.round(lectureReadLimit / 1024)} KB 上限，未写入。`, 413)
     }
 
+    const request = kind === 'lecture' ? (draft as LectureDraft).lessonRequestId : undefined
+    const target = request && await loadPlan(root, space)
+    if (target) {
+      const plan = target.plan
+      if (plan?.status !== 'draft' || !plan.confirmed || plan.lessonRequestId !== request
+        || !plan.lessons.some(row => row.id === plan.activeLessonId && row.lecturePath === null)) {
+        throw new ClassroomError('lesson-stale', '本次讲义请求已过期。', 409)
+      }
+    }
+
     // Lexical validation first; all later filesystem work uses the canonical
     // space root plus the validated relative segments, not the client-shaped path.
     await resolveVaultPath(root, `${space.directory}/${relative}`, probe)
@@ -1515,6 +1527,13 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
       )
     }
 
+    if (target && target.plan?.status === 'draft') {
+      const plan = target.plan
+      const row = plan.lessons.find(item => item.id === plan.activeLessonId)!
+      row.lecturePath = relative
+      delete plan.lessonRequestId
+      await savePlan(root, space, plan, target.hash)
+    }
     return {
       spaceId: space.id,
       path: relative,
@@ -1884,6 +1903,26 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
       case 'lecture-candidates': return listCandidates(command.spaceId)
       case 'lecture-link': return linkLecture(command.spaceId, command.path)
       case 'lecture-unlink': return unlinkLecture(command.spaceId, command.path)
+      case 'lesson-start': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { plan, hash } = await loadPlan(root, space)
+        if (plan?.status !== 'draft' || plan.requestId !== command.requestId || plan.version !== command.version
+          || (plan.lessonRequestId ?? null) !== command.previous) {
+          throw new ClassroomError('lesson-conflict', '课程状态已更新，请重新读取课表。', 409)
+        }
+        const row = plan.lessons.find(item => item.id === command.lessonId)
+        if (!row || (!plan.confirmed && row !== plan.lessons[0])) {
+          throw new ClassroomError('lesson-invalid', '请先从课表第一课开始。')
+        }
+        plan.confirmed = true
+        plan.activeLessonId = row.id
+        if (row.lecturePath) delete plan.lessonRequestId
+        else plan.lessonRequestId = randomUUID()
+        await savePlan(root, space, plan, hash)
+        return plan
+      })
       case 'plan-start': return startPlan(command.spaceId, command.previous)
       case 'plan-read': return enqueue(async () => {
         const state = store.read()

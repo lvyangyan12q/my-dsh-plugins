@@ -73,11 +73,11 @@ async function settle() {
   }
 }
 
-async function mount(client) {
+async function mount(client, sessions) {
   const container = dom.window.document.getElementById('root')
   container.replaceChildren()
   const root = createRoot(container)
-  await act(async () => { root.render(h(ClassroomPanel, { client })) })
+  await act(async () => { root.render(h(ClassroomPanel, { client, sessions })) })
   await settle()
   return {
     document: dom.window.document,
@@ -316,5 +316,45 @@ test('设计课程自动请求排课，老师不可用仍保留原目标和重�
     await ui.click(findButton(ui.document, '重新排课'))
     assert.equal(pending.requestId, 'second')
     assert.equal(client.calls.length, 1)
+  } finally { await ui.unmount() }
+})
+
+test('开始第一课仅发送当前问题，发布自动打开，再打开不再发送', async () => {
+  const sessionId = 'teacher'
+  const client = fakeClient({ ...readyView, currentSpaceId:'s', spaces:[{ id:'s', cwd:'here', sessionId, title:'概率', directory:'概率', notePath:'笔记/我的笔记.md' }] })
+  const lesson = { id:'a', question:'分母是什么？', minutes:15, outcome:'选取样本空间', concepts:['分母'], sources:[], prerequisites:[], lecturePath:null }
+  let plan = { spaceId:'s', status:'draft', requestId:'plan', version:1, goal:'理解概率', rationale:'循序渐进', finalTask:'判断分母',
+    lessons:[lesson,{ ...lesson, id:'b', question:'分子是什么？' }] }
+  client.readPlan = async () => plan
+  client.startLesson = async input => {
+    assert.equal(input.lessonId, 'a')
+    return plan = { ...plan, confirmed:true, activeLessonId:'a', lessonRequestId:plan.lessons[0].lecturePath ? undefined : 'ticket' }
+  }
+  const reads = [], sends = []
+  client.listLectures = async spaceId => ({
+    spaceId, selectedPath:null, missingSelection:null, folderMissing:false,
+    lectures:plan.lessons[0].lecturePath ? [{ path:'讲义/样本.md', title:'样本空间示例', chapter:'', kind:'markdown', fileName:'样本.md' }] : []
+  })
+  client.readLecture = async (_, path) => {
+    reads.push(path)
+    return { kind:'markdown', title:'分母', content:'列举结果', path, version:'1' }
+  }
+  const session = { sessionId, getSnapshot:() => ({openState:'open'}), prompt:async parts => {
+    sends.push(parts[0].text)
+    plan = { ...plan, lessonRequestId:undefined, lessons:[{ ...lesson, lecturePath:'讲义/样本.md' },plan.lessons[1]] }
+    return {ok:true}
+  } }
+  const ui = await mount(client, { retain:() => ({sessionId, ready:Promise.resolve(), binding:{sessionId, session}, release(){} }) })
+  try {
+    assert.match(ui.text(), /逐课生成/)
+    await ui.click(findButton(ui.document,'开始第一课'))
+    assert.match(sends[0], /ticket/)
+    assert.match(sends[0], /分母是什么/)
+    assert.doesNotMatch(sends[0], /分子是什么/)
+    assert.deepEqual(reads,['讲义/样本.md'])
+    assert.match(ui.document.querySelector('[aria-label=课程目录]').textContent,/样本空间示例/)
+    await ui.click(findButton(ui.document,'打开本课'))
+    assert.equal(sends.length,1)
+    assert.equal(reads.length,2)
   } finally { await ui.unmount() }
 })

@@ -66,3 +66,49 @@ test('老师会话真实绑定后才发送，宿主拒收时释放引用', async
   await assert.rejects(sendTeacherPrompt({ sessions, space, client, text:'排课', signal:new AbortController().signal }), /服务不可用/)
   assert.deepEqual(events,['session-open',[[{ type:'text',text:'排课' }],'queue'],'released'])
 })
+test('开始课节先确认，重试拒绝迟到讲义，发布后重开复用', async t => {
+  const { f, space, publish, pending } = await setup(t)
+  await publish([lesson, { ...lesson, id:'b' }])
+  const start = (previous = null) => f.post({
+    action:'lesson-start', spaceId:space.id, lessonId:'a', requestId:pending.requestId, version:1, previous,
+  })
+  const first = await start()
+  assert.equal(first.status, 200, JSON.stringify(first.body))
+  assert.equal(first.body.confirmed, true)
+  assert.equal(first.body.activeLessonId, 'a')
+  assert.equal((await start()).status, 409)
+  const retry = await start(first.body.lessonRequestId)
+  const tool = createTeacherTools(f.app).find(t => t.definition.name === 'classroom_lecture_write').definition
+  const write = lessonRequestId => tool.execute({
+    lessonRequestId, fileName:'样本.md', title:'样本', body:'列出所有可能结果', sources:['未提供来源']
+  }, { agent:{ id:'teacher' }, signal:new AbortController().signal })
+  await assert.rejects(write(first.body.lessonRequestId), /过期/)
+  await write(retry.body.lessonRequestId)
+  await f.restart()
+  const reopened = (await start()).body
+  assert.ok(reopened.lessons, JSON.stringify(reopened))
+  assert.deepEqual(reopened.lessons.map(row => row.lecturePath), ['讲义/样本.md', null])
+  assert.equal(reopened.lessonRequestId, undefined)
+})
+
+test('主课会话创建成功后绑定失败，原地重试复用同一会话', async () => {
+  const { sendTeacherPrompt } = await import('../src/teacher-send.ts')
+  const space = { id:'binding-retry', cwd:'here', sessionId:null }
+  let creates = 0, attempts = 0, sends = 0
+  const sessions = {
+    create:async () => 'teacher-' + (++creates),
+    retain:sessionId => ({
+      sessionId, ready:Promise.resolve(), release(){},
+      binding:{ sessionId, session:{ sessionId, getSnapshot:() => ({ openState:'open' }),
+        prompt:async () => { sends++; return { ok:true } } } }
+    })
+  }
+  const client = { command:async cmd => {
+    if (++attempts === 1) throw new Error('保存失败')
+    return { spaces:[{ ...space, sessionId:cmd.sessionId }] }
+  } }
+  const send = () => sendTeacherPrompt({ space, sessions, client, text:'开始第一课', signal:new AbortController().signal })
+  await assert.rejects(send(), /保存失败/)
+  await send()
+  assert.deepEqual([creates, attempts, sends], [1, 2, 1])
+})
