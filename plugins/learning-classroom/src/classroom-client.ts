@@ -25,6 +25,10 @@ import type {
   PracticeSubmitCommand,
   SummarySaveCommand,
   SummaryView,
+  SupplementBookmarkCommand,
+  SupplementItem,
+  SupplementPracticeSubmitCommand,
+  SupplementRecord,
   TopicSaveCommand,
   TopicView,
 } from './contract.ts'
@@ -95,6 +99,17 @@ export interface ClassroomClient {
   flagPracticeAttempt?(input: PracticeFlagCommand, signal?: AbortSignal): Promise<PracticeAttemptResultView>
   markPracticeViewed?(spaceId: string, lessonId: string, signal?: AbortSignal): Promise<PracticeRecord>
   markPracticeCompleted?(spaceId: string, lessonId: string, signal?: AbortSignal): Promise<PracticeRecord>
+  /** Independent supplement classrooms; optional for older injected clients. */
+  listSupplements?(spaceId: string, signal?: AbortSignal): Promise<SupplementRecord>
+  bookmarkSupplement?(input: SupplementBookmarkCommand, signal?: AbortSignal): Promise<SupplementItem>
+  bindSupplementSession?(spaceId: string, supplementId: string, sessionId: string, signal?: AbortSignal): Promise<SupplementItem>
+  resolveSupplement?(spaceId: string, supplementId: string, signal?: AbortSignal): Promise<SupplementItem>
+  reopenSupplement?(spaceId: string, supplementId: string, signal?: AbortSignal): Promise<SupplementItem>
+  listSupplementLectures?(spaceId: string, supplementId: string, signal?: AbortSignal): Promise<LectureListView>
+  readSupplementLecture?(spaceId: string, supplementId: string, path: string, signal?: AbortSignal): Promise<LectureReadView>
+  submitSupplementPractice?(input: SupplementPracticeSubmitCommand, signal?: AbortSignal): Promise<SupplementItem>
+  markSupplementPracticeViewed?(spaceId: string, supplementId: string, lessonId: string, signal?: AbortSignal): Promise<SupplementItem>
+  markSupplementPracticeCompleted?(spaceId: string, supplementId: string, lessonId: string, signal?: AbortSignal): Promise<SupplementItem>
 }
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
@@ -153,5 +168,15 @@ export function createClassroomClient(fetchImpl: FetchLike = (input, init) => fe
     flagPracticeAttempt: (input, signal) => post<PracticeAttemptResultView>(input, signal),
     markPracticeViewed: (spaceId, lessonId, signal) => post<PracticeRecord>({ action: 'practice-view', spaceId, lessonId }, signal),
     markPracticeCompleted: (spaceId, lessonId, signal) => post<PracticeRecord>({ action: 'practice-complete', spaceId, lessonId }, signal),
+    listSupplements: (spaceId, signal) => post<SupplementRecord>({ action: 'supplement-list', spaceId }, signal),
+    bookmarkSupplement: (input, signal) => post<SupplementItem>(input, signal),
+    bindSupplementSession: (spaceId, supplementId, sessionId, signal) => post<SupplementItem>({ action: 'supplement-session-bind', spaceId, supplementId, sessionId }, signal),
+    resolveSupplement: (spaceId, supplementId, signal) => post<SupplementItem>({ action: 'supplement-resolve', spaceId, supplementId }, signal),
+    reopenSupplement: (spaceId, supplementId, signal) => post<SupplementItem>({ action: 'supplement-reopen', spaceId, supplementId }, signal),
+    listSupplementLectures: (spaceId, supplementId, signal) => post<LectureListView>({ action: 'supplement-lecture-list', spaceId, supplementId }, signal),
+    readSupplementLecture: (spaceId, supplementId, path, signal) => post<LectureReadView>({ action: 'supplement-lecture-read', spaceId, supplementId, path }, signal),
+    submitSupplementPractice: (input, signal) => post<SupplementItem>(input, signal),
+    markSupplementPracticeViewed: (spaceId, supplementId, lessonId, signal) => post<SupplementItem>({ action: 'supplement-practice-view', spaceId, supplementId, lessonId }, signal),
+    markSupplementPracticeCompleted: (spaceId, supplementId, lessonId, signal) => post<SupplementItem>({ action: 'supplement-practice-complete', spaceId, supplementId, lessonId }, signal),
   }
 }
