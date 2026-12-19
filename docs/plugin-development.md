@@ -41,13 +41,17 @@ my-dsh-plugins/
 在已安装 DSH CLI 的环境中，使用 pnpm 的 `#<ref>&path:` 子目录语法挂载：
 
 ```powershell
-dsh plugin --profile web add `
+# 注意：在 Windows 上不要通过 dsh.cmd 传含 "&" 的 URL（cmd.exe 会按 "&" 截断参数）。
+# 请直接通过 node 调用 CLI 入口：
+node "D:\programming\workspace\deepseek-harness\apps\cli\lib\bin.js" plugin --profile web add `
   "git+https://github.com/lvyangyan12q/my-dsh-plugins.git#main&path:/plugins/learning-classroom" `
   "git+https://github.com/lvyangyan12q/my-dsh-plugins.git#main&path:/plugins/kaogong" `
   "git+https://github.com/lvyangyan12q/my-dsh-plugins.git#main&path:/plugins/worktable/01_content" `
   "git+https://github.com/lvyangyan12q/my-dsh-plugins.git#main&path:/plugins/paper-reader" `
   "git+https://github.com/lvyangyan12q/my-dsh-plugins.git#main&path:/plugins/bug-solver/bridge"
 ```
+
+> **提示**：pnpm 解析 GitHub 子目录时会从 `codeload.github.com` 下载整个仓库归档；若仓库体积较大或网络不稳定导致超时（`error (23) TimeoutError`），可改用本机 `link:`（开发模式）或单独的轻量 `.tgz` Release 包安装。
 
 更新插件到 `main` 最新提交时，可重新执行上述 `dsh plugin --profile web add ...`（或 `update`）。若安装失败或缺少 `dsh.bundle.patch`，DSH 会自动回滚该 profile 的 `package.json` 与 `pnpm-lock.yaml`。
 
