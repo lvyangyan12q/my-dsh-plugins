@@ -7,6 +7,7 @@ import {
   flagPracticeAttempt,
   markLessonCompleted,
   markLessonViewed,
+  normalizePracticeAnswer,
   recordPracticeAttempt,
   retryPracticeFeedback,
   summarizePracticeProgress,
@@ -42,6 +43,16 @@ test('books transfer question identifies inverted numerator/denominator', () => 
   assert.equal(result.correct, false)
   assert.ok(result.misconception)
   assert.match(result.misconception, /放反|5 ÷ 20/)
+})
+
+test('normalizePracticeAnswer keeps bare numbers distinct from percentages', () => {
+  assert.equal(normalizePracticeAnswer('4'), '4')
+  assert.equal(normalizePracticeAnswer('4%'), '4%')
+  assert.notEqual(normalizePracticeAnswer('4'), normalizePracticeAnswer('4%'))
+  assert.equal(normalizePracticeAnswer(' 25 '), '25')
+  assert.equal(normalizePracticeAnswer('25 %'), '25%')
+  assert.equal(normalizePracticeAnswer('25.0%'), '25%')
+  assert.equal(normalizePracticeAnswer('25.0'), '25')
 })
 
 test('records first and revised attempts with question, lesson, contentVersion and attemptNumber', () => {

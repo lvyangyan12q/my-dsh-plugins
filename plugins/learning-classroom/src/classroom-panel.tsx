@@ -11,7 +11,7 @@ import type { ExperimentSnapshot } from './experiment-panel.tsx'
 import { normalizeLayout, type ClassroomLayout } from './layout.ts'
 import { createNativeOpenSeam, type NativeOpenSeam } from './native-open.ts'
 import { NotesZone, type NoteAppendRequest, type NoteOpenRequest, type NoteStateView } from './notes-zone.tsx'
-import { LectureZone, type LectureOpenRequest } from './lecture-zone.tsx'
+import { LectureZone, type ActiveLectureInfo, type LectureOpenRequest } from './lecture-zone.tsx'
 import {
   createAskedContext,
   excerptForQuestion,
@@ -151,13 +151,14 @@ function ClassroomGrid(props: {
   onBookmarkContext?: (id: string) => Promise<AskQuestionResult>
   onOpenSupplement?: (id: string) => Promise<AskQuestionResult>
   onExperimentSnapshot: (snapshot: ExperimentSnapshot | null) => void
+  onActiveLecture: (lecture: ActiveLectureInfo | null) => void
   onComposer: (face: ComposerFace | null) => void
 }) {
   const {
     client, view, space, busy, onOpen, openLecture, openNote, sessions, renderSlot, SessionProvider,
     mainView, canvas, onView, onLayoutChange, onAnnotate, appendRequest, onNoteState, onOpenLecture,
     askTeacher, getConversation, questionContexts, onRemoveContext, onDismissContext, onUpdateSnapshot,
-    onReturnToOrigin, onBookmarkContext, onOpenSupplement, onExperimentSnapshot, onComposer,
+    onReturnToOrigin, onBookmarkContext, onOpenSupplement, onExperimentSnapshot, onActiveLecture, onComposer,
   } = props
   return (
     <ClassroomLayoutView
@@ -177,6 +178,7 @@ function ClassroomGrid(props: {
           onAnnotate={onAnnotate}
           askTeacher={askTeacher}
           onExperimentSnapshot={onExperimentSnapshot}
+          onActiveLecture={onActiveLecture}
         />
       )}
       notes={(
@@ -255,6 +257,9 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
   // second native seat render for a cosmetic state change).
   const composerRef = useRef<ComposerFace | null>(null)
   const experimentSnapshotRef = useRef<ExperimentSnapshot | null>(null)
+  const activeLectureRef = useRef<ActiveLectureInfo | null>(null)
+  const activeLessonIdRef = useRef<string | null>(null)
+  const [activeLectureVersion, setActiveLectureVersion] = useState<string | null>(null)
   const askOriginRef = useRef<HTMLElement | null>(null)
   const questionSeq = useRef(0)
   const requestToken = useRef(0)
@@ -370,6 +375,20 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
       if (next.record.activeSupplementId) {
         setActiveSupplementId(next.record.activeSupplementId)
         setMode('supplement')
+      } else if (next.record.main?.lecturePath) {
+        if (next.record.main.panelMode === 'canvas') {
+          setCanvasMounted(true)
+          setMode('canvas')
+        } else {
+          setMode('classroom')
+        }
+        requestToken.current += 1
+        setOpenLecture({
+          path: next.record.main.lecturePath,
+          token: requestToken.current,
+          heading: next.record.main.anchor ?? null,
+          blockId: null,
+        })
       }
     }).catch(() => {
       if (!controller.signal.aborted && alive.current) setCheckpointView(null)
@@ -480,6 +499,7 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
 
   const captureReturnPoint = useCallback((): SupplementReturnPoint => {
     const live = experimentSnapshotRef.current
+    const activeLecture = activeLectureRef.current
     const expValues: Record<string, number> = {}
     if (live?.meta.parameters) {
       for (const param of live.meta.parameters) {
@@ -488,20 +508,46 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
     }
     const draft = composerRef.current?.draft()?.draft ?? ''
     return {
-      lecturePath: live?.path ?? space?.lecturePath ?? space?.readingPosition.path ?? null,
-      lectureVersion: live?.version ?? null,
-      lessonId: null,
+      lecturePath: live?.path ?? activeLecture?.path ?? space?.lecturePath ?? space?.readingPosition.path ?? null,
+      lectureVersion: live?.version ?? activeLecture?.version ?? null,
+      lessonId: activeLessonIdRef.current ?? activeLecture?.path ?? null,
       questionId: null,
       experimentValues: expValues,
       experimentScope: live?.scope ?? null,
       prediction: null,
       options: {},
       inputDraft: draft,
-      anchor: live?.title ?? null,
+      anchor: live?.title ?? activeLecture?.title ?? null,
       scrollTop: space?.readingPosition.scrollTop ?? 0,
       panelMode: mode === 'canvas' ? 'canvas' : 'classroom',
     }
   }, [space, mode])
+
+  const handlePauseCheckpoint = useCallback(async (lessonId: string): Promise<void> => {
+    if (!space || !api.saveMainCheckpoint) return
+    const rp = captureReturnPoint()
+    try {
+      const next = await api.saveMainCheckpoint(space.id, {
+        lecturePath: rp.lecturePath,
+        lectureVersion: rp.lectureVersion,
+        lessonId,
+        questionId: rp.questionId,
+        stage: experimentSnapshotRef.current ? 'experiment' : 'paused',
+        experimentValues: rp.experimentValues,
+        experimentScope: rp.experimentScope,
+        prediction: rp.prediction,
+        options: rp.options,
+        inputDraft: rp.inputDraft,
+        sourceExcerpt: null,
+        anchor: rp.anchor,
+        scrollTop: rp.scrollTop,
+        panelMode: rp.panelMode,
+      })
+      if (alive.current) setCheckpointView(next)
+    } catch {
+      // Best-effort checkpoint sync; plan.paused is already persisted.
+    }
+  }, [space, api, captureReturnPoint])
 
   const bookmarkContext = useCallback(async (id: string): Promise<AskQuestionResult> => {
     if (!space || !api.bookmarkSupplement) {
@@ -631,6 +677,15 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
 
   const handleExperimentSnapshot = useCallback((snapshot: ExperimentSnapshot | null): void => {
     experimentSnapshotRef.current = snapshot
+  }, [])
+
+  const handleActiveLecture = useCallback((lecture: ActiveLectureInfo | null): void => {
+    activeLectureRef.current = lecture
+    setActiveLectureVersion(lecture?.version ?? null)
+  }, [])
+
+  const handleActiveLesson = useCallback((lessonId: string | null): void => {
+    activeLessonIdRef.current = lessonId
   }, [])
 
   /**
@@ -851,6 +906,8 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
               <>
                 {api.readPlan && <CoursePlanPanel key={space.id} space={space} client={api} sessions={sessions}
                   designSpace={designSpace} onView={setView} onLecture={openLectureFromNote}
+                  onPauseCheckpoint={handlePauseCheckpoint}
+                  onActiveLesson={handleActiveLesson}
                   onPreview={path => {
                     requestToken.current += 1
                     setOpenLecture({ path, token: requestToken.current, preview: true })
@@ -894,7 +951,7 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
                       renderSlot={renderSlot}
                       SessionProvider={SessionProvider}
                       getConversation={getConversation}
-                      currentLectureVersion={experimentSnapshotRef.current?.version ?? null}
+                      currentLectureVersion={experimentSnapshotRef.current?.version ?? activeLectureVersion ?? null}
                       activeSupplementId={activeSupplementId}
                       onReturnMain={handleReturnFromSupplement}
                       onSupplementsChange={list => setSupplementCount(list.length)}
@@ -946,6 +1003,7 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
                     onBookmarkContext={api.bookmarkSupplement ? bookmarkContext : undefined}
                     onOpenSupplement={api.bookmarkSupplement ? openSupplementFromContext : undefined}
                     onExperimentSnapshot={handleExperimentSnapshot}
+                    onActiveLecture={handleActiveLecture}
                     onComposer={publishComposer}
                   />
                   </div>

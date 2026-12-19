@@ -100,7 +100,7 @@ export const booksTransferQuestion: PracticeQuestion = {
   misconceptions: {
     '6.25%': '误把全部 80 本书当作抽取范围（5 ÷ 80 = 6.25%）。题目限定只从 20 本小说中抽取，分母应为 20。',
     '5/80': '误把全部 80 本书当作抽取范围（5 ÷ 80 = 6.25%）。题目限定只从 20 本小说中抽取，分母应为 20。',
-    '4%': '分子和分母放反了（20 ÷ 5 = 4）。应是用获奖小说数除以小说总数：5 ÷ 20 = 25%。',
+    '4': '分子和分母放反了（20 ÷ 5 = 4）。应是用获奖小说数除以小说总数：5 ÷ 20 = 25%。',
     '20%': '误把小说总数 20 直接当作百分比。概率应是获奖小说 5 除以小说总数 20，等于 25%。',
     '5%': '误把获奖本数 5 直接当作百分比。需要计算 5 ÷ 20 = 25%。',
   },
@@ -135,17 +135,20 @@ export function parsePracticeRecord(raw: unknown, spaceId: string): PracticeReco
   return result.data
 }
 
-/** Normalize answers such as " 25 ", "25 %", "25.0%" to a canonical string. */
+/**
+ * Normalize whitespace and canonical numeric formatting while keeping bare
+ * numbers ("4", "25") distinct from percentages ("4%", "25%").
+ */
 export function normalizePracticeAnswer(raw: string): string {
   const trimmed = raw.trim().replace(/\s+/g, '')
   if (trimmed === '') return ''
   // Fraction like "5/20" or "5/80" is preserved if exact match exists in misconceptions
-  const percentMatch = /^(-?\d+(?:\.\d+)?)%?$/.exec(trimmed)
-  if (percentMatch !== null) {
-    const value = Number(percentMatch[1])
+  const numericMatch = /^(-?\d+(?:\.\d+)?)(%)?$/.exec(trimmed)
+  if (numericMatch !== null) {
+    const value = Number(numericMatch[1])
     if (Number.isFinite(value)) {
       const canonical = Number.isInteger(value) ? String(value) : String(Number(value.toFixed(4)))
-      return `${canonical}%`
+      return numericMatch[2] === '%' ? `${canonical}%` : canonical
     }
   }
   return trimmed
@@ -161,7 +164,11 @@ export function evaluatePracticeAnswer(question: PracticeQuestion, rawAnswer: st
     return { normalizedAnswer: '', correct: false, feedback: misconception, misconception }
   }
 
-  if (normalized === expected || trimmed === question.correctAnswer.trim()) {
+  const matchesBarePercent = expected.endsWith('%')
+    && /^(-?\d+(?:\.\d+)?)$/.test(normalized)
+    && `${normalized}%` === expected
+
+  if (normalized === expected || matchesBarePercent || trimmed === question.correctAnswer.trim()) {
     return {
       normalizedAnswer: expected,
       correct: true,

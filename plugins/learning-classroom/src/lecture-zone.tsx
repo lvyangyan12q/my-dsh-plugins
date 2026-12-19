@@ -20,6 +20,13 @@ import { markdownMathStyles, MarkdownBlocks, selectionTextWithMath, type MathRen
 import { excerptForQuestion, type AskTeacher } from './question-context.ts'
 import { PracticePanel } from './practice-panel.tsx'
 
+export interface ActiveLectureInfo {
+  path: string
+  version: string | null
+  kind: LectureReadView['kind']
+  title: string
+}
+
 export interface LectureZoneProps {
   client: ClassroomClient
   space: ClassroomSpaceView
@@ -35,6 +42,8 @@ export interface LectureZoneProps {
   askTeacher?: AskTeacher
   /** Reports the latest live experiment snapshot so "更新快照" can read it explicitly. */
   onExperimentSnapshot?: (snapshot: ExperimentSnapshot | null) => void
+  /** Reports the currently loaded lecture metadata (path, version, kind, title). */
+  onActiveLecture?: (lecture: ActiveLectureInfo | null) => void
   /** Inject a math renderer (tests or an alternate host); production uses KaTeX. */
   mathRenderer?: MathRenderer
   /** Debounce before a scroll offset is written as navigation state; tests shorten it. */
@@ -437,6 +446,7 @@ export function LectureZone(props: LectureZoneProps) {
   const linkTriggerRef = useRef<HTMLButtonElement | null>(null)
   const paneRef = useRef<HTMLElement | null>(null)
   const pendingScroll = useRef<number | null>(null)
+  const isPreviewingRef = useRef(false)
   // Positions saved by this reader, keyed by space: a late response for the
   // previous theme can update only that theme's entry. The latest saved value is
   // newer than the space prop until the whole view is re-read, so it also drives
@@ -534,6 +544,7 @@ export function LectureZone(props: LectureZoneProps) {
     setLinkError('')
     setLinking(null)
     setReturnTo(null)
+    isPreviewingRef.current = false
     pendingScroll.current = null
     if (positionTimer.current !== null) {
       clearTimeout(positionTimer.current)
@@ -608,6 +619,11 @@ export function LectureZone(props: LectureZoneProps) {
     const row = list?.lectures.find(lecture => lecture.path === path)
     const targetKind = row?.kind ?? (path.toLowerCase().endsWith('.html') ? 'experiment' : 'markdown')
     const currentDoc = reader.status === 'ready' && reader.doc.kind === 'markdown' ? reader.doc : null
+    if (options.preview === true) {
+      isPreviewingRef.current = true
+    } else if (targetKind !== 'experiment' && options.keepScroll !== true) {
+      isPreviewingRef.current = false
+    }
     if ((targetKind === 'experiment' || options.fromLink === true || options.preview === true) && currentDoc !== null && path !== currentDoc.path) {
       // Capture the reading position before a preview or experiment replaces the
       // body; keep the earliest anchor when chaining previews.
@@ -648,6 +664,7 @@ export function LectureZone(props: LectureZoneProps) {
     const target = returnTo
     if (target === null) return
     pendingScroll.current = target.scrollTop
+    isPreviewingRef.current = false
     setReturnTo(null)
     void select(target.path, undefined, { keepScroll: true })
   }
@@ -664,6 +681,20 @@ export function LectureZone(props: LectureZoneProps) {
     void select(resolved, undefined, { fromLink: true })
     return true
   }
+
+  // Report the active lecture metadata (path, version, kind, title) to the parent panel.
+  useEffect(() => {
+    if (reader.status === 'ready') {
+      props.onActiveLecture?.({
+        path: reader.doc.path,
+        version: reader.doc.version,
+        kind: reader.doc.kind,
+        title: reader.doc.title,
+      })
+    } else if (reader.status === 'idle' || reader.status === 'failed') {
+      props.onActiveLecture?.(null)
+    }
+  }, [reader, props.onActiveLecture])
 
   // Restore the captured scroll only after the returned lecture is on screen.
   useEffect(() => {
@@ -728,7 +759,7 @@ export function LectureZone(props: LectureZoneProps) {
   const onPaneScroll = (event: ReactUIEvent<HTMLElement>): void => {
     if (reader.status !== 'ready') return
     // Previewing another section or experiment must not advance the main reading position.
-    if (returnTo !== null) return
+    if (returnTo !== null || isPreviewingRef.current) return
     savePositionSoon(reader.doc.path, Math.round(event.currentTarget.scrollTop))
   }
 
@@ -1134,6 +1165,22 @@ export function LectureZone(props: LectureZoneProps) {
                 spaceId={space.id}
                 lessonId={reader.doc.path}
                 contentVersion={reader.doc.version}
+                onReviewAttempt={attempt => {
+                  const targetPath = attempt.lessonId && attempt.lessonId !== 'default'
+                    ? attempt.lessonId
+                    : reader.doc.path
+                  if (client.saveBrowsePosition) {
+                    void client.saveBrowsePosition(space.id, {
+                      kind: 'review',
+                      lecturePath: targetPath,
+                      lectureVersion: attempt.contentVersion,
+                      lessonId: attempt.lessonId,
+                      anchor: null,
+                      scrollTop: Math.round(paneRef.current?.scrollTop ?? 0),
+                    }).catch(() => undefined)
+                  }
+                  void select(targetPath, undefined, { preview: true })
+                }}
               />
             )}
           </>

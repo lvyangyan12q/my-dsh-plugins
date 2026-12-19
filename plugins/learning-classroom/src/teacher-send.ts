@@ -48,6 +48,48 @@ function isApprovalRejection(message: string): boolean {
   return /拒绝审批|已拒绝|approval.?denied|permission.?denied|rejected/i.test(message)
 }
 
+async function acquireTeacherSession(
+  sessions: SessionsLike,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<
+  | {
+    ok: true
+    ref: ReturnType<SessionsLike['retain']>
+    session: NativeBinding['session']
+    snapshot: ReturnType<NativeBinding['session']['getSnapshot']>
+  }
+  | {
+    ok: false
+    status: 'unavailable' | 'error'
+    message: string
+    aborted?: boolean
+  }
+> {
+  let ref: ReturnType<SessionsLike['retain']> | undefined
+  try {
+    ref = sessions.retain(sessionId, { source: teacherSessionSource })
+    await ref.ready
+    if (signal?.aborted) {
+      ref.release()
+      return { ok: false, status: 'unavailable', message: '已取消核对老师会话。', aborted: true }
+    }
+    const binding = ref.binding as NativeBinding | undefined
+    if (ref.sessionId !== sessionId || binding?.sessionId !== sessionId || binding.session.sessionId !== sessionId) {
+      ref.release()
+      return { ok: false, status: 'error', message: '老师会话身份已改变，请重新绑定。' }
+    }
+    return { ok: true, ref, session: binding.session, snapshot: binding.session.getSnapshot() }
+  } catch (cause) {
+    ref?.release()
+    return {
+      ok: false,
+      status: 'error',
+      message: cause instanceof Error ? cause.message : '无法读取老师会话状态。',
+    }
+  }
+}
+
 /**
  * Read-only health check for a space's native teacher session. Never creates a
  * session and never sends a prompt.
@@ -64,18 +106,12 @@ export async function inspectTeacherSession(options: {
   if (!sessions) {
     return { status: 'unavailable', message: '当前环境不可访问老师会话服务。' }
   }
-  let ref
+  const acquired = await acquireTeacherSession(sessions, sessionId, signal)
+  if (!acquired.ok) {
+    return { status: acquired.status, message: acquired.message }
+  }
   try {
-    ref = sessions.retain(sessionId, { source: teacherSessionSource })
-    await ref.ready
-    if (signal?.aborted) {
-      return { status: 'unavailable', message: '已取消核对老师会话。' }
-    }
-    const binding = ref.binding as NativeBinding | undefined
-    if (ref.sessionId !== sessionId || binding?.sessionId !== sessionId || binding.session.sessionId !== sessionId) {
-      return { status: 'error', message: '老师会话身份已改变，请重新绑定。' }
-    }
-    const snapshot = binding.session.getSnapshot()
+    const { snapshot } = acquired
     if (snapshot.removed) {
       return { status: 'removed', message: snapshot.openError?.message || '老师会话已被移除或不可用。' }
     }
@@ -86,13 +122,8 @@ export async function inspectTeacherSession(options: {
       return { status: 'busy', message: '原生老师任务仍在运行，请等待完成或停止后再操作。' }
     }
     return { status: 'open', message: '老师会话已连接，当前空闲。' }
-  } catch (cause) {
-    return {
-      status: 'error',
-      message: cause instanceof Error ? cause.message : '无法读取老师会话状态。',
-    }
   } finally {
-    ref?.release()
+    acquired.ref.release()
   }
 }
 
@@ -130,24 +161,22 @@ export async function sendTeacherPrompt(options: {
       )
     }
   }
-  const ref = sessions.retain(sessionId, { source: teacherSessionSource })
+  const acquired = await acquireTeacherSession(sessions, sessionId, signal)
+  if (!acquired.ok) {
+    if (acquired.aborted) signal.throwIfAborted()
+    throw new TeacherSendError('session-unavailable', acquired.message)
+  }
   try {
-    await ref.ready
-    signal.throwIfAborted()
-    const binding = ref.binding as NativeBinding | undefined
-    if (ref.sessionId !== sessionId || binding?.sessionId !== sessionId || binding.session.sessionId !== sessionId) {
-      throw new TeacherSendError('session-unavailable', '老师会话身份已改变')
-    }
-    const snapshot = binding.session.getSnapshot()
+    const { session, snapshot } = acquired
     if (snapshot.openState !== 'open' || snapshot.removed) {
       throw new TeacherSendError('session-unavailable', snapshot.openError?.message || '无法打开老师会话')
     }
-    const result = await binding.session.prompt([{ type: 'text', text }], 'queue', signal)
+    const result = await session.prompt([{ type: 'text', text }], 'queue', signal)
     if (!result.ok) {
       const code: TeacherSendErrorCode = isApprovalRejection(result.error.message) ? 'approval-denied' : 'prompt-failed'
       throw new TeacherSendError(code, result.error.message)
     }
   } finally {
-    ref.release()
+    acquired.ref.release()
   }
 }

@@ -318,3 +318,50 @@ test('rejects unbound, ambiguous, and cross-classroom tool writes', async () => 
     await ctx.cleanup()
   }
 })
+
+test('hasBoundSession finds a persisted supplement session on cold start before loadSupplements runs', async () => {
+  const ctx = await setup()
+  let restarted = null
+  try {
+    const bookmarked = await post(ctx.host, {
+      action: 'supplement-bookmark',
+      spaceId: ctx.spaceId,
+      title: '冷启动会话检查',
+      question: '重启后 hasBoundSession 应立即识别已绑定的课外课堂会话',
+      source: {
+        kind: 'lecture',
+        title: '条件概率',
+        path: ctx.mainLectureRel,
+        version: ctx.mainLectureVersion,
+        unsaved: false,
+        excerpt: '100 人中 40 人坐地铁。',
+        truncated: false,
+      },
+      returnPoint: null,
+    })
+    assert.equal(bookmarked.status, 200)
+    const bound = await post(ctx.host, {
+      action: 'supplement-session-bind',
+      spaceId: ctx.spaceId,
+      supplementId: bookmarked.body.id,
+      sessionId: 'supp-cold-start-1',
+    })
+    assert.equal(bound.status, 200)
+    assert.equal(ctx.host.hasBoundSession('supp-cold-start-1'), true)
+
+    // Restart with a fresh host instance sharing the same store & vault on disk.
+    await ctx.host.close()
+    restarted = installClassroom({
+      store: ctx.store,
+      homeDir: ctx.dir,
+      linkFile: (src, dest) => copyFile(src, dest, constants.COPYFILE_EXCL),
+    })
+
+    // Cold start: no supplement-list or loadSupplements call has run yet.
+    assert.equal(restarted.hasBoundSession('supp-cold-start-1'), true)
+    assert.equal(restarted.hasBoundSession('supp-never-bound'), false)
+  } finally {
+    if (restarted) await restarted.close()
+    await ctx.cleanup()
+  }
+})

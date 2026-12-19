@@ -27,9 +27,21 @@ interface PlanProps {
   onLecture: (path: string) => void
   onPreview?: (path: string) => void
   onView: (view: ClassroomView) => void
+  onPauseCheckpoint?: (lessonId: string) => void | Promise<void>
+  onActiveLesson?: (lessonId: string | null) => void
 }
 
-export function CoursePlanPanel({ client, sessions, space, designSpace, onView, onLecture, onPreview }: PlanProps) {
+export function CoursePlanPanel({
+  client,
+  sessions,
+  space,
+  designSpace,
+  onView,
+  onLecture,
+  onPreview,
+  onPauseCheckpoint,
+  onActiveLesson,
+}: PlanProps) {
   const [plan, setPlan] = useState<CoursePlan | null>(null)
   const planRef = useRef<CoursePlan | null>(null)
   const [practice, setPractice] = useState<PracticeRecord | null>(null)
@@ -309,6 +321,7 @@ export function CoursePlanPanel({ client, sessions, space, designSpace, onView, 
         todos,
       })
       applyPlan(saved)
+      await onPauseCheckpoint?.(activeLesson.id)
     } catch (cause) {
       showFailure(cause, '保存暂停状态失败')
     }
@@ -445,6 +458,9 @@ export function CoursePlanPanel({ client, sessions, space, designSpace, onView, 
   const active = plan?.status === 'draft'
     ? plan.lessons.find(row => row.id === plan.activeLessonId) ?? plan.lessons[0]
     : null
+  useEffect(() => {
+    onActiveLesson?.(active?.id ?? null)
+  }, [active?.id, onActiveLesson])
   const completedSet = new Set(plan?.status === 'draft' ? plan.completedLessonIds ?? [] : [])
   const skippedSet = new Set(plan?.status === 'draft' ? plan.skippedLessonIds ?? [] : [])
   const isLastCandidate = plan?.status === 'draft' && active

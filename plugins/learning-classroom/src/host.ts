@@ -34,6 +34,7 @@ import {
   type SupplementRecord,
 } from './supplement.ts'
 import { createHash, randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { link, lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
@@ -1330,11 +1331,15 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
     const { found } = await readLectureFolder(root, space)
     const availableFiles: CheckpointFileEntry[] = []
     for (const row of found) {
-      const target = join(root, space.directory, row.relative)
-      const body = await readFile(target, 'utf8').catch(() => null)
+      let version: string | null = null
+      if (row.kind === 'markdown' && row.relative === mainPath) {
+        const target = join(root, space.directory, row.relative)
+        const body = await readFile(target, 'utf8').catch(() => null)
+        version = body === null ? null : contentVersion(body)
+      }
       availableFiles.push({
         path: row.relative,
-        version: body === null || row.kind !== 'markdown' ? null : contentVersion(body),
+        version,
       })
     }
     for (const rel of space.linkedLectures ?? []) {
@@ -1343,10 +1348,14 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
         const target = await resolveSpaceFile(root, space, rel)
         const info = await stat(target)
         if (!info.isFile()) continue
-        const body = await readFile(target, 'utf8').catch(() => null)
+        let version: string | null = null
+        if (rel === mainPath && lectureFileKind(rel.split('/').pop() ?? '') === 'markdown') {
+          const body = await readFile(target, 'utf8').catch(() => null)
+          version = body === null ? null : contentVersion(body)
+        }
         availableFiles.push({
           path: rel,
-          version: body === null || lectureFileKind(rel.split('/').pop() ?? '') !== 'markdown' ? null : contentVersion(body),
+          version,
         })
       } catch {
         // Skip missing linked files.
@@ -1364,6 +1373,28 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
   }
 
   const boundSupplementSessions = new Set<string>()
+  const hydratedSupplementSpaces = new Set<string>()
+  const hydrateSupplementSessionsSync = (state: ClassroomState): void => {
+    const root = state.vaultPath
+    if (!root) return
+    for (const space of state.spaces) {
+      const key = `${root}\0${space.id}\0${space.directory}`
+      if (hydratedSupplementSpaces.has(key)) continue
+      hydratedSupplementSpaces.add(key)
+      try {
+        const target = join(root, space.directory, supplementFileName)
+        if (!pathInside(root, target)) continue
+        const raw = readFileSync(target, 'utf8')
+        if (Buffer.byteLength(raw, 'utf8') > maxSupplementBytes) continue
+        const record = parseSupplementRecord(raw, space.id)
+        for (const item of record.items) {
+          if (item.sessionId !== null) boundSupplementSessions.add(item.sessionId)
+        }
+      } catch {
+        // Missing or unreadable supplement record means no bindings for this space yet.
+      }
+    }
+  }
   const supplementCodes = { ...topicFileCodes, label: '课外课堂', conflict: 'supplement-conflict' }
   const loadSupplements = async (root: string, space: ClassroomSpace): Promise<{ record: SupplementRecord; hash: string | null }> => {
     await spaceFolderOf(root, space)
@@ -1638,7 +1669,11 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
   const hasBoundSession = (sessionId: string): boolean => {
     if (typeof sessionId !== 'string' || sessionId.trim() === '') return false
     try {
-      return store.read().spaces.some(space => space.sessionId === sessionId) || boundSupplementSessions.has(sessionId)
+      const state = store.read()
+      if (state.spaces.some(space => space.sessionId === sessionId)) return true
+      if (boundSupplementSessions.has(sessionId)) return true
+      hydrateSupplementSessionsSync(state)
+      return boundSupplementSessions.has(sessionId)
     } catch {
       return false
     }
