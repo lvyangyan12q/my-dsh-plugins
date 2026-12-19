@@ -1,4 +1,5 @@
 import type { CoursePlan, Draft, Revision } from './course-plan.ts'
+import type { PracticeRecord } from './practice.ts'
 import type {
   CanvasReadView,
   ClassroomCommand,
@@ -18,6 +19,10 @@ import type {
   NoteSaveView,
   NoteSelectCommand,
   PositionSaveCommand,
+  PracticeAttemptResultView,
+  PracticeFeedbackRetryCommand,
+  PracticeFlagCommand,
+  PracticeSubmitCommand,
   SummarySaveCommand,
   SummaryView,
   TopicSaveCommand,
@@ -83,6 +88,13 @@ export interface ClassroomClient {
   saveLayout(input: LayoutSaveCommand, signal?: AbortSignal): Promise<ClassroomView>
   /** Resolve an Obsidian-style wikilink; optional so an older client hides the affordance. */
   resolveLink?(input: LinkResolveCommand, signal?: AbortSignal): Promise<LinkResolveView>
+  /** Practice attempts and comprehension feedback; optional for older injected clients. */
+  readPractice?(spaceId: string, signal?: AbortSignal): Promise<PracticeRecord>
+  submitPractice?(input: PracticeSubmitCommand, signal?: AbortSignal): Promise<PracticeAttemptResultView>
+  retryPracticeFeedback?(input: PracticeFeedbackRetryCommand, signal?: AbortSignal): Promise<PracticeAttemptResultView>
+  flagPracticeAttempt?(input: PracticeFlagCommand, signal?: AbortSignal): Promise<PracticeAttemptResultView>
+  markPracticeViewed?(spaceId: string, lessonId: string, signal?: AbortSignal): Promise<PracticeRecord>
+  markPracticeCompleted?(spaceId: string, lessonId: string, signal?: AbortSignal): Promise<PracticeRecord>
 }
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
@@ -135,5 +147,11 @@ export function createClassroomClient(fetchImpl: FetchLike = (input, init) => fe
     readCanvas: (spaceId, signal) => post<CanvasReadView>({ action: 'canvas-read', spaceId }, signal),
     saveLayout: (input, signal) => post<ClassroomView>(input, signal),
     resolveLink: (input, signal) => post<LinkResolveView>(input, signal),
+    readPractice: (spaceId, signal) => post<PracticeRecord>({ action: 'practice-read', spaceId }, signal),
+    submitPractice: (input, signal) => post<PracticeAttemptResultView>(input, signal),
+    retryPracticeFeedback: (input, signal) => post<PracticeAttemptResultView>(input, signal),
+    flagPracticeAttempt: (input, signal) => post<PracticeAttemptResultView>(input, signal),
+    markPracticeViewed: (spaceId, lessonId, signal) => post<PracticeRecord>({ action: 'practice-view', spaceId, lessonId }, signal),
+    markPracticeCompleted: (spaceId, lessonId, signal) => post<PracticeRecord>({ action: 'practice-complete', spaceId, lessonId }, signal),
   }
 }

@@ -18,6 +18,7 @@ import { scrollToFragment, type LinkFragment } from './fragments.ts'
 import { parseMarkdown } from './markdown.ts'
 import { markdownMathStyles, MarkdownBlocks, selectionTextWithMath, type MathRenderer } from './markdown-view.tsx'
 import { excerptForQuestion, type AskTeacher } from './question-context.ts'
+import { PracticePanel } from './practice-panel.tsx'
 
 export interface LectureZoneProps {
   client: ClassroomClient
@@ -1060,17 +1061,27 @@ export function LectureZone(props: LectureZoneProps) {
         {listState.status === 'ready' && reader.status === 'loading' && <p role="status">正在打开讲义…</p>}
 
         {listState.status === 'ready' && reader.status === 'ready' && (
-          <LectureReader
-            doc={reader.doc}
-            space={space}
-            askTeacher={props.askTeacher}
-            onOpenHref={openHref}
-            mathRenderer={props.mathRenderer}
-            returnTarget={returnTo !== null && reader.doc.path !== returnTo.path ? returnTo : null}
-            onReturn={returnToLecture}
-            onAnnotate={props.onAnnotate}
-            fragment={reader.fragment ?? null}
-          />
+          <>
+            <LectureReader
+              doc={reader.doc}
+              space={space}
+              askTeacher={props.askTeacher}
+              onOpenHref={openHref}
+              mathRenderer={props.mathRenderer}
+              returnTarget={returnTo !== null && reader.doc.path !== returnTo.path ? returnTo : null}
+              onReturn={returnToLecture}
+              onAnnotate={props.onAnnotate}
+              fragment={reader.fragment ?? null}
+            />
+            {reader.doc.kind === 'markdown' && client.readPractice && (
+              <PracticePanel
+                client={client}
+                spaceId={space.id}
+                lessonId={reader.doc.path}
+                contentVersion={reader.doc.version}
+              />
+            )}
+          </>
         )}
 
         {listState.status === 'ready' && reader.status === 'failed' && (
