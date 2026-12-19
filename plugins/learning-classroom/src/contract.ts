@@ -194,6 +194,7 @@ export type ClassroomCommand =
   | { action: 'lecture-link'; spaceId: string; path: string }
   | { action: 'lecture-unlink'; spaceId: string; path: string }
   | { action: 'lesson-start'; spaceId: string; lessonId: string; requestId: string; version: number; previous: string | null }
+  | { action: 'lesson-stop'; spaceId: string; lessonId: string; requestId: string; version: number; lessonRequestId: string }
   | { action: 'lesson-complete'; spaceId: string; lessonId: string; requestId: string; version: number; previous: string | null }
   | { action: 'lesson-skip'; spaceId: string; lessonId: string; requestId: string; version: number; previous: string | null }
   | { action: 'lesson-pause'; spaceId: string; lessonId: string; requestId: string; version: number; stage: string; feedback?: string; todos?: string[] }
