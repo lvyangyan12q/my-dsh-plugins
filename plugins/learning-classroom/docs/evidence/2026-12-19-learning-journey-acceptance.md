@@ -3,7 +3,7 @@
 - **日期**：2026-12-19
 - **集成分支**：`codex/learning-journey`（代码提交至 `0c2f252`）
 - **插件**：`@deepseek-ai/dsh-learning-classroom` (`0.1.0`)
-- **兼容性**：`engines.dsh`: `^0.2.1-rc.3 || ^0.2.2-rc.1 || 0.3.0-alpha.1`
+- **兼容性**：`engines.dsh`: `^0.2.1-rc.3 || ^0.2.2-rc.1 || ^0.3.0-alpha.1`（已通过 `DSH_SOURCE=D:\programming\workspace\deepseek-harness` 实测 `0.3.0-rc.4` / `9e7a095561`）
 
 ## 已合入切片（01–13 + 兼容 + 审查修复）
 
@@ -29,12 +29,9 @@
 
 - `npm run check` (`tsc --noEmit`)：通过（exit 0）
 - `npm run build` (`node build.mjs`)：通过（exit 0）
-- `npm test`（Windows 沙盒内）：**485 pass / 7 fail / 8 skipped**（共 500 项）
-  - 全部 7 项失败均为沙盒环境 `EPERM`（`fs.symlink` / `fs.link`）：
-    - `tests/course-plan.test.mjs`：1 项（硬链接原子发布 `generation-publish-unsupported`）
-    - `tests/host-continuity.test.mjs`：1 项（符号链接越界校验）
-    - `tests/teacher-tools.test.mjs`：5 项（硬链接原子发布与符号链接越界校验）
-  - 8 项 skipped 为需要 `DSH_SOURCE` 等外部环境变量的用例。
+- `DSH_SOURCE=D:\programming\workspace\deepseek-harness npm test`（沙盒外实测 `0.3.0-rc.4`）：**500 pass / 0 fail / 0 skipped**（共 500 项，11.34s）
+  - 含 `tests/host-compatibility.test.mjs`（2/2 PASS）与 `tests/teacher-tool-schema.test.mjs`（2/2 PASS）
+  - 含硬链接原子发布与符号链接越界校验等全部 7 项此前受沙盒 `EPERM` 影响的用例（7/7 PASS）
 
 ## 仍需真实 DSH 宿主完成的验收项（未通过 / 待验）
 
@@ -45,5 +42,4 @@
 3. **真实原生会话交互与权限**：随堂答疑与两个并行课外课堂中的停止、工具提问、审批拒绝与通用工具权限。
 4. **真实断网重连与冷启动重启**：核对 `inspectTeacherSession` 对应的真实宿主在途任务快照字段、外部改名与冷启动恢复（零模型请求）。
 5. **真实浏览器 720px / 宽屏与键盘可达性**：横向溢出测量、焦点返回、KaTeX 渲染、`prefers-reduced-motion` 及拖动实验零网络请求（DevTools 核对）。
-6. **硬链接 / 符号链接宿主机测试**：在允许 symlink/hardlink 的环境中补跑上述 7 项 `EPERM` 用例。
-7. **后续优化项（非阻塞）**：在 `lecture-zone.tsx` 的 `<ExperimentPanel>` 调用点从声明式 spec 传入 `scopes` / `constraints` / `predictionOptions`，以及逐步以课程驱动题目替代 `PracticePanel` 的默认示例题。
+6. **后续优化项（非阻塞）**：在 `lecture-zone.tsx` 的 `<ExperimentPanel>` 调用点从声明式 spec 传入 `scopes` / `constraints` / `predictionOptions`，以及逐步以课程驱动题目替代 `PracticePanel` 的默认示例题。
