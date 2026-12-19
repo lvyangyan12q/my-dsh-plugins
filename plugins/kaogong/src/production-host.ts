@@ -166,7 +166,19 @@ export async function mountKaogong(ctx:Context,config:Config){
   const templates=businessRegistry(config,{} as KaogongInstanceState,mineru)
   for(const [key,route] of templates.routes)disposers.push(ctx.webServer.register({...route,handler:(req,res)=>runtime.http(key,req,res)}))
   for(const path of legacyAssetPaths)disposers.push(ctx.webServer.register({kind:'exact',path,handler:(req,res)=>runtime.http('exact:'+path,req,res)}))
-  for(const [name,tool] of templates.tools)disposers.push(ctx.tools.register({...tool,execute:(args,execution)=>runtime.tool(name,args,execution)}, {when:context=>runtime.active(name,context)}))
+  const toolEntries=[...templates.tools.entries()].map(([name,tool])=>({name,definition:{...tool,execute:(args:unknown,execution:unknown)=>runtime.tool(name,args,execution)}}))
+  const toolsService=ctx.tools as unknown as {
+   include?(registry:{get(name:string,scope?:{id?:string}):unknown;getAll(scope?:{id?:string}):unknown[]}):()=>void
+   register(definition:unknown,options?:{when(context:{agent:{session:{id:string}}}):Promise<boolean>}):()=>void
+  }
+  // DSH 0.3 uses the calling Agent as the synchronous lookup scope and removed register's old when option.
+  // Execution still re-runs the full async resolveSession/assertNative check inside runtime.tool().
+  if(toolsService.include){
+   const visible=(scope?:{id?:string})=>scope?.id?toolEntries.filter(entry=>runtime.activeSync(entry.name,scope.id!)):[]
+   disposers.push(toolsService.include({get:(name,scope)=>visible(scope).find(entry=>entry.name===name)?.definition,getAll:scope=>visible(scope).map(entry=>entry.definition)}))
+  }else{
+   for(const entry of toolEntries)disposers.push(toolsService.register(entry.definition,{when:context=>runtime.active(entry.name,context)}))
+  }
  }catch(error){
   // Stop admission before withdrawing sources and releasing metadata.
   await materialImport?.close();await host?.close()

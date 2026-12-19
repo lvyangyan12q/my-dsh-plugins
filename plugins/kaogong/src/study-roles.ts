@@ -195,6 +195,12 @@ export class StudyRoles {
     if (this.stopped || binding.phase !== 'ready' || !record?.active || record.agent !== agent || record.identity !== identity(binding)) throw Error('考公角色作用域或绑定不可用')
     await this.nativeIdentity(binding, agent); await this.catalog(() => this.validateSkill(agent, binding.creation.cwd))
   }
+  hasLiveSession(sessionId: string): boolean {
+    if (this.stopped || !sessionId) return false
+    const binding = this.rows().find(row => row.sessionId === sessionId)
+    const record = this.live.get(sessionId)
+    return Boolean(binding && binding.phase === 'ready' && record?.active && record.identity === identity(binding))
+  }
   async resolveSession(_appId: string, sessionId: string, _options?: { access: 'read' | 'write' }) {
     const binding = this.rows().find(row => row.sessionId === sessionId), record = this.live.get(sessionId)
     if (!binding || !record) throw Error('Native会话未绑定考公档案或私有角色未挂载')

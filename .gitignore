@@ -11,6 +11,10 @@
 materials/
 
 !plugins/bug-solver/bridge/lib/
+!plugins/kaogong/lib/
+!plugins/learning-classroom/lib/
+!plugins/worktable/01_content/lib/
+plugins/worktable/01_content/lib/*.map
 plugins/bug-solver/bridge/dist/
 plugins/bug-solver/bridge/lib/*.bak-*
 plugins/paper-reader/dist/

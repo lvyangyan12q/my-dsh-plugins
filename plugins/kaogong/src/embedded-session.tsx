@@ -63,7 +63,7 @@ export type TeacherSessionBodyProps=PropsRuntime<'kaogong.teacher.body'>&PropsRe
 
 /** 原生 Conversation Factory 的嵌入式出现：内容、流式、工具、审批、提问、Stop 与输入都归原生所有。 */
 export function TeacherSessionBody({renderFactorySlot}:TeacherSessionBodyProps){
-  return <>{renderFactorySlot('conversation.content',{variant:'embedded',phase:'active',hero:false},{slots:{views:FixedChatConversationView}})}</>
+  return <>{renderFactorySlot('conversation.content',{variant:'embedded',phase:'active',hero:false,onWorkspaceSelected:async()=>{}},{slots:{views:FixedChatConversationView}})}</>
 }
 
 /** 固定原生 chat 视图，其它原生视图不进入课堂（完整对话仍由显式入口打开）。 */
