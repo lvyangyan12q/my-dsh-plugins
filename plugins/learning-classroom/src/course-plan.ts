@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { ClassroomError } from './errors.ts'
+import type { PracticeAttempt, PracticeRecord } from './practice.ts'
 
 const text = z.string().trim().min(1).max(2000)
 const id = z.string().trim().min(1).max(64)
@@ -14,12 +15,24 @@ export type PlanSubmission = z.infer<typeof planSubmission>
 const identity = {
   spaceId: id, requestId: z.uuid(), goal: z.string().min(1), version: z.int().positive(),
 }
+export const pauseStateSchema = z.strictObject({
+  lessonId: id,
+  stage: text,
+  feedback: z.string().max(2000).optional(),
+  todos: z.array(text).max(50).optional(),
+  savedAt: z.string().min(1).max(64),
+})
+export type PauseState = z.infer<typeof pauseStateSchema>
+
 const savedLesson = lesson.extend({ lecturePath: text.nullable() })
 const planSchema = z.discriminatedUnion('status', [
   z.strictObject({ ...identity, status: z.literal('pending') }),
   planSubmission.extend({
     ...identity, status: z.literal('draft'),
     confirmed: z.boolean().optional(), activeLessonId: id.optional(), completedLessonIds: z.array(id).optional(),
+    skippedLessonIds: z.array(id).optional(),
+    paused: pauseStateSchema.optional(),
+    finished: z.boolean().optional(),
     lessonRequestId: z.uuid().optional(),
     archivedLessons: z.array(savedLesson).optional(),
     lessons: z.array(savedLesson).min(1).max(100),
@@ -63,4 +76,50 @@ export function validateDependencies(rows: Draft['lessons'], labels = false) {
     done.add(key)
   }
   for (const key of requirements.keys()) visit(key, [])
+}
+
+export function nextIncompleteLesson(
+  plan: Draft,
+  afterLessonId?: string,
+): Draft['lessons'][number] | null {
+  const completed = new Set(plan.completedLessonIds ?? [])
+  const skipped = new Set(plan.skippedLessonIds ?? [])
+  const isCandidate = (row: Draft['lessons'][number]) => !completed.has(row.id) && !skipped.has(row.id)
+  const startIndex = afterLessonId ? plan.lessons.findIndex(row => row.id === afterLessonId) : -1
+  if (startIndex >= 0) {
+    for (let i = startIndex + 1; i < plan.lessons.length; i++) {
+      if (isCandidate(plan.lessons[i])) return plan.lessons[i]
+    }
+    for (let i = 0; i < startIndex; i++) {
+      if (isCandidate(plan.lessons[i])) return plan.lessons[i]
+    }
+    return null
+  }
+  return plan.lessons.find(isCandidate) ?? null
+}
+
+export interface CompletionSummary {
+  finalTask: string
+  attempts: PracticeAttempt[]
+  reviewItems: PracticeAttempt[]
+  skippedLessons: Draft['lessons']
+  allClean: boolean
+}
+
+export function buildCompletionSummary(
+  plan: Draft,
+  practice: PracticeRecord | null,
+): CompletionSummary {
+  const attempts = practice?.attempts ?? []
+  const reviewItems = attempts.filter(item => !item.correct || item.flaggedForReview || item.stillHasDoubt)
+  const completed = new Set(plan.completedLessonIds ?? [])
+  const skippedSet = new Set(plan.skippedLessonIds ?? [])
+  const skippedLessons = plan.lessons.filter(row => skippedSet.has(row.id) && !completed.has(row.id))
+  return {
+    finalTask: plan.finalTask,
+    attempts,
+    reviewItems,
+    skippedLessons,
+    allClean: reviewItems.length === 0 && skippedLessons.length === 0,
+  }
 }

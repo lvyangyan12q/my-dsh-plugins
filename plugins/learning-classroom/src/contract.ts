@@ -194,6 +194,10 @@ export type ClassroomCommand =
   | { action: 'lecture-link'; spaceId: string; path: string }
   | { action: 'lecture-unlink'; spaceId: string; path: string }
   | { action: 'lesson-start'; spaceId: string; lessonId: string; requestId: string; version: number; previous: string | null }
+  | { action: 'lesson-complete'; spaceId: string; lessonId: string; requestId: string; version: number; previous: string | null }
+  | { action: 'lesson-skip'; spaceId: string; lessonId: string; requestId: string; version: number; previous: string | null }
+  | { action: 'lesson-pause'; spaceId: string; lessonId: string; requestId: string; version: number; stage: string; feedback?: string; todos?: string[] }
+  | { action: 'lesson-resume'; spaceId: string; requestId: string; version: number }
   | { action: 'plan-relink'; spaceId: string; requestId: string; version: number; lessonId: string; path: string }
   | import('./course-plan.ts').Revision
   | { action: 'plan-read'; spaceId: string }
@@ -235,6 +239,14 @@ export type ClassroomCommand =
   | { action: 'practice-view'; spaceId: string; lessonId: string }
   | { action: 'practice-complete'; spaceId: string; lessonId: string }
   | LinkResolveCommand
+
+export interface LessonAdvanceView {
+  plan: import('./course-plan.ts').Draft
+  nextLessonId: string | null
+  completed: boolean
+  finished: boolean
+  alreadyCompleted: boolean
+}
 
 export type PracticeSubmitCommand = Extract<ClassroomCommand, { action: 'practice-submit' }>
 export type PracticeFeedbackRetryCommand = Extract<ClassroomCommand, { action: 'practice-feedback-retry' }>
