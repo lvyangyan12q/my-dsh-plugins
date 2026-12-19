@@ -163,6 +163,10 @@ export interface TeacherSessionZoneProps {
   onUpdateSnapshot?: (id: string) => Promise<AskQuestionResult>
   /** Returns focus to the lecture/note/experiment location that triggered "问老师". */
   onReturnToOrigin?: () => void
+  /** Bookmarks one context question to the supplement list without creating a session. */
+  onBookmarkContext?: (id: string) => Promise<AskQuestionResult>
+  /** Opens an independent supplement classroom for one context question. */
+  onOpenSupplement?: (id: string) => Promise<AskQuestionResult>
 }
 
 /**
@@ -343,6 +347,8 @@ export function TeacherSessionZone(props: TeacherSessionZoneProps) {
           onDismiss={props.onDismissContext ?? (() => {})}
           onUpdateSnapshot={props.onUpdateSnapshot}
           onReturnToOrigin={props.onReturnToOrigin}
+          onBookmarkContext={props.onBookmarkContext}
+          onOpenSupplement={props.onOpenSupplement}
         />
       )}
       {phase === 'unavailable' && (

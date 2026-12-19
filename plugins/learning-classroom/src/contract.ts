@@ -2,6 +2,7 @@ import type { CanvasEnd, CanvasNodeType, CanvasRelation, CanvasSide } from './ca
 import type { ExperimentSpec, ExperimentParameter } from './experiment-spec.ts'
 import type { ClassroomLayout } from './layout.ts'
 import type { PracticeAttempt, PracticeQuestion, PracticeRecord } from './practice.ts'
+import type { SupplementItem, SupplementRecord, SupplementReturnPoint, SupplementSource } from './supplement.ts'
 
 /** Wire contract shared by the Host service and the browser panel. */
 export interface ClassroomSpaceView {
@@ -238,6 +239,35 @@ export type ClassroomCommand =
   }
   | { action: 'practice-view'; spaceId: string; lessonId: string }
   | { action: 'practice-complete'; spaceId: string; lessonId: string }
+  | { action: 'supplement-list'; spaceId: string }
+  | {
+    action: 'supplement-bookmark'
+    spaceId: string
+    id?: string
+    title: string
+    question: string
+    source: SupplementSource
+    returnPoint: SupplementReturnPoint | null
+  }
+  | { action: 'supplement-session-bind'; spaceId: string; supplementId: string; sessionId: string }
+  | { action: 'supplement-resolve'; spaceId: string; supplementId: string }
+  | { action: 'supplement-reopen'; spaceId: string; supplementId: string }
+  | { action: 'supplement-lecture-list'; spaceId: string; supplementId: string }
+  | { action: 'supplement-lecture-read'; spaceId: string; supplementId: string; path: string }
+  | {
+    action: 'supplement-practice-submit'
+    spaceId: string
+    supplementId: string
+    requestId: string
+    lessonId: string
+    contentVersion: string
+    answer: string
+    questionId?: string
+    question?: PracticeQuestion
+    sourceExcerpt?: string | null
+  }
+  | { action: 'supplement-practice-view'; spaceId: string; supplementId: string; lessonId: string }
+  | { action: 'supplement-practice-complete'; spaceId: string; supplementId: string; lessonId: string }
   | LinkResolveCommand
 
 export interface LessonAdvanceView {
@@ -251,6 +281,9 @@ export interface LessonAdvanceView {
 export type PracticeSubmitCommand = Extract<ClassroomCommand, { action: 'practice-submit' }>
 export type PracticeFeedbackRetryCommand = Extract<ClassroomCommand, { action: 'practice-feedback-retry' }>
 export type PracticeFlagCommand = Extract<ClassroomCommand, { action: 'practice-flag' }>
+export type SupplementBookmarkCommand = Extract<ClassroomCommand, { action: 'supplement-bookmark' }>
+export type SupplementPracticeSubmitCommand = Extract<ClassroomCommand, { action: 'supplement-practice-submit' }>
+export type { SupplementItem, SupplementRecord, SupplementReturnPoint, SupplementSource }
 
 export interface PracticeAttemptResultView {
   attempt: PracticeAttempt

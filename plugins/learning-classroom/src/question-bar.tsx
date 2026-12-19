@@ -23,6 +23,10 @@ export interface QuestionContextBarProps {
   onUpdateSnapshot?(id: string): Promise<AskQuestionResult>
   /** Return keyboard focus to where the learner triggered "问老师". */
   onReturnToOrigin?(): void
+  /** Bookmark this context question for later without creating a session or calling a model. */
+  onBookmarkContext?(id: string): Promise<AskQuestionResult>
+  /** Bookmark (if needed) and open an independent supplement classroom for this context. */
+  onOpenSupplement?(id: string): Promise<AskQuestionResult>
 }
 
 const styles = `
@@ -91,6 +95,30 @@ export function QuestionContextBar(props: QuestionContextBarProps) {
     }
   }
 
+  const bookmarkContext = async (context: AskedContext) => {
+    if (busy !== null || props.onBookmarkContext === undefined) return
+    setBusy(context.id)
+    try {
+      const result = await props.onBookmarkContext(context.id)
+      setNotice(result.ok
+        ? { ok: true, text: '已收藏到课外课堂（未发送模型请求）。' }
+        : { ok: false, text: result.reason })
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const openSupplement = async (context: AskedContext) => {
+    if (busy !== null || props.onOpenSupplement === undefined) return
+    setBusy(context.id)
+    try {
+      const result = await props.onOpenSupplement(context.id)
+      if (!result.ok) setNotice({ ok: false, text: result.reason })
+    } finally {
+      setBusy(null)
+    }
+  }
+
   return (
     <section className="lc-question-bar" aria-label="提问上下文条">
       <style>{styles}</style>
@@ -135,6 +163,28 @@ export function QuestionContextBar(props: QuestionContextBarProps) {
                       onClick={() => { void updateSnapshot(context) }}
                     >
                       {busy === context.id ? '更新中…' : '更新快照'}
+                    </button>
+                  )}
+                  {props.onBookmarkContext !== undefined && (
+                    <button
+                      type="button"
+                      className="lc-secondary"
+                      aria-label={`收藏疑问：${label}`}
+                      disabled={busy !== null}
+                      onClick={() => { void bookmarkContext(context) }}
+                    >
+                      收藏疑问
+                    </button>
+                  )}
+                  {props.onOpenSupplement !== undefined && (
+                    <button
+                      type="button"
+                      className="lc-secondary"
+                      aria-label={`开课外课堂：${label}`}
+                      disabled={busy !== null}
+                      onClick={() => { void openSupplement(context) }}
+                    >
+                      开课外课堂
                     </button>
                   )}
                   {present === false

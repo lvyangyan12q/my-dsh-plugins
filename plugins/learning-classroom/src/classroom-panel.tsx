@@ -28,6 +28,8 @@ import {
   type SessionProviderLike,
   type SessionsLike,
 } from './session-zone.tsx'
+import { SupplementPanel } from './supplement-panel.tsx'
+import type { SupplementReturnPoint } from './supplement.ts'
 
 export const panelId = 'learning-classroom'
 export const panelLabel = '学习课堂'
@@ -146,6 +148,8 @@ function ClassroomGrid(props: {
   onDismissContext: (id: string) => void
   onUpdateSnapshot: (id: string) => Promise<AskQuestionResult>
   onReturnToOrigin: () => void
+  onBookmarkContext?: (id: string) => Promise<AskQuestionResult>
+  onOpenSupplement?: (id: string) => Promise<AskQuestionResult>
   onExperimentSnapshot: (snapshot: ExperimentSnapshot | null) => void
   onComposer: (face: ComposerFace | null) => void
 }) {
@@ -153,7 +157,7 @@ function ClassroomGrid(props: {
     client, view, space, busy, onOpen, openLecture, openNote, sessions, renderSlot, SessionProvider,
     mainView, canvas, onView, onLayoutChange, onAnnotate, appendRequest, onNoteState, onOpenLecture,
     askTeacher, getConversation, questionContexts, onRemoveContext, onDismissContext, onUpdateSnapshot,
-    onReturnToOrigin, onExperimentSnapshot, onComposer,
+    onReturnToOrigin, onBookmarkContext, onOpenSupplement, onExperimentSnapshot, onComposer,
   } = props
   return (
     <ClassroomLayoutView
@@ -202,6 +206,8 @@ function ClassroomGrid(props: {
           onDismissContext={onDismissContext}
           onUpdateSnapshot={onUpdateSnapshot}
           onReturnToOrigin={onReturnToOrigin}
+          onBookmarkContext={onBookmarkContext}
+          onOpenSupplement={onOpenSupplement}
         />
       )}
     />
@@ -223,7 +229,9 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
   const designSpace = useRef<string | null>(null)
   const [spaceGoal, setSpaceGoal] = useState('')
   const [showVaultForm, setShowVaultForm] = useState(false)
-  const [mode, setMode] = useState<'classroom' | 'canvas'>('classroom')
+  const [mode, setMode] = useState<'classroom' | 'canvas' | 'supplement'>('classroom')
+  const [activeSupplementId, setActiveSupplementId] = useState<string | null>(null)
+  const [supplementCount, setSupplementCount] = useState(0)
   const [canvasMounted, setCanvasMounted] = useState(false)
   const [openLecture, setOpenLecture] = useState<LectureOpenRequest | null>(null)
   const [openNote, setOpenNote] = useState<NoteOpenRequest | null>(null)
@@ -449,6 +457,120 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
     if (trigger !== null && trigger.isConnected) trigger.focus()
   }, [])
 
+  const captureReturnPoint = useCallback((): SupplementReturnPoint => {
+    const live = experimentSnapshotRef.current
+    const expValues: Record<string, number> = {}
+    if (live?.meta.parameters) {
+      for (const param of live.meta.parameters) {
+        expValues[param.name] = param.value
+      }
+    }
+    const draft = composerRef.current?.draft()?.draft ?? ''
+    return {
+      lecturePath: live?.path ?? space?.lecturePath ?? space?.readingPosition.path ?? null,
+      lectureVersion: live?.version ?? null,
+      lessonId: null,
+      questionId: null,
+      experimentValues: expValues,
+      experimentScope: live?.scope ?? null,
+      prediction: null,
+      options: {},
+      inputDraft: draft,
+      anchor: live?.title ?? null,
+      scrollTop: space?.readingPosition.scrollTop ?? 0,
+      panelMode: mode === 'canvas' ? 'canvas' : 'classroom',
+    }
+  }, [space, mode])
+
+  const bookmarkContext = useCallback(async (id: string): Promise<AskQuestionResult> => {
+    if (!space || !api.bookmarkSupplement) {
+      return { ok: false, reason: '宿主尚未提供课外课堂收藏接口。' }
+    }
+    const context = questionContexts.find(row => row.id === id)
+    if (!context) return { ok: false, reason: '这条上下文已经不在此学习空间。' }
+    try {
+      await api.bookmarkSupplement({
+        action: 'supplement-bookmark',
+        spaceId: space.id,
+        title: context.title,
+        question: context.excerpt,
+        source: {
+          kind: context.kind,
+          title: context.title,
+          path: context.path,
+          version: context.version,
+          unsaved: context.unsaved,
+          excerpt: context.excerpt,
+          truncated: context.truncated,
+          snapshot: context.snapshot ? {
+            scopeLabel: context.snapshot.scopeLabel,
+            parameters: [...context.snapshot.parameters],
+            readouts: [...context.snapshot.readouts],
+            sources: [...context.snapshot.sources],
+          } : undefined,
+        },
+        returnPoint: captureReturnPoint(),
+      })
+      setSupplementCount(count => count + 1)
+      return { ok: true }
+    } catch (cause) {
+      return { ok: false, reason: messageOf(cause) }
+    }
+  }, [space, api, questionContexts, captureReturnPoint])
+
+  const openSupplementFromContext = useCallback(async (id: string): Promise<AskQuestionResult> => {
+    if (!space || !api.bookmarkSupplement) {
+      return { ok: false, reason: '宿主尚未提供课外课堂接口。' }
+    }
+    const context = questionContexts.find(row => row.id === id)
+    if (!context) return { ok: false, reason: '这条上下文已经不在此学习空间。' }
+    try {
+      const created = await api.bookmarkSupplement({
+        action: 'supplement-bookmark',
+        spaceId: space.id,
+        title: context.title,
+        question: context.excerpt,
+        source: {
+          kind: context.kind,
+          title: context.title,
+          path: context.path,
+          version: context.version,
+          unsaved: context.unsaved,
+          excerpt: context.excerpt,
+          truncated: context.truncated,
+          snapshot: context.snapshot ? {
+            scopeLabel: context.snapshot.scopeLabel,
+            parameters: [...context.snapshot.parameters],
+            readouts: [...context.snapshot.readouts],
+            sources: [...context.snapshot.sources],
+          } : undefined,
+        },
+        returnPoint: captureReturnPoint(),
+      })
+      setSupplementCount(count => count + 1)
+      setActiveSupplementId(created.id)
+      setMode('supplement')
+      return { ok: true }
+    } catch (cause) {
+      return { ok: false, reason: messageOf(cause) }
+    }
+  }, [space, api, questionContexts, captureReturnPoint])
+
+  const handleReturnFromSupplement = useCallback((returnPoint: SupplementReturnPoint | null): void => {
+    setMode(returnPoint?.panelMode === 'canvas' ? 'canvas' : 'classroom')
+    if (returnPoint?.lecturePath) {
+      requestToken.current += 1
+      setOpenLecture({
+        path: returnPoint.lecturePath,
+        token: requestToken.current,
+        heading: returnPoint.anchor ?? null,
+        blockId: null,
+      })
+    }
+    const trigger = askOriginRef.current
+    if (trigger !== null && trigger.isConnected) trigger.focus()
+  }, [])
+
   const handleExperimentSnapshot = useCallback((snapshot: ExperimentSnapshot | null): void => {
     experimentSnapshotRef.current = snapshot
   }, [])
@@ -656,8 +778,35 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
                     disabled={busy}
                     onClick={() => { setCanvasMounted(true); setMode('canvas') }}
                   >脉络</button>
+                  {api.listSupplements && (
+                    <button
+                      type="button"
+                      role="tab"
+                      className="lc-view-tab"
+                      aria-selected={mode === 'supplement'}
+                      disabled={busy}
+                      onClick={() => setMode('supplement')}
+                    >{supplementCount > 0 ? `课外课堂（${supplementCount}）` : '课外课堂'}</button>
+                  )}
                 </div>
                 <div className="lc-main">
+                  {mode === 'supplement' && api.listSupplements && (
+                    <SupplementPanel
+                      key={`supp-${space.id}`}
+                      space={space}
+                      client={api}
+                      sessions={sessions}
+                      renderSlot={renderSlot}
+                      SessionProvider={SessionProvider}
+                      getConversation={getConversation}
+                      currentLectureVersion={experimentSnapshotRef.current?.version ?? null}
+                      activeSupplementId={activeSupplementId}
+                      onReturnMain={handleReturnFromSupplement}
+                      onSupplementsChange={list => setSupplementCount(list.length)}
+                      captureReturnPoint={captureReturnPoint}
+                    />
+                  )}
+                  <div style={mode === 'supplement' ? { display: 'none' } : { display: 'contents' }}>
                   <ClassroomGrid
                     client={api}
                     view={view}
@@ -695,9 +844,12 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
                     onDismissContext={dismissContext}
                     onUpdateSnapshot={updateSnapshot}
                     onReturnToOrigin={returnToOrigin}
+                    onBookmarkContext={api.bookmarkSupplement ? bookmarkContext : undefined}
+                    onOpenSupplement={api.bookmarkSupplement ? openSupplementFromContext : undefined}
                     onExperimentSnapshot={handleExperimentSnapshot}
                     onComposer={publishComposer}
                   />
+                  </div>
                 </div>
               </>
             )
