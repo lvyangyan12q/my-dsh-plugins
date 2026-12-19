@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type UIEvent as ReactUIEvent } from 'react'
+import { useEffect, useRef, useState, type UIEvent as ReactUIEvent } from 'react'
 import { AnnotationAction } from './annotation-action.tsx'
 import type { AnnotationSourceInput } from './annotation-flow.ts'
 import { ClassroomClientError, type ClassroomClient } from './classroom-client.ts'
@@ -10,7 +10,7 @@ import type {
   ReadingPositionView,
   TopicView,
 } from './contract.ts'
-import { buildExperimentSrcdoc } from './experiment-runtime.ts'
+import { ExperimentPanel } from './experiment-panel.tsx'
 import type { ExperimentSpec } from './experiment-spec.ts'
 import { ContinuityZone } from './continuity-zone.tsx'
 import { groupCourseLectures, resolveLectureHref } from './lectures.ts'
@@ -143,47 +143,8 @@ function MarkdownBody({
  * is built from a fixed trusted runtime source; only the escaped JSON spec is
  * injected. The frame has no same-origin permission and no external data channel.
  */
-function ExperimentFrame({ spec }: { spec: ExperimentSpec }) {
-  const srcdoc = useMemo(() => buildExperimentSrcdoc(spec), [spec])
-  return (
-    <div className="lc-lecture-experiment" aria-label="动态实验">
-      <p className="lc-experiment-note" role="note">
-        实验由固定可信 runtime 渲染声明式参数与图形，不执行模型 HTML/JS；iframe 仅允许内联脚本、无同源权限，也不接收外部消息或联网。
-      </p>
-      <iframe
-        className="lc-experiment-frame"
-        title={`动态实验：${spec.title}`}
-        sandbox="allow-scripts"
-        allow=""
-        referrerPolicy="no-referrer"
-        srcDoc={srcdoc}
-      />
-      {(spec.parameters.length > 0 || spec.sources.length > 0) && (
-        <div className="lc-experiment-meta">
-          {spec.parameters.length > 0 && (
-            <section aria-label="实验参数">
-              <strong>实验参数</strong>
-              <ul>
-                {spec.parameters.map(parameter => (
-                  <li key={parameter.name}>
-                    <code>{parameter.name}</code> {parameter.label}：{parameter.min}–{parameter.max}
-                    {parameter.unit === '' ? '' : ` ${parameter.unit}`}，步长 {parameter.step}，默认 {parameter.default}
-                    {parameter.unit === '' ? '' : ` ${parameter.unit}`}
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
-          {spec.sources.length > 0 && (
-            <section aria-label="实验来源">
-              <strong>来源</strong>
-              <ul>{spec.sources.map((source, index) => <li key={index}>{source}</li>)}</ul>
-            </section>
-          )}
-        </div>
-      )}
-    </div>
-  )
+function ExperimentFrame({ spec, spaceId, path, version }: { spec: ExperimentSpec; spaceId: string; path: string; version: string | null }) {
+  return <ExperimentPanel spec={spec} spaceId={spaceId} path={path} version={version} />
 }
 
 /** Legacy arbitrary HTML/script experiments are never rendered. */
@@ -336,7 +297,7 @@ function LectureReader(props: {
           {doc.kind === 'markdown'
             ? <MarkdownBody content={doc.content ?? ''} onOpenHref={onOpenHref} mathRenderer={mathRenderer} />
             : doc.experiment !== null
-              ? <ExperimentFrame spec={doc.experiment} />
+              ? <ExperimentFrame spec={doc.experiment} spaceId={space.id} path={doc.path} version={doc.version} />
               : <ExperimentUnsupported doc={doc} />}
         </div>
       </AnnotationAction>
