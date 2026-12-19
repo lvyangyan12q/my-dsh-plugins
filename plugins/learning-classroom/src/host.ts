@@ -46,9 +46,26 @@ import {
   classifyCanvasTarget,
   parseCanvasDocument,
 } from './canvas.ts'
+import {
+  browsePositionSchema,
+  checkpointFileName,
+  createEmptyCheckpointRecord,
+  mainCheckpointSchema,
+  maxCheckpointBytes,
+  parseCheckpointRecord,
+  relinkCheckpointSource,
+  resolveCheckpointSource,
+  supplementCheckpointSchema,
+  updateBrowsePosition,
+  updateMainCheckpoint,
+  updateSupplementCheckpoint,
+  type CheckpointFileEntry,
+  type CheckpointRecord,
+} from './checkpoint.ts'
 import type {
   CanvasReadView,
   CanvasTargetView,
+  CheckpointReadView,
   ClassroomLectureView,
   ClassroomSpaceView,
   ClassroomView,
@@ -147,6 +164,7 @@ const knownActions = [
   'supplement-list', 'supplement-bookmark', 'supplement-session-bind', 'supplement-resolve', 'supplement-reopen',
   'supplement-lecture-list', 'supplement-lecture-read',
   'supplement-practice-submit', 'supplement-practice-view', 'supplement-practice-complete',
+  'checkpoint-read', 'checkpoint-save-main', 'checkpoint-save-browse', 'checkpoint-save-supplement', 'checkpoint-relink',
   'link-resolve',
 ] as const
 
@@ -319,6 +337,33 @@ const commandSchema = z.discriminatedUnion('action', [
     spaceId: z.string().min(1).max(64),
     supplementId: supplementIdSchema,
     lessonId: z.string().trim().min(1).max(400),
+  }).strict(),
+  z.object({
+    action: z.literal('checkpoint-read'),
+    spaceId: z.string().min(1).max(64),
+  }).strict(),
+  z.object({
+    action: z.literal('checkpoint-save-main'),
+    spaceId: z.string().min(1).max(64),
+    checkpoint: mainCheckpointSchema.omit({ updatedAt: true }),
+  }).strict(),
+  z.object({
+    action: z.literal('checkpoint-save-browse'),
+    spaceId: z.string().min(1).max(64),
+    browse: browsePositionSchema.omit({ updatedAt: true }),
+  }).strict(),
+  z.object({
+    action: z.literal('checkpoint-save-supplement'),
+    spaceId: z.string().min(1).max(64),
+    activeSupplementId: supplementIdSchema.nullable(),
+    checkpoint: supplementCheckpointSchema.omit({ updatedAt: true }).nullable().optional(),
+  }).strict(),
+  z.object({
+    action: z.literal('checkpoint-relink'),
+    spaceId: z.string().min(1).max(64),
+    target: z.enum(['main', 'supplement']),
+    supplementId: supplementIdSchema.optional(),
+    newPath: z.string().min(1).max(400),
   }).strict(),
   z.object({
     action: z.literal('link-resolve'),
@@ -1268,6 +1313,56 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
   const savePractice = (root: string, space: ClassroomSpace, record: PracticeRecord, hash: string | null) =>
     saveKnowledgeFile(root, space, practiceFileName, JSON.stringify(record, null, 2), hash, practiceCodes, maxPracticeBytes)
 
+  const checkpointCodes = { ...topicFileCodes, label: '断点记录', conflict: 'checkpoint-conflict' }
+  const loadCheckpoints = async (root: string, space: ClassroomSpace): Promise<{ record: CheckpointRecord; hash: string | null }> => {
+    await spaceFolderOf(root, space)
+    const relative = space.directory + '/' + checkpointFileName
+    const file = await readKnowledgeFile(await resolveVaultPath(root, relative, probe), relative, checkpointCodes, maxCheckpointBytes)
+    if (!file) return { record: createEmptyCheckpointRecord(space.id), hash: null }
+    return { record: parseCheckpointRecord(file.content, space.id), hash: contentVersion(file.content) }
+  }
+  const saveCheckpoints = (root: string, space: ClassroomSpace, record: CheckpointRecord, hash: string | null) =>
+    saveKnowledgeFile(root, space, checkpointFileName, JSON.stringify(record, null, 2), hash, checkpointCodes, maxCheckpointBytes)
+
+  const buildCheckpointView = async (root: string, space: ClassroomSpace, record: CheckpointRecord): Promise<CheckpointReadView> => {
+    const mainPath = record.main?.lecturePath ?? null
+    if (!mainPath) return { record, mainSource: null }
+    const { found } = await readLectureFolder(root, space)
+    const availableFiles: CheckpointFileEntry[] = []
+    for (const row of found) {
+      const target = join(root, space.directory, row.relative)
+      const body = await readFile(target, 'utf8').catch(() => null)
+      availableFiles.push({
+        path: row.relative,
+        version: body === null || row.kind !== 'markdown' ? null : contentVersion(body),
+      })
+    }
+    for (const rel of space.linkedLectures ?? []) {
+      if (availableFiles.some(item => item.path === rel)) continue
+      try {
+        const target = await resolveSpaceFile(root, space, rel)
+        const info = await stat(target)
+        if (!info.isFile()) continue
+        const body = await readFile(target, 'utf8').catch(() => null)
+        availableFiles.push({
+          path: rel,
+          version: body === null || lectureFileKind(rel.split('/').pop() ?? '') !== 'markdown' ? null : contentVersion(body),
+        })
+      } catch {
+        // Skip missing linked files.
+      }
+    }
+    const mainSource = resolveCheckpointSource(
+      {
+        path: mainPath,
+        version: record.main?.lectureVersion ?? null,
+        excerpt: record.main?.sourceExcerpt ?? null,
+      },
+      availableFiles,
+    )
+    return { record, mainSource }
+  }
+
   const boundSupplementSessions = new Set<string>()
   const supplementCodes = { ...topicFileCodes, label: '课外课堂', conflict: 'supplement-conflict' }
   const loadSupplements = async (root: string, space: ClassroomSpace): Promise<{ record: SupplementRecord; hash: string | null }> => {
@@ -2117,6 +2212,7 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
     | PracticeAttemptResultView
     | SupplementRecord
     | SupplementItem
+    | CheckpointReadView
     | LinkResolveView
   > => {
     const parsed = commandSchema.safeParse(input)
@@ -2635,6 +2731,64 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
         const { record: next, item } = markSupplementLessonCompleted(record, command.supplementId, command.lessonId)
         if (next !== record) await saveSupplements(root, space, next, hash)
         return item
+      })
+      case 'checkpoint-read': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record } = await loadCheckpoints(root, space)
+        return buildCheckpointView(root, space, record)
+      })
+      case 'checkpoint-save-main': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadCheckpoints(root, space)
+        const next = updateMainCheckpoint(record, command.checkpoint)
+        await saveCheckpoints(root, space, next, hash)
+        return buildCheckpointView(root, space, next)
+      })
+      case 'checkpoint-save-browse': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadCheckpoints(root, space)
+        const next = updateBrowsePosition(record, command.browse)
+        await saveCheckpoints(root, space, next, hash)
+        return buildCheckpointView(root, space, next)
+      })
+      case 'checkpoint-save-supplement': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadCheckpoints(root, space)
+        const next = updateSupplementCheckpoint(record, {
+          activeSupplementId: command.activeSupplementId,
+          checkpoint: command.checkpoint ?? null,
+        })
+        await saveCheckpoints(root, space, next, hash)
+        return buildCheckpointView(root, space, next)
+      })
+      case 'checkpoint-relink': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { relative, kind } = courseFileOf(space, command.newPath)
+        const target = await resolveSpaceFile(root, space, relative)
+        const info = await stat(target).catch(() => null)
+        if (!info?.isFile()) {
+          throw new ClassroomError('lecture-missing', `找不到要重新关联的文件：${relative}`, 409)
+        }
+        const newVersion = kind === 'markdown' ? contentVersion(await readFile(target, 'utf8')) : null
+        const { record, hash } = await loadCheckpoints(root, space)
+        const next = relinkCheckpointSource(record, {
+          target: command.target,
+          supplementId: command.supplementId,
+          newPath: relative,
+          newVersion,
+        })
+        await saveCheckpoints(root, space, next, hash)
+        return buildCheckpointView(root, space, next)
       })
       case 'link-resolve': return resolveLink(command.spaceId, command.target, command.fromPath)
       case 'layout-save': return saveLayout(command.spaceId, command.layout)

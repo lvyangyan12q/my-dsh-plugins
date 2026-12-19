@@ -2,6 +2,13 @@ import type { CanvasEnd, CanvasNodeType, CanvasRelation, CanvasSide } from './ca
 import type { ExperimentSpec, ExperimentParameter } from './experiment-spec.ts'
 import type { ClassroomLayout } from './layout.ts'
 import type { PracticeAttempt, PracticeQuestion, PracticeRecord } from './practice.ts'
+import type {
+  BrowsePositionInput,
+  CheckpointRecord,
+  MainCheckpointInput,
+  ResolvedCheckpointSource,
+  SupplementCheckpointInput,
+} from './checkpoint.ts'
 import type { SupplementItem, SupplementRecord, SupplementReturnPoint, SupplementSource } from './supplement.ts'
 
 /** Wire contract shared by the Host service and the browser panel. */
@@ -269,7 +276,17 @@ export type ClassroomCommand =
   }
   | { action: 'supplement-practice-view'; spaceId: string; supplementId: string; lessonId: string }
   | { action: 'supplement-practice-complete'; spaceId: string; supplementId: string; lessonId: string }
+  | { action: 'checkpoint-read'; spaceId: string }
+  | { action: 'checkpoint-save-main'; spaceId: string; checkpoint: MainCheckpointInput }
+  | { action: 'checkpoint-save-browse'; spaceId: string; browse: BrowsePositionInput }
+  | { action: 'checkpoint-save-supplement'; spaceId: string; activeSupplementId: string | null; checkpoint?: SupplementCheckpointInput | null }
+  | { action: 'checkpoint-relink'; spaceId: string; target: 'main' | 'supplement'; supplementId?: string; newPath: string }
   | LinkResolveCommand
+
+export interface CheckpointReadView {
+  record: CheckpointRecord
+  mainSource: ResolvedCheckpointSource | null
+}
 
 export interface LessonAdvanceView {
   plan: import('./course-plan.ts').Draft

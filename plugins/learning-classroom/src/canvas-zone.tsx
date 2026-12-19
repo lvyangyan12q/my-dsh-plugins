@@ -33,6 +33,8 @@ export interface CanvasZoneProps {
   vaultPath: string | null
   busy: boolean
   onOpenTarget: (target: CanvasOpenTarget) => void
+  /** Optional handler to open a supplement directly from a course-map link. */
+  onOpenSupplement?: (supplementId: string) => void
   /** Public DSH native open seam; absent when this Host exposes no Remote. */
   nativeOpen?: NativeOpenSeam
 }
@@ -271,7 +273,7 @@ function edgeText(edge: CanvasEdgeView): string {
  * are always visible.
  */
 export function CanvasZone(props: CanvasZoneProps) {
-  return <CourseMap client={props.client} spaceId={props.space.id} active={props.active ?? true}>
+  return <CourseMap client={props.client} spaceId={props.space.id} active={props.active ?? true} onOpenSupplement={props.onOpenSupplement}>
     <HandCanvas {...props} />
   </CourseMap>
 }
