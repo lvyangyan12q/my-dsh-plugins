@@ -89,7 +89,8 @@ export const experimentRuntimeSource = String.raw`
         var value = evaluate(readout.ast, values, 0)
         outputs[i].textContent = value.toFixed(readout.decimals) + (readout.unit ? ' ' + readout.unit : '')
       } catch (error) {
-        outputs[i].textContent = '无法计算'
+        var msg = error instanceof Error ? error.message : ''
+        outputs[i].textContent = msg.indexOf('除零') >= 0 ? '分母为零，无法计算' : '无法计算'
       }
     }
   }
@@ -290,6 +291,7 @@ body{margin:0;padding:16px;font-family:system-ui,-apple-system,"Segoe UI",sans-s
 .experiment-legend-item{display:inline-flex;align-items:center;gap:4px}
 .experiment-legend-swatch{width:10px;height:10px;border-radius:2px;display:inline-block}
 .experiment-error{color:#cf222e;font-size:13px;white-space:pre-wrap}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
 <body>
