@@ -1,7 +1,13 @@
 import type { CoursePlan, Draft, Revision } from './course-plan.ts'
 import type { PracticeRecord } from './practice.ts'
 import type {
+  BrowsePositionInput,
+  MainCheckpointInput,
+  SupplementCheckpointInput,
+} from './checkpoint.ts'
+import type {
   CanvasReadView,
+  CheckpointReadView,
   ClassroomCommand,
   ClassroomSpaceView,
   ClassroomView,
@@ -115,6 +121,12 @@ export interface ClassroomClient {
   submitSupplementPractice?(input: SupplementPracticeSubmitCommand, signal?: AbortSignal): Promise<SupplementItem>
   markSupplementPracticeViewed?(spaceId: string, supplementId: string, lessonId: string, signal?: AbortSignal): Promise<SupplementItem>
   markSupplementPracticeCompleted?(spaceId: string, supplementId: string, lessonId: string, signal?: AbortSignal): Promise<SupplementItem>
+  /** Independent per-space resume checkpoints; optional for older injected clients. */
+  readCheckpoint?(spaceId: string, signal?: AbortSignal): Promise<CheckpointReadView>
+  saveMainCheckpoint?(spaceId: string, checkpoint: MainCheckpointInput, signal?: AbortSignal): Promise<CheckpointReadView>
+  saveBrowsePosition?(spaceId: string, browse: BrowsePositionInput, signal?: AbortSignal): Promise<CheckpointReadView>
+  saveSupplementCheckpoint?(spaceId: string, activeSupplementId: string | null, checkpoint?: SupplementCheckpointInput | null, signal?: AbortSignal): Promise<CheckpointReadView>
+  relinkCheckpoint?(spaceId: string, target: 'main' | 'supplement', newPath: string, supplementId?: string, signal?: AbortSignal): Promise<CheckpointReadView>
 }
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
@@ -187,5 +199,10 @@ export function createClassroomClient(fetchImpl: FetchLike = (input, init) => fe
     submitSupplementPractice: (input, signal) => post<SupplementItem>(input, signal),
     markSupplementPracticeViewed: (spaceId, supplementId, lessonId, signal) => post<SupplementItem>({ action: 'supplement-practice-view', spaceId, supplementId, lessonId }, signal),
     markSupplementPracticeCompleted: (spaceId, supplementId, lessonId, signal) => post<SupplementItem>({ action: 'supplement-practice-complete', spaceId, supplementId, lessonId }, signal),
+    readCheckpoint: (spaceId, signal) => post<CheckpointReadView>({ action: 'checkpoint-read', spaceId }, signal),
+    saveMainCheckpoint: (spaceId, checkpoint, signal) => post<CheckpointReadView>({ action: 'checkpoint-save-main', spaceId, checkpoint }, signal),
+    saveBrowsePosition: (spaceId, browse, signal) => post<CheckpointReadView>({ action: 'checkpoint-save-browse', spaceId, browse }, signal),
+    saveSupplementCheckpoint: (spaceId, activeSupplementId, checkpoint, signal) => post<CheckpointReadView>({ action: 'checkpoint-save-supplement', spaceId, activeSupplementId, checkpoint }, signal),
+    relinkCheckpoint: (spaceId, target, newPath, supplementId, signal) => post<CheckpointReadView>({ action: 'checkpoint-relink', spaceId, target, newPath, supplementId }, signal),
   }
 }

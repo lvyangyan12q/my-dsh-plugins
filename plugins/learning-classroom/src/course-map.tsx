@@ -1,19 +1,22 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ClassroomClient } from './classroom-client.ts'
 import type { CoursePlan } from './course-plan.ts'
+import type { SupplementItem } from './supplement.ts'
 import { parseMarkdown } from './markdown.ts'
 import { MarkdownBlocks } from './markdown-view.tsx'
 
 type Plan = Extract<CoursePlan, { status: 'draft' }>
 type Lesson = Plan['lessons'][number]
 
-export function CourseMap({ client, spaceId, active, children }: {
+export function CourseMap({ client, spaceId, active, onOpenSupplement, children }: {
   client: ClassroomClient
   spaceId: string
   active: boolean
+  onOpenSupplement?: (supplementId: string) => void
   children: ReactNode
 }) {
   const [plan, setPlan] = useState<Plan | null>(null)
+  const [supplements, setSupplements] = useState<SupplementItem[]>([])
   const [error, setError] = useState('')
   const [hand, setHand] = useState(false)
   const [selected, setSelected] = useState('')
@@ -32,6 +35,13 @@ export function CourseMap({ client, spaceId, active, children }: {
         setError(String(reason))
       }
     })
+    if (client.listSupplements) {
+      client.listSupplements(spaceId, controller.signal).then(record => {
+        if (!controller.signal.aborted) setSupplements(record.items)
+      }).catch(() => {
+        if (!controller.signal.aborted) setSupplements([])
+      })
+    }
     return () => controller.abort()
   }, [client, spaceId, active])
 
@@ -56,16 +66,47 @@ export function CourseMap({ client, spaceId, active, children }: {
       <div style={{ display: hand ? 'none' : 'flex', position: 'relative', flex: 1, minHeight: 0 }}>
         <section aria-label="课程脉络" style={{ overflow: 'auto', flex: 1, overflowWrap: 'anywhere', visibility: preview && current ? 'hidden' : 'visible' }}>
           <p>先修 · 基础概念 → 后续概念　应用 · 概念 → 要解决的问题</p>
-          {plan.lessons.map((row, i) => (
-            <div key={row.id} style={{ padding: 12, borderBlockStart: '1px solid #8885' }}>
-              <button aria-pressed={selected === row.id} style={{ fontWeight: selected === row.id ? 700 : 400 }}
-                onClick={event => { trigger.current = event.currentTarget; setSelected(row.id); setPreview(true) }}>
-                {i + 1} · {row.concepts.join('、')}
-              </button>
-              {row.prerequisites.map(id => <div key={id}>先修 · {lessons.get(id)?.concepts.join('、')} → {row.concepts.join('、')}</div>)}
-              <div>应用 · {row.concepts.join('、')} → {row.question}</div>
-            </div>
-          ))}
+          {plan.lessons.map((row, i) => {
+            const linkedSupps = supplements.filter(
+              item => item.returnPoint?.lessonId === row.id || (row.lecturePath !== null && item.source.path === row.lecturePath),
+            )
+            return (
+              <div key={row.id} style={{ padding: 12, borderBlockStart: '1px solid #8885' }}>
+                <button aria-pressed={selected === row.id} style={{ fontWeight: selected === row.id ? 700 : 400 }}
+                  onClick={event => {
+                    trigger.current = event.currentTarget
+                    setSelected(row.id)
+                    setPreview(true)
+                    client.saveBrowsePosition?.(spaceId, {
+                      kind: 'preview',
+                      lecturePath: row.lecturePath,
+                      lectureVersion: null,
+                      lessonId: row.id,
+                      anchor: null,
+                      scrollTop: 0,
+                    }).catch(() => undefined)
+                  }}>
+                  {i + 1} · {row.concepts.join('、')}
+                </button>
+                {row.prerequisites.map(id => <div key={id}>先修 · {lessons.get(id)?.concepts.join('、')} → {row.concepts.join('、')}</div>)}
+                <div>应用 · {row.concepts.join('、')} → {row.question}</div>
+                {linkedSupps.length > 0 && (
+                  <div style={{ marginTop: 4, display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                    <span>补课关联：</span>
+                    {linkedSupps.map(item => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => onOpenSupplement?.(item.id)}
+                      >
+                        {item.title}（{item.status === 'resolved' ? '已解决' : item.status === 'active' ? '进行中' : '已收藏'}）
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )
+          })}
         </section>
         {preview && current && <Preview key={JSON.stringify([current.id, current.lecturePath])} onUpdate={setPlan} client={client} plan={plan} row={current} back={back} />}
       </div>

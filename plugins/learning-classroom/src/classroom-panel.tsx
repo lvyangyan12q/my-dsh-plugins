@@ -1,7 +1,7 @@
 import { CoursePlanPanel } from './course-plan-panel.tsx'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { annotationBlockFor, type AnnotationSourceInput } from './annotation-flow.ts'
-import type { ClassroomSpaceView, ClassroomView, ClassroomViewCommand } from './contract.ts'
+import type { CheckpointReadView, ClassroomSpaceView, ClassroomView, ClassroomViewCommand } from './contract.ts'
 import { createClassroomClient, type ClassroomClient } from './classroom-client.ts'
 import { CanvasZone, type CanvasOpenTarget } from './canvas-zone.tsx'
 import { ClassroomLayoutView, type ClassroomMainView } from './classroom-layout.tsx'
@@ -232,6 +232,8 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
   const [mode, setMode] = useState<'classroom' | 'canvas' | 'supplement'>('classroom')
   const [activeSupplementId, setActiveSupplementId] = useState<string | null>(null)
   const [supplementCount, setSupplementCount] = useState(0)
+  const [checkpointView, setCheckpointView] = useState<CheckpointReadView | null>(null)
+  const [relinkInput, setRelinkInput] = useState('')
   const [canvasMounted, setCanvasMounted] = useState(false)
   const [openLecture, setOpenLecture] = useState<LectureOpenRequest | null>(null)
   const [openNote, setOpenNote] = useState<NoteOpenRequest | null>(null)
@@ -355,6 +357,25 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
   const space = view?.spaces.find(row => row.id === view.currentSpaceId)
   const vaultStatus = view?.vault.status ?? 'unset'
   const currentSpaceId = space?.id ?? null
+
+  useEffect(() => {
+    if (!currentSpaceId || !api.readCheckpoint) {
+      setCheckpointView(null)
+      return
+    }
+    const controller = new AbortController()
+    api.readCheckpoint(currentSpaceId, controller.signal).then(next => {
+      if (controller.signal.aborted || !alive.current) return
+      setCheckpointView(next)
+      if (next.record.activeSupplementId) {
+        setActiveSupplementId(next.record.activeSupplementId)
+        setMode('supplement')
+      }
+    }).catch(() => {
+      if (!controller.signal.aborted && alive.current) setCheckpointView(null)
+    })
+    return () => controller.abort()
+  }, [api, currentSpaceId])
   const spaceIdRef = useRef<string | null>(null)
   spaceIdRef.current = currentSpaceId
   const questionContexts = currentSpaceId === null ? [] : (asked[currentSpaceId] ?? [])
@@ -550,6 +571,38 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
       setSupplementCount(count => count + 1)
       setActiveSupplementId(created.id)
       setMode('supplement')
+      if (api.saveMainCheckpoint) {
+        const rp = created.returnPoint
+        void api.saveMainCheckpoint(space.id, {
+          lecturePath: rp?.lecturePath ?? null,
+          lectureVersion: rp?.lectureVersion ?? null,
+          lessonId: rp?.lessonId ?? null,
+          questionId: rp?.questionId ?? null,
+          stage: context.kind === 'experiment-snapshot' ? 'experiment' : 'reading',
+          experimentValues: rp?.experimentValues ?? {},
+          experimentScope: rp?.experimentScope ?? null,
+          prediction: rp?.prediction ?? null,
+          options: rp?.options ?? {},
+          inputDraft: rp?.inputDraft ?? '',
+          sourceExcerpt: context.excerpt,
+          anchor: rp?.anchor ?? null,
+          scrollTop: rp?.scrollTop ?? 0,
+          panelMode: rp?.panelMode ?? 'classroom',
+        }).then(next => {
+          if (alive.current) setCheckpointView(next)
+        }).catch(() => undefined)
+      }
+      if (api.saveSupplementCheckpoint) {
+        void api.saveSupplementCheckpoint(space.id, created.id, {
+          supplementId: created.id,
+          lecturePath: null,
+          lectureVersion: null,
+          scrollTop: 0,
+          inputDraft: '',
+        }).then(next => {
+          if (alive.current) setCheckpointView(next)
+        }).catch(() => undefined)
+      }
       return { ok: true }
     } catch (cause) {
       return { ok: false, reason: messageOf(cause) }
@@ -558,6 +611,11 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
 
   const handleReturnFromSupplement = useCallback((returnPoint: SupplementReturnPoint | null): void => {
     setMode(returnPoint?.panelMode === 'canvas' ? 'canvas' : 'classroom')
+    if (space && api.saveSupplementCheckpoint) {
+      void api.saveSupplementCheckpoint(space.id, null, null).then(next => {
+        if (alive.current) setCheckpointView(next)
+      }).catch(() => undefined)
+    }
     if (returnPoint?.lecturePath) {
       requestToken.current += 1
       setOpenLecture({
@@ -569,7 +627,7 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
     }
     const trigger = askOriginRef.current
     if (trigger !== null && trigger.isConnected) trigger.focus()
-  }, [])
+  }, [space, api])
 
   const handleExperimentSnapshot = useCallback((snapshot: ExperimentSnapshot | null): void => {
     experimentSnapshotRef.current = snapshot
@@ -679,6 +737,43 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
       {view === null && loadError === '' && <p role="status">正在读取学习课堂…</p>}
 
       {error !== '' && <div className="lc-alert" role="alert">{error}</div>}
+
+      {space && checkpointView?.mainSource?.status === 'missing' && (
+        <div className="lc-alert" role="status">
+          <p>{checkpointView.mainSource.message}</p>
+          {checkpointView.mainSource.excerpt && <p>原摘录：{checkpointView.mainSource.excerpt}</p>}
+          {api.relinkCheckpoint && (
+            <form onSubmit={event => {
+              event.preventDefault()
+              const chosen = relinkInput.trim()
+              if (!chosen) return
+              void api.relinkCheckpoint?.(space.id, 'main', chosen).then(next => {
+                if (!alive.current) return
+                setCheckpointView(next)
+                setRelinkInput('')
+              }).catch(cause => {
+                if (alive.current) setError(messageOf(cause))
+              })
+            }}>
+              <label>
+                重新关联路径：
+                <input
+                  value={relinkInput}
+                  onChange={event => setRelinkInput(event.target.value)}
+                  placeholder="讲义/新文件.md"
+                  list="lc-relink-candidates"
+                />
+              </label>
+              <datalist id="lc-relink-candidates">
+                {checkpointView.mainSource.candidates.map(candidate => (
+                  <option key={candidate} value={candidate} />
+                ))}
+              </datalist>
+              <button type="submit" className="lc-secondary" disabled={!relinkInput.trim()}>确认重新关联</button>
+            </form>
+          )}
+        </div>
+      )}
 
       {view !== null && vaultStatus === 'unset' && !view.suggestedVaultPath && (
         <>
@@ -827,6 +922,10 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
                           vaultPath={view.vault.path}
                           busy={busy}
                           onOpenTarget={openCanvasTarget}
+                          onOpenSupplement={supplementId => {
+                            setActiveSupplementId(supplementId)
+                            setMode('supplement')
+                          }}
                           nativeOpen={nativeOpen}
                         />
                       )

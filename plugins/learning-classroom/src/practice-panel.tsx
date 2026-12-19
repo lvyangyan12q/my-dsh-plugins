@@ -6,6 +6,7 @@ import {
   createEmptyPracticeRecord,
   subwayConditionQuestion,
   summarizePracticeProgress,
+  type PracticeAttempt,
   type PracticeQuestion,
   type PracticeRecord,
 } from './practice.ts'
@@ -19,6 +20,8 @@ export interface PracticePanelProps {
   lessonId: string
   contentVersion: string | null
   questions?: PracticeQuestion[]
+  /** Optional handler to jump back to an attempt's original version without moving the main checkpoint. */
+  onReviewAttempt?: (attempt: PracticeAttempt) => void
 }
 
 function makeRequestId(): string {
@@ -50,7 +53,7 @@ const practiceStyles = `
 .lc-practice-history{margin:0;padding-left:20px;font-size:12px;line-height:1.6}
 `
 
-export function PracticePanel({ client, spaceId, lessonId, contentVersion, questions }: PracticePanelProps) {
+export function PracticePanel({ client, spaceId, lessonId, contentVersion, questions, onReviewAttempt }: PracticePanelProps) {
   const questionList = questions && questions.length > 0
     ? questions
     : [subwayConditionQuestion, booksTransferQuestion]
@@ -332,6 +335,18 @@ export function PracticePanel({ client, spaceId, lessonId, contentVersion, quest
                 {item.status === 'feedback-failed' ? '反馈失败' : item.correct ? '本次答对' : '待修正'}
                 {item.flaggedForReview ? ' · 待复习' : ''}
                 {item.stillHasDoubt ? ` · 仍有疑问${item.doubtNote ? `：${item.doubtNote}` : ''}` : ''}
+                {(item.flaggedForReview || !item.correct) && onReviewAttempt && (
+                  <>
+                    {' '}
+                    <button
+                      type="button"
+                      className="lc-secondary"
+                      onClick={() => onReviewAttempt(item)}
+                    >
+                      回看当时版本
+                    </button>
+                  </>
+                )}
               </li>
             ))}
           </ul>
