@@ -12,7 +12,7 @@
  * composition, or the Session service is absent), the adapter reports that
  * plainly instead of falling back to a fake chat or a DOM textarea.
  */
-import { removeContextBlock } from './question-context.ts'
+import { removeContextBlock, replaceContextBlock } from './question-context.ts'
 
 /** The public Session reference fields this adapter needs. */
 export interface ComposerSessionReference {
@@ -78,6 +78,11 @@ export interface ComposerFace {
    * never deleted by this call.
    */
   remove(block: string, knownBlocks?: readonly string[]): ComposerResult
+  /**
+   * Replace one appended block in place while preserving surrounding learner
+   * text. Follows the exact same safety guards as `remove`.
+   */
+  replace(oldBlock: string, newBlock: string, knownBlocks?: readonly string[]): ComposerResult
 }
 
 export interface ComposerFaceOptions {
@@ -142,6 +147,66 @@ export function createComposerFace(options: ComposerFaceOptions): ComposerFace {
     return candidate
   }
 
+  const rewriteDraft = (
+    targetBlock: string,
+    knownBlocks: readonly string[],
+    transform: (draft: string) => { status: 'ok'; draft: string; analysisDraft: string } | { status: 'missing' } | { status: 'ambiguous' },
+    actionLabel: '移除' | '更新',
+  ): ComposerResult => {
+    const target = input()
+    if (target === undefined) return { ok: false, reason: `无法读取老师输入框的当前草稿，未${actionLabel}。` }
+    const view = draftViewOf(target)
+    if (view === null) return { ok: false, reason: `无法读取老师输入框的当前草稿，未${actionLabel}。` }
+    if (view.claimed) {
+      return { ok: false, reason: '草稿里还有命令 chip；整体改写会丢掉它，请先取消命令或手动删除这段上下文。' }
+    }
+    if (view.phase !== 'plain') return { ok: false, reason: SENDING }
+    if (view.occurrences > 0) {
+      return { ok: false, reason: '草稿里已有引用标签；整体改写会丢掉它们，请手动删除这段上下文。' }
+    }
+    const next = transform(view.draft)
+    if (next.status === 'missing') {
+      return { ok: false, reason: '草稿里已经找不到这段上下文（可能已发送或被手动编辑）。' }
+    }
+    if (next.status === 'ambiguous') {
+      return { ok: false, reason: `草稿里有多个相同的上下文块，无法确定${actionLabel}哪一个；请手动删除。` }
+    }
+    // Native quotes are absent from the public `occurrences` state and the
+    // Host exposes no local deletion; `setDraft` clears the editor root, which
+    // would flatten a quote into ordinary text. Every native quote projects as
+    // Markdown blockquote text, so any blockquote line we cannot account for
+    // means structural loss cannot be ruled out.
+    let analysis = next.analysisDraft
+    for (const known of knownBlocks) {
+      if (known === '' || known === targetBlock) continue
+      const at = analysis.indexOf(known)
+      if (at < 0) continue
+      if (analysis.indexOf(known, at + known.length) >= 0) {
+        return { ok: false, reason: '草稿里有重复的上下文块，无法确认其余内容未被改动；请手动删除这段上下文。' }
+      }
+      analysis = analysis.slice(0, at) + analysis.slice(at + known.length)
+    }
+    if (analysis.includes('> ')) {
+      return {
+        ok: false,
+        reason: '草稿里还有引用样式的内容（可能是原生引用块）；宿主没有公开的局部删除接口，整体改写会破坏引用结构。请手动删除这段上下文。',
+      }
+    }
+    if (typeof target.setDraft !== 'function') {
+      return { ok: false, reason: `宿主没有提供改写草稿的接缝，未${actionLabel}。` }
+    }
+    try {
+      target.setDraft(next.draft)
+    } catch (error) {
+      return { ok: false, reason: `${actionLabel}失败：${messageOf(error)}` }
+    }
+    const after = draftViewOf(target)
+    if (after === null || after.draft !== next.draft) {
+      return { ok: false, reason: `${actionLabel}后草稿与预期不一致，请检查老师输入框。` }
+    }
+    return { ok: true }
+  }
+
   return {
     spaceId,
 
@@ -186,62 +251,34 @@ export function createComposerFace(options: ComposerFaceOptions): ComposerFace {
     },
 
     remove(block: string, knownBlocks: readonly string[] = []): ComposerResult {
-      const target = input()
-      if (target === undefined) return { ok: false, reason: '无法读取老师输入框的当前草稿，未移除。' }
-      const view = draftViewOf(target)
-      if (view === null) return { ok: false, reason: '无法读取老师输入框的当前草稿，未移除。' }
-      if (view.claimed) {
-        return { ok: false, reason: '草稿里还有命令 chip；整体改写会丢掉它，请先取消命令或手动删除这段上下文。' }
-      }
-      if (view.phase !== 'plain') return { ok: false, reason: SENDING }
-      if (view.occurrences > 0) {
-        return { ok: false, reason: '草稿里已有引用标签；整体改写会丢掉它们，请手动删除这段上下文。' }
-      }
-      const removal = removeContextBlock(view.draft, block)
-      if (removal.status === 'missing') {
-        return { ok: false, reason: '草稿里已经找不到这段上下文（可能已发送或被手动编辑）。' }
-      }
-      if (removal.status === 'ambiguous') {
-        return { ok: false, reason: '草稿里有多个相同的上下文块，无法确定移除哪一个；请手动删除。' }
-      }
-      // Native quotes are absent from the public `occurrences` state and the
-      // Host exposes no local deletion; `setDraft` clears the editor root, which
-      // would flatten a quote into ordinary text. Every native quote projects as
-      // Markdown blockquote text, so any blockquote line we cannot account for
-      // means structural loss cannot be ruled out.
-      //
-      // Other context blocks this page appended are accounted for: deduct each
-      // unchanged, unique known block before looking for unknown blockquotes.
-      // They are only deducted from this analysis string, never from the draft.
-      let analysis = removal.draft
-      for (const known of knownBlocks) {
-        if (known === '' || known === block) continue
-        const at = analysis.indexOf(known)
-        if (at < 0) continue
-        if (analysis.indexOf(known, at + known.length) >= 0) {
-          return { ok: false, reason: '草稿里有重复的上下文块，无法确认其余内容未被改动；请手动删除这段上下文。' }
-        }
-        analysis = analysis.slice(0, at) + analysis.slice(at + known.length)
-      }
-      if (analysis.includes('> ')) {
-        return {
-          ok: false,
-          reason: '草稿里还有引用样式的内容（可能是原生引用块）；宿主没有公开的局部删除接口，整体改写会破坏引用结构。请手动删除这段上下文。',
-        }
-      }
-      if (typeof target.setDraft !== 'function') {
-        return { ok: false, reason: '宿主没有提供改写草稿的接缝，未移除。' }
-      }
-      try {
-        target.setDraft(removal.draft)
-      } catch (error) {
-        return { ok: false, reason: `移除失败：${messageOf(error)}` }
-      }
-      const after = draftViewOf(target)
-      if (after === null || after.draft !== removal.draft) {
-        return { ok: false, reason: '移除后草稿与预期不一致，请检查老师输入框。' }
-      }
-      return { ok: true }
+      return rewriteDraft(
+        block,
+        knownBlocks,
+        draft => {
+          const removal = removeContextBlock(draft, block)
+          if (removal.status !== 'removed') return removal
+          return { status: 'ok', draft: removal.draft, analysisDraft: removal.draft }
+        },
+        '移除',
+      )
+    },
+
+    replace(oldBlock: string, newBlock: string, knownBlocks: readonly string[] = []): ComposerResult {
+      if (newBlock.trim() === '') return { ok: false, reason: '没有可更新的上下文。' }
+      return rewriteDraft(
+        oldBlock,
+        knownBlocks,
+        draft => {
+          const removal = removeContextBlock(draft, oldBlock)
+          if (removal.status !== 'removed') return removal
+          const replaced = replaceContextBlock(draft, oldBlock, newBlock)
+          if (replaced.status !== 'replaced') return replaced
+          // Check unknown quotes against the draft with `oldBlock` removed so
+          // the new block's own `> ` lines do not trip the guard.
+          return { status: 'ok', draft: replaced.draft, analysisDraft: removal.draft }
+        },
+        '更新',
+      )
     },
   }
 }

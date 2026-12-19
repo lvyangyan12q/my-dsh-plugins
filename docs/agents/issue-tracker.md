@@ -1,5 +1,9 @@
 # Local Task Tracking
 
+学习课堂「从目标排课到连续学习」见[本地入口](../../.scratch/learning-journey/spec.md)、[唯一规格正文](../../plugins/learning-classroom/docs/learning-journey-spec.md)与[交互样例](../../plugins/learning-classroom/docs/learning-journey.html)。状态 open，标签 ready-for-agent，实施与真实宿主验收待开展。
+
+[14 张连续学习工单](../../.scratch/learning-journey/issues/README.md)已按依赖发布。01 可立即开始，14 汇总真实安装与完整学习体验验收。
+
 ## Configuration（setup-matt-pocock-skills · 2026-11-07）
 
 - **Tracker**: local markdown. No remote issue IDs; no `gh` / `glab` dependency.

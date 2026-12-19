@@ -1,6 +1,15 @@
 import type { CanvasEnd, CanvasNodeType, CanvasRelation, CanvasSide } from './canvas.ts'
 import type { ExperimentSpec, ExperimentParameter } from './experiment-spec.ts'
 import type { ClassroomLayout } from './layout.ts'
+import type { PracticeAttempt, PracticeQuestion, PracticeRecord } from './practice.ts'
+import type {
+  BrowsePositionInput,
+  CheckpointRecord,
+  MainCheckpointInput,
+  ResolvedCheckpointSource,
+  SupplementCheckpointInput,
+} from './checkpoint.ts'
+import type { SupplementItem, SupplementRecord, SupplementReturnPoint, SupplementSource } from './supplement.ts'
 
 /** Wire contract shared by the Host service and the browser panel. */
 export interface ClassroomSpaceView {
@@ -42,6 +51,7 @@ export interface ClassroomVaultView {
 }
 
 export interface ClassroomView {
+  suggestedVaultPath?: string
   vault: ClassroomVaultView
   spaces: ClassroomSpaceView[]
   currentSpaceId: string | null
@@ -179,7 +189,7 @@ export interface GeneratedContentView {
 /** Commands that return the whole classroom view (navigation/identity state). */
 export type ClassroomViewCommand =
   | { action: 'vault-choose'; path: string }
-  | { action: 'space-create'; title: string; goal?: string }
+  | { action: 'space-create'; title: string; goal?: string; vaultPath?: string }
   | { action: 'space-open'; spaceId: string }
   | { action: 'session-open'; spaceId: string; sessionId: string }
   | { action: 'layout-save'; spaceId: string; layout: ClassroomLayout }
@@ -187,10 +197,20 @@ export type ClassroomViewCommand =
 export type ClassroomCommand =
   | ClassroomViewCommand
   | { action: 'lecture-list'; spaceId: string }
-  | { action: 'lecture-read'; spaceId: string; path: string }
+  | { action: 'lecture-read'; preview?: boolean; spaceId: string; path: string }
   | { action: 'lecture-candidates'; spaceId: string }
   | { action: 'lecture-link'; spaceId: string; path: string }
   | { action: 'lecture-unlink'; spaceId: string; path: string }
+  | { action: 'lesson-start'; spaceId: string; lessonId: string; requestId: string; version: number; previous: string | null }
+  | { action: 'lesson-stop'; spaceId: string; lessonId: string; requestId: string; version: number; lessonRequestId: string }
+  | { action: 'lesson-complete'; spaceId: string; lessonId: string; requestId: string; version: number; previous: string | null }
+  | { action: 'lesson-skip'; spaceId: string; lessonId: string; requestId: string; version: number; previous: string | null }
+  | { action: 'lesson-pause'; spaceId: string; lessonId: string; requestId: string; version: number; stage: string; feedback?: string; todos?: string[] }
+  | { action: 'lesson-resume'; spaceId: string; requestId: string; version: number }
+  | { action: 'plan-relink'; spaceId: string; requestId: string; version: number; lessonId: string; path: string }
+  | import('./course-plan.ts').Revision
+  | { action: 'plan-read'; spaceId: string }
+  | { action: 'plan-start'; spaceId: string; previous: string | null }
   | { action: 'topic-read'; spaceId: string }
   | { action: 'topic-save'; spaceId: string; goal: string; version: string | null }
   | { action: 'summary-read'; spaceId: string }
@@ -198,7 +218,96 @@ export type ClassroomCommand =
   | { action: 'position-save'; spaceId: string; path: string; scrollTop: number }
   | { action: 'note-select'; spaceId: string; path: string }
   | { action: 'canvas-read'; spaceId: string }
+  | { action: 'practice-read'; spaceId: string }
+  | {
+    action: 'practice-submit'
+    spaceId: string
+    requestId: string
+    lessonId: string
+    questionId: string
+    contentVersion: string
+    answer: string
+    sourceExcerpt?: string | null
+    simulateFeedbackFailure?: boolean
+    question?: PracticeQuestion
+  }
+  | {
+    action: 'practice-feedback-retry'
+    spaceId: string
+    requestId: string
+    question?: PracticeQuestion
+  }
+  | {
+    action: 'practice-flag'
+    spaceId: string
+    requestId: string
+    flaggedForReview?: boolean
+    stillHasDoubt?: boolean
+    doubtNote?: string | null
+  }
+  | { action: 'practice-view'; spaceId: string; lessonId: string }
+  | { action: 'practice-complete'; spaceId: string; lessonId: string }
+  | { action: 'supplement-list'; spaceId: string }
+  | {
+    action: 'supplement-bookmark'
+    spaceId: string
+    id?: string
+    title: string
+    question: string
+    source: SupplementSource
+    returnPoint: SupplementReturnPoint | null
+  }
+  | { action: 'supplement-session-bind'; spaceId: string; supplementId: string; sessionId: string }
+  | { action: 'supplement-resolve'; spaceId: string; supplementId: string }
+  | { action: 'supplement-reopen'; spaceId: string; supplementId: string }
+  | { action: 'supplement-lecture-list'; spaceId: string; supplementId: string }
+  | { action: 'supplement-lecture-read'; spaceId: string; supplementId: string; path: string }
+  | {
+    action: 'supplement-practice-submit'
+    spaceId: string
+    supplementId: string
+    requestId: string
+    lessonId: string
+    contentVersion: string
+    answer: string
+    questionId?: string
+    question?: PracticeQuestion
+    sourceExcerpt?: string | null
+  }
+  | { action: 'supplement-practice-view'; spaceId: string; supplementId: string; lessonId: string }
+  | { action: 'supplement-practice-complete'; spaceId: string; supplementId: string; lessonId: string }
+  | { action: 'checkpoint-read'; spaceId: string }
+  | { action: 'checkpoint-save-main'; spaceId: string; checkpoint: MainCheckpointInput }
+  | { action: 'checkpoint-save-browse'; spaceId: string; browse: BrowsePositionInput }
+  | { action: 'checkpoint-save-supplement'; spaceId: string; activeSupplementId: string | null; checkpoint?: SupplementCheckpointInput | null }
+  | { action: 'checkpoint-relink'; spaceId: string; target: 'main' | 'supplement'; supplementId?: string; newPath: string }
   | LinkResolveCommand
+
+export interface CheckpointReadView {
+  record: CheckpointRecord
+  mainSource: ResolvedCheckpointSource | null
+}
+
+export interface LessonAdvanceView {
+  plan: import('./course-plan.ts').Draft
+  nextLessonId: string | null
+  completed: boolean
+  finished: boolean
+  alreadyCompleted: boolean
+}
+
+export type PracticeSubmitCommand = Extract<ClassroomCommand, { action: 'practice-submit' }>
+export type PracticeFeedbackRetryCommand = Extract<ClassroomCommand, { action: 'practice-feedback-retry' }>
+export type PracticeFlagCommand = Extract<ClassroomCommand, { action: 'practice-flag' }>
+export type SupplementBookmarkCommand = Extract<ClassroomCommand, { action: 'supplement-bookmark' }>
+export type SupplementPracticeSubmitCommand = Extract<ClassroomCommand, { action: 'supplement-practice-submit' }>
+export type { SupplementItem, SupplementRecord, SupplementReturnPoint, SupplementSource }
+
+export interface PracticeAttemptResultView {
+  attempt: PracticeAttempt
+  record: PracticeRecord
+  deduplicated: boolean
+}
 
 export type LayoutSaveCommand = Extract<ClassroomCommand, { action: 'layout-save' }>
 export type TopicSaveCommand = Extract<ClassroomCommand, { action: 'topic-save' }>

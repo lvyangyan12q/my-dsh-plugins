@@ -1,3 +1,4 @@
+import { CourseMap } from './course-map.tsx'
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import {
   canvasFileName,
@@ -25,12 +26,15 @@ export interface CanvasOpenTarget {
 }
 
 export interface CanvasZoneProps {
+  active?: boolean
   client: ClassroomClient
   space: ClassroomSpaceView
   /** Absolute knowledge-vault root, used to build the Obsidian open link. */
   vaultPath: string | null
   busy: boolean
   onOpenTarget: (target: CanvasOpenTarget) => void
+  /** Optional handler to open a supplement directly from a course-map link. */
+  onOpenSupplement?: (supplementId: string) => void
   /** Public DSH native open seam; absent when this Host exposes no Remote. */
   nativeOpen?: NativeOpenSeam
 }
@@ -269,6 +273,12 @@ function edgeText(edge: CanvasEdgeView): string {
  * are always visible.
  */
 export function CanvasZone(props: CanvasZoneProps) {
+  return <CourseMap client={props.client} spaceId={props.space.id} active={props.active ?? true} onOpenSupplement={props.onOpenSupplement}>
+    <HandCanvas {...props} />
+  </CourseMap>
+}
+
+function HandCanvas(props: CanvasZoneProps) {
   const { client, space, vaultPath, busy, onOpenTarget, nativeOpen } = props
   const spaceId = space.id
   const [load, setLoad] = useState<LoadState>({ status: 'loading' })
@@ -382,11 +392,11 @@ export function CanvasZone(props: CanvasZoneProps) {
   })
 
   return (
-    <section className="lc-canvas" aria-label="课程脉络">
+    <section className="lc-canvas" aria-label={props.client.readPlan ? "手绘画布" : "课程脉络"}>
       <style>{canvasStyles}</style>
       <div className="lc-canvas-head">
         <div>
-          <h2>课程脉络</h2>
+          <h2>手绘画布</h2>
           <p className="lc-canvas-path">脉络文件：<code>{absolutePath ?? expectedPath}</code></p>
         </div>
         <div className="lc-canvas-tools">

@@ -62,3 +62,9 @@ test('runtime 以浏览器实际 range 值初始化参数与显示，避免 step
   assert.match(experimentRuntimeSource, /values\[parameter\.name\] = initial/)
   assert.match(experimentRuntimeSource, /String\(initial\)/)
 })
+
+test('runtime 尊重减少动态效果设置并在除零时解释原因', () => {
+  const html = buildExperimentSrcdoc(spec)
+  assert.match(html, /prefers-reduced-motion:\s*reduce/)
+  assert.match(experimentRuntimeSource, /分母为零/)
+})

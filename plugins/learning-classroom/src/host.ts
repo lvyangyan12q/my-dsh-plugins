@@ -1,6 +1,43 @@
+import { revisedPlan, checkOrder } from './plan-revision.ts'
+import { nextIncompleteLesson, revisionSchema, validatePlan, type CoursePlan, type PlanSubmission } from './course-plan.ts'
+import {
+  createEmptyPracticeRecord,
+  flagPracticeAttempt,
+  markLessonCompleted,
+  markLessonViewed,
+  maxPracticeBytes,
+  parsePracticeRecord,
+  practiceFileName,
+  practiceQuestionSchema,
+  recordPracticeAttempt,
+  resolvePracticeQuestion,
+  retryPracticeFeedback,
+  type PracticeRecord,
+} from './practice.ts'
+import {
+  bindSupplementSession as bindSupplementSessionRecord,
+  bookmarkSupplement as bookmarkSupplementRecord,
+  createEmptySupplementRecord,
+  markSupplementLessonCompleted,
+  markSupplementLessonViewed,
+  maxSupplementBytes,
+  parseSupplementRecord,
+  recordSupplementPractice,
+  reopenSupplement as reopenSupplementRecord,
+  resolveSupplement as resolveSupplementRecord,
+  supplementFileName,
+  supplementIdSchema,
+  supplementLectureFolder,
+  supplementReturnPointSchema,
+  supplementSourceSchema,
+  type SupplementItem,
+  type SupplementRecord,
+} from './supplement.ts'
 import { createHash, randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { link, lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { z } from 'zod'
 import {
@@ -10,9 +47,26 @@ import {
   classifyCanvasTarget,
   parseCanvasDocument,
 } from './canvas.ts'
+import {
+  browsePositionSchema,
+  checkpointFileName,
+  createEmptyCheckpointRecord,
+  mainCheckpointSchema,
+  maxCheckpointBytes,
+  parseCheckpointRecord,
+  relinkCheckpointSource,
+  resolveCheckpointSource,
+  supplementCheckpointSchema,
+  updateBrowsePosition,
+  updateMainCheckpoint,
+  updateSupplementCheckpoint,
+  type CheckpointFileEntry,
+  type CheckpointRecord,
+} from './checkpoint.ts'
 import type {
   CanvasReadView,
   CanvasTargetView,
+  CheckpointReadView,
   ClassroomLectureView,
   ClassroomSpaceView,
   ClassroomView,
@@ -21,10 +75,12 @@ import type {
   LectureCandidateView,
   LectureListView,
   LectureReadView,
+  LessonAdvanceView,
   LinkResolveView,
   NoteDocumentView,
   NoteListView,
   NoteSaveView,
+  PracticeAttemptResultView,
   SummaryView,
   TopicView,
 } from './contract.ts'
@@ -102,18 +158,25 @@ const generationStagingSuffix = '.learning-classroom.tmp'
 const knownActions = [
   'vault-choose', 'space-create', 'space-open', 'session-open',
   'lecture-list', 'lecture-read', 'lecture-candidates', 'lecture-link', 'lecture-unlink',
-  'topic-read', 'topic-save', 'summary-read', 'summary-save',
+  'lesson-start', 'lesson-stop', 'lesson-complete', 'lesson-skip', 'lesson-pause', 'lesson-resume', 'plan-relink', 'plan-revise', 'plan-start', 'plan-read', 'topic-read', 'topic-save', 'summary-read', 'summary-save',
   'position-save', 'note-select',
   'note-list', 'note-read', 'note-save', 'canvas-read', 'layout-save',
+  'practice-read', 'practice-submit', 'practice-feedback-retry', 'practice-flag', 'practice-view', 'practice-complete',
+  'supplement-list', 'supplement-bookmark', 'supplement-session-bind', 'supplement-resolve', 'supplement-reopen',
+  'supplement-lecture-list', 'supplement-lecture-read',
+  'supplement-practice-submit', 'supplement-practice-view', 'supplement-practice-complete',
+  'checkpoint-read', 'checkpoint-save-main', 'checkpoint-save-browse', 'checkpoint-save-supplement', 'checkpoint-relink',
   'link-resolve',
 ] as const
 
 const commandSchema = z.discriminatedUnion('action', [
+  revisionSchema,
   z.object({ action: z.literal('vault-choose'), path: z.string().min(1).max(4096) }).strict(),
   z.object({
     action: z.literal('space-create'),
     title: z.string().min(1).max(120),
     goal: z.string().max(maxTopicBytes).optional(),
+    vaultPath: z.string().min(1).max(4096).optional(),
   }).strict(),
   z.object({ action: z.literal('space-open'), spaceId: z.string().min(1).max(64) }).strict(),
   z.object({
@@ -122,10 +185,28 @@ const commandSchema = z.discriminatedUnion('action', [
     sessionId: z.string().trim().min(1).max(200),
   }).strict(),
   z.object({ action: z.literal('lecture-list'), spaceId: z.string().min(1).max(64) }).strict(),
-  z.object({ action: z.literal('lecture-read'), spaceId: z.string().min(1).max(64), path: z.string().min(1).max(400) }).strict(),
+  z.object({ action: z.literal('lecture-read'), spaceId: z.string().min(1).max(64), path: z.string().min(1).max(400), preview: z.boolean().optional() }).strict(),
   z.object({ action: z.literal('lecture-candidates'), spaceId: z.string().min(1).max(64) }).strict(),
   z.object({ action: z.literal('lecture-link'), spaceId: z.string().min(1).max(64), path: z.string().min(1).max(400) }).strict(),
   z.object({ action: z.literal('lecture-unlink'), spaceId: z.string().min(1).max(64), path: z.string().min(1).max(400) }).strict(),
+  z.strictObject({ action: z.literal('plan-relink'), spaceId: z.string().min(1).max(64), requestId: z.uuid(),
+    version: z.int().positive(), lessonId: z.string().min(1).max(64), path: z.string().min(1).max(400) }),
+  z.strictObject({ action: z.literal('plan-read'), spaceId: z.string().min(1).max(64) }),
+  z.strictObject({ action: z.literal('lesson-start'), spaceId: z.string().min(1).max(64),
+    lessonId: z.string().min(1).max(64), requestId: z.uuid(), version: z.int().positive(), previous: z.uuid().nullable() }),
+  z.strictObject({ action: z.literal('lesson-stop'), spaceId: z.string().min(1).max(64),
+    lessonId: z.string().min(1).max(64), requestId: z.uuid(), version: z.int().positive(), lessonRequestId: z.uuid() }),
+  z.strictObject({ action: z.literal('lesson-complete'), spaceId: z.string().min(1).max(64),
+    lessonId: z.string().min(1).max(64), requestId: z.uuid(), version: z.int().positive(), previous: z.uuid().nullable() }),
+  z.strictObject({ action: z.literal('lesson-skip'), spaceId: z.string().min(1).max(64),
+    lessonId: z.string().min(1).max(64), requestId: z.uuid(), version: z.int().positive(), previous: z.uuid().nullable() }),
+  z.strictObject({ action: z.literal('lesson-pause'), spaceId: z.string().min(1).max(64),
+    lessonId: z.string().min(1).max(64), requestId: z.uuid(), version: z.int().positive(),
+    stage: z.string().trim().min(1).max(2000), feedback: z.string().max(2000).optional(),
+    todos: z.array(z.string().trim().min(1).max(2000)).max(50).optional() }),
+  z.strictObject({ action: z.literal('lesson-resume'), spaceId: z.string().min(1).max(64),
+    requestId: z.uuid(), version: z.int().positive() }),
+  z.strictObject({ action: z.literal('plan-start'), spaceId: z.string().min(1).max(64), previous: z.uuid().nullable() }),
   z.object({ action: z.literal('topic-read'), spaceId: z.string().min(1).max(64) }).strict(),
   z.object({
     action: z.literal('topic-save'),
@@ -168,6 +249,123 @@ const commandSchema = z.discriminatedUnion('action', [
     overwrite: z.boolean().optional(),
   }).strict(),
   z.object({ action: z.literal('canvas-read'), spaceId: z.string().min(1).max(64) }).strict(),
+  z.object({ action: z.literal('practice-read'), spaceId: z.string().min(1).max(64) }).strict(),
+  z.object({
+    action: z.literal('practice-submit'),
+    spaceId: z.string().min(1).max(64),
+    requestId: z.uuid(),
+    lessonId: z.string().trim().min(1).max(400),
+    questionId: z.string().trim().min(1).max(120),
+    contentVersion: z.string().trim().min(1).max(200),
+    answer: z.string().max(200),
+    sourceExcerpt: z.string().max(2000).nullable().optional(),
+    simulateFeedbackFailure: z.boolean().optional(),
+    question: practiceQuestionSchema.optional(),
+  }).strict(),
+  z.object({
+    action: z.literal('practice-feedback-retry'),
+    spaceId: z.string().min(1).max(64),
+    requestId: z.uuid(),
+    question: practiceQuestionSchema.optional(),
+  }).strict(),
+  z.object({
+    action: z.literal('practice-flag'),
+    spaceId: z.string().min(1).max(64),
+    requestId: z.uuid(),
+    flaggedForReview: z.boolean().optional(),
+    stillHasDoubt: z.boolean().optional(),
+    doubtNote: z.string().max(1000).nullable().optional(),
+  }).strict(),
+  z.object({ action: z.literal('practice-view'), spaceId: z.string().min(1).max(64), lessonId: z.string().trim().min(1).max(400) }).strict(),
+  z.object({ action: z.literal('practice-complete'), spaceId: z.string().min(1).max(64), lessonId: z.string().trim().min(1).max(400) }).strict(),
+  z.object({ action: z.literal('supplement-list'), spaceId: z.string().min(1).max(64) }).strict(),
+  z.object({
+    action: z.literal('supplement-bookmark'),
+    spaceId: z.string().min(1).max(64),
+    id: supplementIdSchema.optional(),
+    title: z.string().trim().min(1).max(160),
+    question: z.string().trim().min(1).max(4000),
+    source: supplementSourceSchema,
+    returnPoint: supplementReturnPointSchema.nullable(),
+  }).strict(),
+  z.object({
+    action: z.literal('supplement-session-bind'),
+    spaceId: z.string().min(1).max(64),
+    supplementId: supplementIdSchema,
+    sessionId: z.string().trim().min(1).max(200),
+  }).strict(),
+  z.object({
+    action: z.literal('supplement-resolve'),
+    spaceId: z.string().min(1).max(64),
+    supplementId: supplementIdSchema,
+  }).strict(),
+  z.object({
+    action: z.literal('supplement-reopen'),
+    spaceId: z.string().min(1).max(64),
+    supplementId: supplementIdSchema,
+  }).strict(),
+  z.object({
+    action: z.literal('supplement-lecture-list'),
+    spaceId: z.string().min(1).max(64),
+    supplementId: supplementIdSchema,
+  }).strict(),
+  z.object({
+    action: z.literal('supplement-lecture-read'),
+    spaceId: z.string().min(1).max(64),
+    supplementId: supplementIdSchema,
+    path: z.string().min(1).max(400),
+  }).strict(),
+  z.object({
+    action: z.literal('supplement-practice-submit'),
+    spaceId: z.string().min(1).max(64),
+    supplementId: supplementIdSchema,
+    requestId: z.uuid(),
+    lessonId: z.string().trim().min(1).max(400),
+    contentVersion: z.string().trim().min(1).max(200),
+    answer: z.string().max(200),
+    questionId: z.string().trim().min(1).max(120).optional(),
+    question: practiceQuestionSchema.optional(),
+    sourceExcerpt: z.string().max(2000).nullable().optional(),
+  }).strict(),
+  z.object({
+    action: z.literal('supplement-practice-view'),
+    spaceId: z.string().min(1).max(64),
+    supplementId: supplementIdSchema,
+    lessonId: z.string().trim().min(1).max(400),
+  }).strict(),
+  z.object({
+    action: z.literal('supplement-practice-complete'),
+    spaceId: z.string().min(1).max(64),
+    supplementId: supplementIdSchema,
+    lessonId: z.string().trim().min(1).max(400),
+  }).strict(),
+  z.object({
+    action: z.literal('checkpoint-read'),
+    spaceId: z.string().min(1).max(64),
+  }).strict(),
+  z.object({
+    action: z.literal('checkpoint-save-main'),
+    spaceId: z.string().min(1).max(64),
+    checkpoint: mainCheckpointSchema.omit({ updatedAt: true }),
+  }).strict(),
+  z.object({
+    action: z.literal('checkpoint-save-browse'),
+    spaceId: z.string().min(1).max(64),
+    browse: browsePositionSchema.omit({ updatedAt: true }),
+  }).strict(),
+  z.object({
+    action: z.literal('checkpoint-save-supplement'),
+    spaceId: z.string().min(1).max(64),
+    activeSupplementId: supplementIdSchema.nullable(),
+    checkpoint: supplementCheckpointSchema.omit({ updatedAt: true }).nullable().optional(),
+  }).strict(),
+  z.object({
+    action: z.literal('checkpoint-relink'),
+    spaceId: z.string().min(1).max(64),
+    target: z.enum(['main', 'supplement']),
+    supplementId: supplementIdSchema.optional(),
+    newPath: z.string().min(1).max(400),
+  }).strict(),
   z.object({
     action: z.literal('link-resolve'),
     spaceId: z.string().min(1).max(64),
@@ -178,6 +376,7 @@ const commandSchema = z.discriminatedUnion('action', [
 
 export interface ClassroomHostOptions {
   store: ClassroomStateStore
+  homeDir?: string
   probe?: VaultProbe
   /** Same-origin gate supplied by the DSH connection service in production. */
   rejection?: (req: IncomingMessage) => number | undefined
@@ -194,6 +393,7 @@ export interface ClassroomHost {
    * Persist one teacher-authored lecture or experiment. The Session id is the
    * real executing identity, never a model-supplied topic id.
    */
+  writePlan(sessionId: string, input: PlanSubmission, signal: AbortSignal): Promise<{ requestId: string }>
   writeGenerated(
     sessionId: string,
     kind: 'lecture' | 'experiment',
@@ -220,6 +420,7 @@ function contentVersion(content: string): string {
 /** Host-side classroom application: state, vault validation and the HTTP seam. */
 export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
   const { store } = options
+  const suggestedVaultPath = join(options.homeDir ?? homedir(), '学习课堂')
   const probe = options.probe ?? nodeVaultProbe
   const linkFile = options.linkFile ?? link
   let closed = false
@@ -247,6 +448,7 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
   const view = async (state: ClassroomState = store.read()): Promise<ClassroomView> => {
     if (state.vaultPath === null) {
       return {
+        suggestedVaultPath,
         vault: { path: null, status: 'unset', reason: null, hint: unsetVaultHint },
         spaces: spaceViews(null, state.spaces),
         currentSpaceId: state.currentSpaceId,
@@ -291,11 +493,32 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
     }
   }
 
-  const createSpace = (title: string, goal?: string): Promise<ClassroomView> => enqueue(async () => {
+  const createSpace = (title: string, goal?: string, vaultPath?: string): Promise<ClassroomView> => enqueue(async () => {
     const state = store.read()
-    const root = await requireVault(state)
     const directory = spaceDirectoryName(title)
+    if (state.vaultPath !== null && vaultPath !== undefined && state.vaultPath !== vaultPath) {
+      throw new ClassroomError('vault-unavailable', '知识文件库已更换，请重新选择保存位置。', 409)
+    }
+    // Only create the exact host suggestion. Custom vaults must already exist.
+    if (state.vaultPath === null && vaultPath === suggestedVaultPath) {
+      try {
+        await mkdir(suggestedVaultPath)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+          throw new ClassroomError('vault-unwritable', '无法创建建议目录，请更换知识文件库。', 409)
+        }
+      }
+      if ((await lstat(suggestedVaultPath)).isSymbolicLink()) {
+        throw new ClassroomError('vault-unavailable', '建议目录是链接，请选择实际保存位置。', 409)
+      }
+    }
+    const root = state.vaultPath === null && vaultPath !== undefined
+      ? await inspectVaultRoot(vaultPath, probe)
+      : await requireVault(state)
     const existing = state.spaces.find(space => space.directory === directory)
+    if (existing !== undefined && vaultPath !== undefined) {
+      throw new ClassroomError('space-directory-exists', '已有同名主题，请在「补充信息」里更改学习空间名称，或打开已有主题继续学习。', 409)
+    }
     if (existing !== undefined) return view(state)
     if (goal !== undefined && Buffer.byteLength(goal, 'utf8') > maxTopicBytes) {
       throw new ClassroomError('topic-too-large', `学习目标超过 ${Math.round(maxTopicBytes / 1024)} KB 上限。`, 413)
@@ -344,7 +567,7 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
       layout: defaultLayout(),
       readingPosition: { path: null, scrollTop: 0 },
     }
-    const next: ClassroomState = { ...state, spaces: [...state.spaces, space], currentSpaceId: space.id }
+    const next: ClassroomState = { ...state, vaultPath: root, spaces: [...state.spaces, space], currentSpaceId: space.id }
     try {
       await store.write(next)
     } catch (error) {
@@ -733,7 +956,7 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
     throw new ClassroomError('lecture-invalid', `该文件尚未关联到本学习空间：${input}`)
   }
 
-  const readLecture = (spaceId: string, inputPath: string): Promise<LectureReadView> => enqueue(async () => {
+  const readLecture = (spaceId: string, inputPath: string, preview = false): Promise<LectureReadView> => enqueue(async () => {
     const state = store.read()
     const root = await requireVault(state)
     const space = spaceOf(state, spaceId)
@@ -777,7 +1000,7 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
     const parsedExperiment = kind === 'experiment' ? readExperimentFile(rawExperiment ?? '') : null
     const experiment = parsedExperiment?.spec ?? null
     const experimentError = parsedExperiment?.error ?? null
-    await saveLectureSelection(state, space, relative)
+    if (!preview) await saveLectureSelection(state, space, relative)
 
     return {
       spaceId: space.id,
@@ -1062,6 +1285,212 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
     return { updatedAt: saved?.mtime.toISOString() ?? new Date().toISOString() }
   }
 
+  const planFile = '课程计划.json'
+  const planCodes = { ...topicFileCodes, label: '课程计划', conflict: 'plan-conflict' }
+  const planLimit = 512 * 1024
+  const loadPlan = async (root: string, space: ClassroomSpace) => {
+    await spaceFolderOf(root, space)
+    const relative = space.directory + '/' + planFile
+    const file = await readKnowledgeFile(await resolveVaultPath(root, relative, probe), relative, planCodes, planLimit)
+    if (!file) return { plan: null, hash: null }
+    let input: unknown
+    try { input = JSON.parse(file.content) } catch { throw new ClassroomError('plan-invalid', '课程计划.json 格式错误，请检查文件。') }
+    return { plan: validatePlan(input, space.id), hash: contentVersion(file.content) }
+  }
+
+  const savePlan = (root: string, space: ClassroomSpace, plan: CoursePlan, hash: string | null) =>
+    saveKnowledgeFile(root, space, planFile, JSON.stringify(plan, null, 2), hash, planCodes, planLimit)
+
+  const practiceCodes = { ...topicFileCodes, label: '练习记录', conflict: 'practice-conflict' }
+  const loadPractice = async (root: string, space: ClassroomSpace): Promise<{ record: PracticeRecord; hash: string | null }> => {
+    await spaceFolderOf(root, space)
+    const relative = space.directory + '/' + practiceFileName
+    const file = await readKnowledgeFile(await resolveVaultPath(root, relative, probe), relative, practiceCodes, maxPracticeBytes)
+    if (!file) return { record: createEmptyPracticeRecord(space.id), hash: null }
+    let input: unknown
+    try { input = JSON.parse(file.content) } catch { throw new ClassroomError('practice-invalid', '练习记录.json 格式错误，请检查文件。') }
+    return { record: parsePracticeRecord(input, space.id), hash: contentVersion(file.content) }
+  }
+  const savePractice = (root: string, space: ClassroomSpace, record: PracticeRecord, hash: string | null) =>
+    saveKnowledgeFile(root, space, practiceFileName, JSON.stringify(record, null, 2), hash, practiceCodes, maxPracticeBytes)
+
+  const checkpointCodes = { ...topicFileCodes, label: '断点记录', conflict: 'checkpoint-conflict' }
+  const loadCheckpoints = async (root: string, space: ClassroomSpace): Promise<{ record: CheckpointRecord; hash: string | null }> => {
+    await spaceFolderOf(root, space)
+    const relative = space.directory + '/' + checkpointFileName
+    const file = await readKnowledgeFile(await resolveVaultPath(root, relative, probe), relative, checkpointCodes, maxCheckpointBytes)
+    if (!file) return { record: createEmptyCheckpointRecord(space.id), hash: null }
+    return { record: parseCheckpointRecord(file.content, space.id), hash: contentVersion(file.content) }
+  }
+  const saveCheckpoints = (root: string, space: ClassroomSpace, record: CheckpointRecord, hash: string | null) =>
+    saveKnowledgeFile(root, space, checkpointFileName, JSON.stringify(record, null, 2), hash, checkpointCodes, maxCheckpointBytes)
+
+  const buildCheckpointView = async (root: string, space: ClassroomSpace, record: CheckpointRecord): Promise<CheckpointReadView> => {
+    const mainPath = record.main?.lecturePath ?? null
+    if (!mainPath) return { record, mainSource: null }
+    const { found } = await readLectureFolder(root, space)
+    const availableFiles: CheckpointFileEntry[] = []
+    for (const row of found) {
+      let version: string | null = null
+      if (row.kind === 'markdown' && row.relative === mainPath) {
+        const target = join(root, space.directory, row.relative)
+        const body = await readFile(target, 'utf8').catch(() => null)
+        version = body === null ? null : contentVersion(body)
+      }
+      availableFiles.push({
+        path: row.relative,
+        version,
+      })
+    }
+    for (const rel of space.linkedLectures ?? []) {
+      if (availableFiles.some(item => item.path === rel)) continue
+      try {
+        const target = await resolveSpaceFile(root, space, rel)
+        const info = await stat(target)
+        if (!info.isFile()) continue
+        let version: string | null = null
+        if (rel === mainPath && lectureFileKind(rel.split('/').pop() ?? '') === 'markdown') {
+          const body = await readFile(target, 'utf8').catch(() => null)
+          version = body === null ? null : contentVersion(body)
+        }
+        availableFiles.push({
+          path: rel,
+          version,
+        })
+      } catch {
+        // Skip missing linked files.
+      }
+    }
+    const mainSource = resolveCheckpointSource(
+      {
+        path: mainPath,
+        version: record.main?.lectureVersion ?? null,
+        excerpt: record.main?.sourceExcerpt ?? null,
+      },
+      availableFiles,
+    )
+    return { record, mainSource }
+  }
+
+  const boundSupplementSessions = new Set<string>()
+  const hydratedSupplementSpaces = new Set<string>()
+  const hydrateSupplementSessionsSync = (state: ClassroomState): void => {
+    const root = state.vaultPath
+    if (!root) return
+    for (const space of state.spaces) {
+      const key = `${root}\0${space.id}\0${space.directory}`
+      if (hydratedSupplementSpaces.has(key)) continue
+      hydratedSupplementSpaces.add(key)
+      try {
+        const target = join(root, space.directory, supplementFileName)
+        if (!pathInside(root, target)) continue
+        const raw = readFileSync(target, 'utf8')
+        if (Buffer.byteLength(raw, 'utf8') > maxSupplementBytes) continue
+        const record = parseSupplementRecord(raw, space.id)
+        for (const item of record.items) {
+          if (item.sessionId !== null) boundSupplementSessions.add(item.sessionId)
+        }
+      } catch {
+        // Missing or unreadable supplement record means no bindings for this space yet.
+      }
+    }
+  }
+  const supplementCodes = { ...topicFileCodes, label: '课外课堂', conflict: 'supplement-conflict' }
+  const loadSupplements = async (root: string, space: ClassroomSpace): Promise<{ record: SupplementRecord; hash: string | null }> => {
+    await spaceFolderOf(root, space)
+    const relative = space.directory + '/' + supplementFileName
+    const file = await readKnowledgeFile(await resolveVaultPath(root, relative, probe), relative, supplementCodes, maxSupplementBytes)
+    if (!file) return { record: createEmptySupplementRecord(space.id), hash: null }
+    const record = parseSupplementRecord(file.content, space.id)
+    for (const item of record.items) {
+      if (item.sessionId !== null) boundSupplementSessions.add(item.sessionId)
+    }
+    return { record, hash: contentVersion(file.content) }
+  }
+  const saveSupplements = async (root: string, space: ClassroomSpace, record: SupplementRecord, hash: string | null) => {
+    await saveKnowledgeFile(root, space, supplementFileName, JSON.stringify(record, null, 2), hash, supplementCodes, maxSupplementBytes)
+    for (const item of record.items) {
+      if (item.sessionId !== null) boundSupplementSessions.add(item.sessionId)
+    }
+  }
+
+  type ToolSessionTarget =
+    | { kind: 'main'; space: ClassroomSpace }
+    | { kind: 'supplement'; space: ClassroomSpace; supplement: SupplementItem }
+
+  /**
+   * Resolve the real executing Session id across ALL learning spaces and ALL
+   * supplement classrooms from disk. Unbound and ambiguous bindings are refused
+   * before any path or content is considered.
+   */
+  const resolveToolSession = async (state: ClassroomState, root: string, sessionId: string): Promise<ToolSessionTarget> => {
+    const matches: ToolSessionTarget[] = []
+    for (const space of state.spaces) {
+      if (space.sessionId === sessionId) matches.push({ kind: 'main', space })
+      try {
+        const { record } = await loadSupplements(root, space)
+        for (const item of record.items) {
+          if (item.sessionId === sessionId) matches.push({ kind: 'supplement', space, supplement: item })
+        }
+      } catch (error) {
+        if (error instanceof ClassroomError && error.code === 'space-unavailable') continue
+        throw error
+      }
+    }
+    if (matches.length === 0) {
+      throw new ClassroomError(
+        'session-unbound',
+        '这个老师会话还没有绑定到学习空间，不能生成讲义或实验。请先在课堂里打开老师会话并保存绑定。',
+        409,
+      )
+    }
+    if (matches.length > 1) {
+      throw new ClassroomError(
+        'session-ambiguous',
+        '同一个老师会话绑定了多个学习空间或课堂，已拒绝写入；请重新绑定后再试。',
+        409,
+      )
+    }
+    return matches[0]
+  }
+
+  const startPlan = (spaceId: string, previous: string | null) => enqueue(async () => {
+    const state = store.read()
+    const root = await requireVault(state)
+    const space = spaceOf(state, spaceId)
+    const { plan, hash } = await loadPlan(root, space)
+    if (plan?.status === 'draft' || (plan?.requestId ?? null) !== previous) {
+      throw new ClassroomError('plan-conflict', '排课状态已更新，请重新读取课表。', 409)
+    }
+    const relative = space.directory + '/' + topicGoalFileName
+    const goal = (await readKnowledgeFile(await resolveVaultPath(root, relative, probe), relative, topicFileCodes, maxTopicBytes))?.content
+    if (!goal?.trim()) throw new ClassroomError('plan-goal', '请先保存学习目标。')
+    const pending: CoursePlan = { status: 'pending', requestId: randomUUID(), spaceId, goal, version: 1 }
+    await savePlan(root, space, pending, hash)
+    return pending
+  })
+
+  const writePlan: ClassroomHost['writePlan'] = (sessionId, input, signal) => enqueue(async () => {
+    const state = store.read()
+    const root = await requireVault(state)
+    const target = await resolveToolSession(state, root, sessionId)
+    if (target.kind !== 'main') {
+      throw new ClassroomError('cross-classroom-write', '课外课堂会话不能修改主课课程计划，已拒绝跨课堂写入。', 409)
+    }
+    const space = target.space
+    const { plan, hash } = await loadPlan(root, space)
+    if (!plan || plan.requestId !== input.requestId) throw new ClassroomError('plan-stale', '排课请求已过期。', 409)
+    if (plan.status === 'pending') {
+      const draft = validatePlan({
+        ...plan, status: 'draft', finalTask: input.finalTask, rationale: input.rationale,
+        lessons: input.lessons.map(row => ({ ...row, lecturePath: null })),
+      }, space.id)
+      signal.throwIfAborted()
+      await savePlan(root, space, draft, hash)
+    }
+    return { requestId: plan.requestId }
+  })
+
   const readTopic = (spaceId: string): Promise<TopicView> => enqueue(async () => {
     const state = store.read()
     const root = await requireVault(state)
@@ -1240,7 +1669,11 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
   const hasBoundSession = (sessionId: string): boolean => {
     if (typeof sessionId !== 'string' || sessionId.trim() === '') return false
     try {
-      return store.read().spaces.some(space => space.sessionId === sessionId)
+      const state = store.read()
+      if (state.spaces.some(space => space.sessionId === sessionId)) return true
+      if (boundSupplementSessions.has(sessionId)) return true
+      hydrateSupplementSessionsSync(state)
+      return boundSupplementSessions.has(sessionId)
     } catch {
       return false
     }
@@ -1281,7 +1714,8 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
   ): Promise<GeneratedContentView> => enqueue(async () => {
     const state = store.read()
     const root = await requireVault(state)
-    const space = spaceOfSession(state, sessionId)
+    const sessionTarget = await resolveToolSession(state, root, sessionId)
+    const space = sessionTarget.space
     await spaceFolderOf(root, space)
 
     const ensureLive = (): void => {
@@ -1290,13 +1724,20 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
       }
     }
 
+    if (sessionTarget.kind === 'supplement' && kind === 'lecture' && (draft as LectureDraft).lessonRequestId !== undefined) {
+      throw new ClassroomError('cross-classroom-write', '课外课堂会话不能回应主课排课讲义请求，已拒绝跨课堂写入。', 409)
+    }
+
     let relative: string
     let content: string
     let title: string
     let sources: string[]
     let parameters: ExperimentDraft['parameters']
     try {
-      relative = lectureRelativePath(draft.fileName)
+      const baseRelative = lectureRelativePath(draft.fileName)
+      relative = sessionTarget.kind === 'supplement'
+        ? `${supplementLectureFolder(sessionTarget.supplement.id)}/${baseRelative.slice(lectureFolder.length + 1)}`
+        : baseRelative
       const actualKind = lectureFileKind(relative.split('/').pop() ?? '')
       const expectedKind = kind === 'lecture' ? 'markdown' : 'experiment'
       if (actualKind !== expectedKind) {
@@ -1327,6 +1768,16 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
     }
     if (Buffer.byteLength(content, 'utf8') > lectureReadLimit) {
       throw new ClassroomError('generation-too-large', `生成文件超过 ${Math.round(lectureReadLimit / 1024)} KB 上限，未写入。`, 413)
+    }
+
+    const request = sessionTarget.kind === 'main' && kind === 'lecture' ? (draft as LectureDraft).lessonRequestId : undefined
+    const target = request && await loadPlan(root, space)
+    if (target) {
+      const plan = target.plan
+      if (plan?.status !== 'draft' || !plan.confirmed || plan.lessonRequestId !== request
+        || !plan.lessons.some(row => row.id === plan.activeLessonId && row.lecturePath === null)) {
+        throw new ClassroomError('lesson-stale', '本次讲义请求已过期。', 409)
+      }
     }
 
     // Lexical validation first; all later filesystem work uses the canonical
@@ -1436,6 +1887,13 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
       )
     }
 
+    if (target && target.plan?.status === 'draft') {
+      const plan = target.plan
+      const row = plan.lessons.find(item => item.id === plan.activeLessonId)!
+      row.lecturePath = relative
+      delete plan.lessonRequestId
+      await savePlan(root, space, plan, target.hash)
+    }
     return {
       spaceId: space.id,
       path: relative,
@@ -1776,12 +2234,20 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
     | LectureListView
     | LectureReadView
     | LectureCandidatesView
+    | CoursePlan
+    | LessonAdvanceView
+    | null
     | TopicView
     | SummaryView
     | NoteListView
     | NoteDocumentView
     | NoteSaveView
     | CanvasReadView
+    | PracticeRecord
+    | PracticeAttemptResultView
+    | SupplementRecord
+    | SupplementItem
+    | CheckpointReadView
     | LinkResolveView
   > => {
     const parsed = commandSchema.safeParse(input)
@@ -1795,14 +2261,228 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
     const command = parsed.data
     switch (command.action) {
       case 'vault-choose': return chooseVault(command.path)
-      case 'space-create': return createSpace(command.title, command.goal)
+      case 'space-create': return createSpace(command.title, command.goal, command.vaultPath)
       case 'space-open': return openSpace(command.spaceId)
       case 'session-open': return bindSession(command.spaceId, command.sessionId)
       case 'lecture-list': return listLectures(command.spaceId)
-      case 'lecture-read': return readLecture(command.spaceId, command.path)
+      case 'lecture-read': return readLecture(command.spaceId, command.path, command.preview)
       case 'lecture-candidates': return listCandidates(command.spaceId)
       case 'lecture-link': return linkLecture(command.spaceId, command.path)
       case 'lecture-unlink': return unlinkLecture(command.spaceId, command.path)
+      case 'lesson-start': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { plan, hash } = await loadPlan(root, space)
+        if (plan?.status !== 'draft' || plan.requestId !== command.requestId || plan.version !== command.version
+          || (plan.lessonRequestId ?? null) !== command.previous) {
+          throw new ClassroomError('lesson-conflict', '课程状态已更新，请重新读取课表。', 409)
+        }
+        const row = plan.lessons.find(item => item.id === command.lessonId)
+        if (!row || (!plan.confirmed && row !== plan.lessons[0])) {
+          throw new ClassroomError('lesson-invalid', '请先从课表第一课开始。')
+        }
+        plan.confirmed = true
+        plan.activeLessonId = row.id
+        delete plan.paused
+        if (row.lecturePath) delete plan.lessonRequestId
+        else plan.lessonRequestId = randomUUID()
+        await savePlan(root, space, plan, hash)
+        return plan
+      })
+      case 'lesson-stop': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { plan, hash } = await loadPlan(root, space)
+        if (plan?.status !== 'draft' || plan.requestId !== command.requestId || plan.version !== command.version) {
+          throw new ClassroomError('lesson-conflict', '课程状态已更新，请重新读取课表。', 409)
+        }
+        if (plan.lessonRequestId === command.lessonRequestId && plan.activeLessonId === command.lessonId) {
+          delete plan.lessonRequestId
+          await savePlan(root, space, plan, hash)
+        }
+        return plan
+      })
+      case 'lesson-complete': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { plan, hash } = await loadPlan(root, space)
+        if (plan?.status !== 'draft' || !plan.confirmed || plan.requestId !== command.requestId || plan.version !== command.version
+          || (plan.lessonRequestId ?? null) !== command.previous) {
+          throw new ClassroomError('lesson-conflict', '课程状态已更新，请重新读取课表。', 409)
+        }
+        const row = plan.lessons.find(item => item.id === command.lessonId)
+        if (!row) throw new ClassroomError('lesson-invalid', '未找到要完成的课节。')
+        const completed = plan.completedLessonIds ?? []
+        const alreadyCompleted = completed.includes(row.id)
+        if (alreadyCompleted) {
+          // Idempotent repeat / concurrent view completion: never overwrite
+          // activeLessonId or regenerate lessonRequestId.
+          return {
+            plan,
+            nextLessonId: plan.finished ? null : (plan.activeLessonId ?? nextIncompleteLesson(plan, row.id)?.id ?? null),
+            completed: true,
+            finished: Boolean(plan.finished),
+            alreadyCompleted: true,
+          }
+        }
+        plan.completedLessonIds = [...completed, row.id]
+        if (plan.skippedLessonIds?.includes(row.id)) {
+          plan.skippedLessonIds = plan.skippedLessonIds.filter(id => id !== row.id)
+        }
+        delete plan.paused
+        const next = nextIncompleteLesson(plan, row.id)
+        if (next) {
+          plan.activeLessonId = next.id
+          plan.finished = false
+          if (next.lecturePath) delete plan.lessonRequestId
+          else plan.lessonRequestId = randomUUID()
+        } else {
+          plan.finished = true
+          delete plan.lessonRequestId
+        }
+        await savePlan(root, space, plan, hash)
+        const practiceState = await loadPractice(root, space)
+        let nextPractice = markLessonCompleted(practiceState.record, row.id)
+        if (row.lecturePath) nextPractice = markLessonCompleted(nextPractice, row.lecturePath)
+        if (nextPractice !== practiceState.record) {
+          await savePractice(root, space, nextPractice, practiceState.hash)
+        }
+        return {
+          plan,
+          nextLessonId: next?.id ?? null,
+          completed: true,
+          finished: !next,
+          alreadyCompleted,
+        }
+      })
+      case 'lesson-skip': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { plan, hash } = await loadPlan(root, space)
+        if (plan?.status !== 'draft' || !plan.confirmed || plan.requestId !== command.requestId || plan.version !== command.version
+          || (plan.lessonRequestId ?? null) !== command.previous) {
+          throw new ClassroomError('lesson-conflict', '课程状态已更新，请重新读取课表。', 409)
+        }
+        const row = plan.lessons.find(item => item.id === command.lessonId)
+        if (!row) throw new ClassroomError('lesson-invalid', '未找到要跳过的课节。')
+        const completed = plan.completedLessonIds ?? []
+        if (!completed.includes(row.id)) {
+          const skipped = plan.skippedLessonIds ?? []
+          if (!skipped.includes(row.id)) {
+            plan.skippedLessonIds = [...skipped, row.id]
+          }
+        }
+        delete plan.paused
+        const next = nextIncompleteLesson(plan, row.id)
+        if (next) {
+          plan.activeLessonId = next.id
+          if (next.lecturePath) delete plan.lessonRequestId
+          else plan.lessonRequestId = randomUUID()
+        } else {
+          delete plan.lessonRequestId
+        }
+        plan.finished = false
+        await savePlan(root, space, plan, hash)
+        return {
+          plan,
+          nextLessonId: next?.id ?? null,
+          completed: false,
+          finished: false,
+          alreadyCompleted: false,
+        }
+      })
+      case 'lesson-pause': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { plan, hash } = await loadPlan(root, space)
+        if (plan?.status !== 'draft' || plan.requestId !== command.requestId || plan.version !== command.version) {
+          throw new ClassroomError('lesson-conflict', '课程状态已更新，请重新读取课表。', 409)
+        }
+        const row = plan.lessons.find(item => item.id === command.lessonId)
+        if (!row) throw new ClassroomError('lesson-invalid', '未找到要暂停的课节。')
+        plan.paused = {
+          lessonId: row.id,
+          stage: command.stage,
+          ...(command.feedback !== undefined ? { feedback: command.feedback } : {}),
+          ...(command.todos !== undefined ? { todos: command.todos } : {}),
+          savedAt: new Date().toISOString(),
+        }
+        await savePlan(root, space, plan, hash)
+        return plan
+      })
+      case 'lesson-resume': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { plan, hash } = await loadPlan(root, space)
+        if (plan?.status !== 'draft' || plan.requestId !== command.requestId || plan.version !== command.version) {
+          throw new ClassroomError('lesson-conflict', '课程状态已更新，请重新读取课表。', 409)
+        }
+        delete plan.paused
+        await savePlan(root, space, plan, hash)
+        return plan
+      })
+      case 'plan-revise': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { plan, hash } = await loadPlan(root, space)
+        if (!plan && !command.base) {
+          const { lectures } = await buildLectureList(state, root, space)
+          const available = new Set(lectures.filter(row => !row.missing).map(row => row.path))
+          for (const row of command.lessons) {
+            if (!row.lecturePath || !available.delete(row.lecturePath)) {
+              throw new ClassroomError('plan-invalid', '请为每一课选择不同的现有讲义：' + row.question)
+            }
+          }
+          const relative = space.directory + '/' + topicGoalFileName
+          const topic = await readKnowledgeFile(await resolveVaultPath(root, relative, probe), relative, topicFileCodes, maxTopicBytes)
+          const goal = topic?.content.trim() || space.title
+          const draft = validatePlan({
+            spaceId: space.id, requestId: randomUUID(), status: 'draft', version: 1, goal,
+            finalTask: goal, rationale: '按手选讲义与顺序整理', lessons: command.lessons,
+          }, space.id)
+          checkOrder(command.lessons)
+          await savePlan(root, space, draft, hash)
+          return draft
+        }
+        if (plan?.status !== 'draft' || JSON.stringify(plan) !== JSON.stringify(command.base)) {
+          throw new ClassroomError('plan-conflict', '原课表已变化，请重新读取后比较。', 409)
+        }
+        const next = revisedPlan(plan, command.lessons)
+        await savePlan(root, space, next, hash)
+        return next
+      })
+      case 'plan-start': return startPlan(command.spaceId, command.previous)
+      case 'plan-relink': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { plan, hash } = await loadPlan(root, space)
+        if (plan?.status !== 'draft' || !plan.confirmed || plan.requestId !== command.requestId || plan.version !== command.version) {
+          throw new ClassroomError('plan-conflict', '课表已变化，请重新打开脉络。', 409)
+        }
+        const row = plan.lessons.find(item => item.id === command.lessonId)
+        if (!row?.lecturePath) throw new ClassroomError('plan-invalid', '没有可替换的讲义引用。')
+        const { relative, kind } = courseFileOf(space, command.path)
+        const target = await resolveSpaceFile(root, space, relative)
+        if (kind !== 'markdown' || !(await stat(target).catch(() => null))?.isFile()) {
+          throw new ClassroomError('lecture-missing', '请选择课程内已有的 Markdown 讲义。', 409)
+        }
+        row.lecturePath = relative
+        plan.version++
+        await savePlan(root, space, plan, hash)
+        return plan
+      })
+      case 'plan-read': return enqueue(async () => {
+        const state = store.read()
+        return (await loadPlan(await requireVault(state), spaceOf(state, command.spaceId))).plan
+      })
       case 'topic-read': return readTopic(command.spaceId)
       case 'topic-save': return saveTopic(command.spaceId, command.goal, command.version)
       case 'summary-read': return readSummary(command.spaceId)
@@ -1813,6 +2493,338 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
       case 'note-read': return noteRead(command.spaceId, command.path)
       case 'note-save': return noteSave(command)
       case 'canvas-read': return readCanvas(command.spaceId)
+      case 'practice-read': return enqueue(async () => {
+        const state = store.read()
+        return (await loadPractice(await requireVault(state), spaceOf(state, command.spaceId))).record
+      })
+      case 'practice-submit': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadPractice(root, space)
+        const question = resolvePracticeQuestion(command.questionId, command.question)
+        const next = recordPracticeAttempt(record, {
+          requestId: command.requestId,
+          question,
+          lessonId: command.lessonId,
+          contentVersion: command.contentVersion,
+          answer: command.answer,
+          sourceExcerpt: command.sourceExcerpt,
+          feedbackFailed: command.simulateFeedbackFailure,
+        })
+        if (!next.deduplicated) {
+          await savePractice(root, space, next.record, hash)
+        }
+        return next
+      })
+      case 'practice-feedback-retry': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadPractice(root, space)
+        const existing = record.attempts.find(item => item.requestId === command.requestId)
+        if (!existing) throw new ClassroomError('practice-attempt-missing', '未找到要重试反馈的作答记录。', 404)
+        const question = resolvePracticeQuestion(existing.questionId, command.question)
+        const next = retryPracticeFeedback(record, command.requestId, question)
+        await savePractice(root, space, next.record, hash)
+        return { ...next, deduplicated: true }
+      })
+      case 'practice-flag': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadPractice(root, space)
+        const next = flagPracticeAttempt(record, command.requestId, {
+          flaggedForReview: command.flaggedForReview,
+          stillHasDoubt: command.stillHasDoubt,
+          doubtNote: command.doubtNote,
+        })
+        await savePractice(root, space, next.record, hash)
+        return { ...next, deduplicated: true }
+      })
+      case 'practice-view': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadPractice(root, space)
+        const next = markLessonViewed(record, command.lessonId)
+        if (next !== record) await savePractice(root, space, next, hash)
+        return next
+      })
+      case 'practice-complete': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadPractice(root, space)
+        const next = markLessonCompleted(record, command.lessonId)
+        if (next !== record) await savePractice(root, space, next, hash)
+        return next
+      })
+      case 'supplement-list': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        return (await loadSupplements(root, space)).record
+      })
+      case 'supplement-bookmark': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadSupplements(root, space)
+        const { record: next, item } = bookmarkSupplementRecord(record, {
+          id: command.id ?? `supp-${randomUUID().slice(0, 8)}`,
+          title: command.title,
+          question: command.question,
+          source: command.source,
+          returnPoint: command.returnPoint,
+        })
+        await saveSupplements(root, space, next, hash)
+        return item
+      })
+      case 'supplement-session-bind': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        // Refuse binding if this sessionId is already bound to any main space or other supplement
+        for (const otherSpace of state.spaces) {
+          if (otherSpace.sessionId === command.sessionId) {
+            throw new ClassroomError('session-ambiguous', '该会话已绑定主课，不能再绑定到课外课堂。', 409)
+          }
+          if (otherSpace.id !== space.id) {
+            const otherSupp = await loadSupplements(root, otherSpace).catch(() => null)
+            if (otherSupp?.record.items.some(item => item.sessionId === command.sessionId)) {
+              throw new ClassroomError('session-ambiguous', '该会话已绑定其他空间的课外课堂，拒绝重复绑定。', 409)
+            }
+          }
+        }
+        const { record, hash } = await loadSupplements(root, space)
+        const { record: next, item, reused } = bindSupplementSessionRecord(record, command.supplementId, command.sessionId)
+        if (!reused) await saveSupplements(root, space, next, hash)
+        else boundSupplementSessions.add(command.sessionId)
+        return item
+      })
+      case 'supplement-resolve': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadSupplements(root, space)
+        const { record: next, item } = resolveSupplementRecord(record, command.supplementId)
+        await saveSupplements(root, space, next, hash)
+        return item
+      })
+      case 'supplement-reopen': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadSupplements(root, space)
+        const { record: next, item } = reopenSupplementRecord(record, command.supplementId)
+        await saveSupplements(root, space, next, hash)
+        return item
+      })
+      case 'supplement-lecture-list': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record } = await loadSupplements(root, space)
+        if (!record.items.some(item => item.id === command.supplementId)) {
+          throw new ClassroomError('supplement-not-found', `课外课堂不存在：${command.supplementId}`, 404)
+        }
+        const folderRel = supplementLectureFolder(command.supplementId)
+        const folder = await resolveVaultPath(root, `${space.directory}/${folderRel}`, probe)
+        let info
+        try {
+          info = await stat(folder)
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code
+          if (code === 'ENOENT' || code === 'ENOTDIR') {
+            return { spaceId: space.id, lectures: [], selectedPath: null, missingSelection: null, folderMissing: true }
+          }
+          throw new ClassroomError('lecture-list-failed', `无法访问课外讲义目录：${folderRel}`, 500)
+        }
+        if (!info.isDirectory()) {
+          return { spaceId: space.id, lectures: [], selectedPath: null, missingSelection: null, folderMissing: true }
+        }
+        const realSpace = await probe.realpath(await resolveVaultPath(root, space.directory, probe))
+        const realFolder = await probe.realpath(folder)
+        if (!pathInside(realSpace, realFolder)) {
+          throw new ClassroomError('lecture-folder-outside', `课外讲义目录越出学习空间：${folderRel}`, 409)
+        }
+        const found: FoundLecture[] = []
+        await walkLectureFolder(realFolder, '', 0, found)
+        const lectures: ClassroomLectureView[] = []
+        for (const row of found) {
+          const subRel = row.relative.slice(lectureFolder.length + 1)
+          const fullRel = `${folderRel}/${subRel}`
+          const target = join(root, space.directory, fullRel)
+          const head = await readHead(target).catch(() => '')
+          const meta = readLectureMeta(row.fileName, head)
+          if (!meta) continue
+          lectures.push({
+            path: fullRel,
+            fileName: row.fileName,
+            title: meta.title,
+            order: meta.order,
+            kind: row.kind,
+            chapter: lectureChapterOf(row.relative, 'lectures'),
+            source: 'lectures',
+            missing: false,
+          })
+        }
+        return {
+          spaceId: space.id,
+          lectures: sortCourseLectures(lectures),
+          selectedPath: null,
+          missingSelection: null,
+          folderMissing: false,
+        }
+      })
+      case 'supplement-lecture-read': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record } = await loadSupplements(root, space)
+        if (!record.items.some(item => item.id === command.supplementId)) {
+          throw new ClassroomError('supplement-not-found', `课外课堂不存在：${command.supplementId}`, 404)
+        }
+        const folderRel = supplementLectureFolder(command.supplementId)
+        let relative: string
+        try {
+          relative = vaultRelativePath(command.path)
+        } catch {
+          throw new ClassroomError('lecture-invalid', `课外讲义路径不合法：${command.path}`)
+        }
+        if (!relative.startsWith(`${folderRel}/`) || isHiddenRelativePath(relative)) {
+          throw new ClassroomError('cross-classroom-write', `只能读取当前课外课堂「${folderRel}/」内的讲义：${command.path}`, 409)
+        }
+        const fileName = relative.split('/').pop() ?? ''
+        const kind = lectureFileKind(fileName)
+        if (kind === null) throw new ClassroomError('lecture-invalid', `只支持 Markdown 与 HTML 讲义：${command.path}`)
+        const target = await resolveSpaceFile(root, space, relative)
+        const raw = await readFile(target, 'utf8')
+        const meta = readLectureMeta(fileName, raw.slice(0, lectureHeadBytes))
+        if (kind === 'experiment') {
+          const parsedExp = readExperimentFile(raw)
+          return {
+            spaceId: space.id,
+            path: relative,
+            fileName,
+            title: parsedExp.spec?.title ?? meta?.title ?? lectureBaseName(fileName),
+            kind,
+            content: null,
+            experiment: parsedExp.spec,
+            experimentError: parsedExp.error,
+            sources: parsedExp.spec?.sources ?? [],
+            parameters: parsedExp.spec?.parameters ?? [],
+            version: null,
+          }
+        }
+        return {
+          spaceId: space.id,
+          path: relative,
+          fileName,
+          title: meta?.title ?? lectureBaseName(fileName),
+          kind,
+          content: raw,
+          experiment: null,
+          experimentError: null,
+          sources: [],
+          parameters: [],
+          version: contentVersion(raw),
+        }
+      })
+      case 'supplement-practice-submit': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadSupplements(root, space)
+        const { record: next, item, deduplicated } = recordSupplementPractice(record, command.supplementId, {
+          requestId: command.requestId,
+          lessonId: command.lessonId,
+          contentVersion: command.contentVersion,
+          answer: command.answer,
+          questionId: command.questionId,
+          question: command.question,
+          sourceExcerpt: command.sourceExcerpt,
+        })
+        if (!deduplicated) await saveSupplements(root, space, next, hash)
+        return item
+      })
+      case 'supplement-practice-view': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadSupplements(root, space)
+        const { record: next, item } = markSupplementLessonViewed(record, command.supplementId, command.lessonId)
+        if (next !== record) await saveSupplements(root, space, next, hash)
+        return item
+      })
+      case 'supplement-practice-complete': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadSupplements(root, space)
+        const { record: next, item } = markSupplementLessonCompleted(record, command.supplementId, command.lessonId)
+        if (next !== record) await saveSupplements(root, space, next, hash)
+        return item
+      })
+      case 'checkpoint-read': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record } = await loadCheckpoints(root, space)
+        return buildCheckpointView(root, space, record)
+      })
+      case 'checkpoint-save-main': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadCheckpoints(root, space)
+        const next = updateMainCheckpoint(record, command.checkpoint)
+        await saveCheckpoints(root, space, next, hash)
+        return buildCheckpointView(root, space, next)
+      })
+      case 'checkpoint-save-browse': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadCheckpoints(root, space)
+        const next = updateBrowsePosition(record, command.browse)
+        await saveCheckpoints(root, space, next, hash)
+        return buildCheckpointView(root, space, next)
+      })
+      case 'checkpoint-save-supplement': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadCheckpoints(root, space)
+        const next = updateSupplementCheckpoint(record, {
+          activeSupplementId: command.activeSupplementId,
+          checkpoint: command.checkpoint ?? null,
+        })
+        await saveCheckpoints(root, space, next, hash)
+        return buildCheckpointView(root, space, next)
+      })
+      case 'checkpoint-relink': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { relative, kind } = courseFileOf(space, command.newPath)
+        const target = await resolveSpaceFile(root, space, relative)
+        const info = await stat(target).catch(() => null)
+        if (!info?.isFile()) {
+          throw new ClassroomError('lecture-missing', `找不到要重新关联的文件：${relative}`, 409)
+        }
+        const newVersion = kind === 'markdown' ? contentVersion(await readFile(target, 'utf8')) : null
+        const { record, hash } = await loadCheckpoints(root, space)
+        const next = relinkCheckpointSource(record, {
+          target: command.target,
+          supplementId: command.supplementId,
+          newPath: relative,
+          newVersion,
+        })
+        await saveCheckpoints(root, space, next, hash)
+        return buildCheckpointView(root, space, next)
+      })
       case 'link-resolve': return resolveLink(command.spaceId, command.target, command.fromPath)
       case 'layout-save': return saveLayout(command.spaceId, command.layout)
     }
@@ -1873,6 +2885,7 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
     handle,
     getView: () => enqueue(() => view()),
     hasBoundSession,
+    writePlan,
     writeGenerated,
     close: async () => {
       if (closed) return

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type UIEvent as ReactUIEvent } from 'react'
+import { useEffect, useRef, useState, type UIEvent as ReactUIEvent } from 'react'
 import { AnnotationAction } from './annotation-action.tsx'
 import type { AnnotationSourceInput } from './annotation-flow.ts'
 import { ClassroomClientError, type ClassroomClient } from './classroom-client.ts'
@@ -10,7 +10,7 @@ import type {
   ReadingPositionView,
   TopicView,
 } from './contract.ts'
-import { buildExperimentSrcdoc } from './experiment-runtime.ts'
+import { ExperimentPanel, type ExperimentSnapshot } from './experiment-panel.tsx'
 import type { ExperimentSpec } from './experiment-spec.ts'
 import { ContinuityZone } from './continuity-zone.tsx'
 import { groupCourseLectures, resolveLectureHref } from './lectures.ts'
@@ -18,6 +18,14 @@ import { scrollToFragment, type LinkFragment } from './fragments.ts'
 import { parseMarkdown } from './markdown.ts'
 import { markdownMathStyles, MarkdownBlocks, selectionTextWithMath, type MathRenderer } from './markdown-view.tsx'
 import { excerptForQuestion, type AskTeacher } from './question-context.ts'
+import { PracticePanel } from './practice-panel.tsx'
+
+export interface ActiveLectureInfo {
+  path: string
+  version: string | null
+  kind: LectureReadView['kind']
+  title: string
+}
 
 export interface LectureZoneProps {
   client: ClassroomClient
@@ -32,6 +40,10 @@ export interface LectureZoneProps {
   onAnnotate?: (request: AnnotationSourceInput) => Promise<{ ok: boolean; message: string }>
   /** Adds the selected passage or the current lecture to the native teacher draft. */
   askTeacher?: AskTeacher
+  /** Reports the latest live experiment snapshot so "更新快照" can read it explicitly. */
+  onExperimentSnapshot?: (snapshot: ExperimentSnapshot | null) => void
+  /** Reports the currently loaded lecture metadata (path, version, kind, title). */
+  onActiveLecture?: (lecture: ActiveLectureInfo | null) => void
   /** Inject a math renderer (tests or an alternate host); production uses KaTeX. */
   mathRenderer?: MathRenderer
   /** Debounce before a scroll offset is written as navigation state; tests shorten it. */
@@ -42,6 +54,8 @@ export interface LectureZoneProps {
 export interface LectureOpenRequest {
   path: string
   token: number
+  /** Preview mode reads the file without advancing the main reading position. */
+  preview?: boolean
   /** Real heading/block fragment resolved from a wikilink, if any. */
   heading?: string | null
   blockId?: string | null
@@ -143,46 +157,33 @@ function MarkdownBody({
  * is built from a fixed trusted runtime source; only the escaped JSON spec is
  * injected. The frame has no same-origin permission and no external data channel.
  */
-function ExperimentFrame({ spec }: { spec: ExperimentSpec }) {
-  const srcdoc = useMemo(() => buildExperimentSrcdoc(spec), [spec])
+function ExperimentFrame({
+  spec,
+  spaceId,
+  spaceTitle,
+  path,
+  version,
+  askTeacher,
+  onSnapshotChange,
+}: {
+  spec: ExperimentSpec
+  spaceId: string
+  spaceTitle: string
+  path: string
+  version: string | null
+  askTeacher?: AskTeacher
+  onSnapshotChange?: (snapshot: ExperimentSnapshot) => void
+}) {
   return (
-    <div className="lc-lecture-experiment" aria-label="动态实验">
-      <p className="lc-experiment-note" role="note">
-        实验由固定可信 runtime 渲染声明式参数与图形，不执行模型 HTML/JS；iframe 仅允许内联脚本、无同源权限，也不接收外部消息或联网。
-      </p>
-      <iframe
-        className="lc-experiment-frame"
-        title={`动态实验：${spec.title}`}
-        sandbox="allow-scripts"
-        allow=""
-        referrerPolicy="no-referrer"
-        srcDoc={srcdoc}
-      />
-      {(spec.parameters.length > 0 || spec.sources.length > 0) && (
-        <div className="lc-experiment-meta">
-          {spec.parameters.length > 0 && (
-            <section aria-label="实验参数">
-              <strong>实验参数</strong>
-              <ul>
-                {spec.parameters.map(parameter => (
-                  <li key={parameter.name}>
-                    <code>{parameter.name}</code> {parameter.label}：{parameter.min}–{parameter.max}
-                    {parameter.unit === '' ? '' : ` ${parameter.unit}`}，步长 {parameter.step}，默认 {parameter.default}
-                    {parameter.unit === '' ? '' : ` ${parameter.unit}`}
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
-          {spec.sources.length > 0 && (
-            <section aria-label="实验来源">
-              <strong>来源</strong>
-              <ul>{spec.sources.map((source, index) => <li key={index}>{source}</li>)}</ul>
-            </section>
-          )}
-        </div>
-      )}
-    </div>
+    <ExperimentPanel
+      spec={spec}
+      spaceId={spaceId}
+      spaceTitle={spaceTitle}
+      path={path}
+      version={version}
+      askTeacher={askTeacher}
+      onSnapshotChange={onSnapshotChange}
+    />
   )
 }
 
@@ -233,18 +234,36 @@ function LectureReader(props: {
   askTeacher?: AskTeacher
   onOpenHref?: (href: string) => boolean
   mathRenderer?: MathRenderer
+  onExperimentSnapshot?: (snapshot: ExperimentSnapshot | null) => void
   /** Present only when this experiment was opened from a lecture. */
   returnTarget?: { title: string } | null
   onReturn?: () => void
   onAnnotate?: (request: AnnotationSourceInput) => Promise<{ ok: boolean; message: string }>
   fragment?: (LinkFragment & { token: number }) | null
 }) {
-  const { doc, space, askTeacher, onOpenHref, returnTarget, onReturn, onAnnotate, fragment, mathRenderer } = props
+  const { doc, space, askTeacher, onOpenHref, returnTarget, onReturn, onAnnotate, fragment, mathRenderer, onExperimentSnapshot } = props
   const bodyRef = useRef<HTMLDivElement | null>(null)
+  const snapshotRef = useRef<ExperimentSnapshot | null>(null)
   const [notice, setNotice] = useState('')
   const [askError, setAskError] = useState('')
   const [fragmentNotice, setFragmentNotice] = useState('')
   const askBusy = useRef(false)
+
+  useEffect(() => {
+    if (doc.kind !== 'experiment' || doc.experiment === null) {
+      snapshotRef.current = null
+      onExperimentSnapshot?.(null)
+    }
+    return () => {
+      snapshotRef.current = null
+      onExperimentSnapshot?.(null)
+    }
+  }, [doc.kind, doc.experiment, doc.path, onExperimentSnapshot])
+
+  const handleSnapshot = (snapshot: ExperimentSnapshot) => {
+    snapshotRef.current = snapshot
+    onExperimentSnapshot?.(snapshot)
+  }
 
   // A wikilink fragment must land on the real heading/block in the rendered
   // lecture. Opening the file without locating it is reported, not hidden.
@@ -269,6 +288,39 @@ function LectureReader(props: {
       return
     }
     const selected = selection.kind === 'inside' ? selection.text : ''
+    if (selected === '' && doc.kind === 'experiment' && snapshotRef.current !== null && snapshotRef.current.path === doc.path) {
+      const snap = snapshotRef.current
+      const bounded = excerptForQuestion(snap.summary)
+      if (bounded.text === '') {
+        setNotice('')
+        setAskError('当前实验没有可附加的读数快照。')
+        return
+      }
+      askBusy.current = true
+      try {
+        const result = await askTeacher.ask({
+          kind: 'experiment-snapshot',
+          spaceTitle: space.title,
+          title: snap.title,
+          path: snap.path,
+          version: snap.version,
+          unsaved: false,
+          excerpt: bounded.text,
+          truncated: bounded.truncated,
+          snapshot: snap.meta,
+        })
+        if (result.ok) {
+          setAskError('')
+          setNotice('已把当前实验快照追加到老师输入框，未发送。')
+        } else {
+          setNotice('')
+          setAskError(result.reason)
+        }
+      } finally {
+        askBusy.current = false
+      }
+      return
+    }
     const source = selected !== '' ? selected : doc.kind === 'markdown' ? doc.content ?? '' : ''
     if (source.trim() === '') {
       setNotice('')
@@ -336,7 +388,17 @@ function LectureReader(props: {
           {doc.kind === 'markdown'
             ? <MarkdownBody content={doc.content ?? ''} onOpenHref={onOpenHref} mathRenderer={mathRenderer} />
             : doc.experiment !== null
-              ? <ExperimentFrame spec={doc.experiment} />
+              ? (
+                <ExperimentFrame
+                  spec={doc.experiment}
+                  spaceId={space.id}
+                  spaceTitle={space.title}
+                  path={doc.path}
+                  version={doc.version}
+                  askTeacher={askTeacher}
+                  onSnapshotChange={handleSnapshot}
+                />
+              )
               : <ExperimentUnsupported doc={doc} />}
         </div>
       </AnnotationAction>
@@ -379,10 +441,12 @@ export function LectureZone(props: LectureZoneProps) {
   const [candidatesError, setCandidatesError] = useState('')
   const [linking, setLinking] = useState<string | null>(null)
   const [linkError, setLinkError] = useState('')
-  /** The lecture an experiment was opened from, including its scroll position. */
+  /** The lecture a preview or experiment was opened from, including its scroll position. */
   const [returnTo, setReturnTo] = useState<{ path: string; title: string; scrollTop: number } | null>(null)
+  const linkTriggerRef = useRef<HTMLButtonElement | null>(null)
   const paneRef = useRef<HTMLElement | null>(null)
   const pendingScroll = useRef<number | null>(null)
+  const isPreviewingRef = useRef(false)
   // Positions saved by this reader, keyed by space: a late response for the
   // previous theme can update only that theme's entry. The latest saved value is
   // newer than the space prop until the whole view is re-read, so it also drives
@@ -480,6 +544,7 @@ export function LectureZone(props: LectureZoneProps) {
     setLinkError('')
     setLinking(null)
     setReturnTo(null)
+    isPreviewingRef.current = false
     pendingScroll.current = null
     if (positionTimer.current !== null) {
       clearTimeout(positionTimer.current)
@@ -547,32 +612,46 @@ export function LectureZone(props: LectureZoneProps) {
   const select = async (
     path: string,
     fragment?: LinkFragment & { token: number },
-    options: { fromLink?: boolean; keepScroll?: boolean } = {},
+    options: { fromLink?: boolean; keepScroll?: boolean; preview?: boolean } = {},
   ) => {
     if (reader.status === 'loading' && reader.path === path) return
     const mine = generation.current
     const row = list?.lectures.find(lecture => lecture.path === path)
     const targetKind = row?.kind ?? (path.toLowerCase().endsWith('.html') ? 'experiment' : 'markdown')
     const currentDoc = reader.status === 'ready' && reader.doc.kind === 'markdown' ? reader.doc : null
-    if (targetKind === 'experiment' && currentDoc !== null) {
-      // Capture the reading position before the experiment replaces the body;
-      // the return action restores it after the lecture is rendered again.
-      setReturnTo({
+    if (options.preview === true) {
+      isPreviewingRef.current = true
+    } else if (targetKind !== 'experiment' && options.keepScroll !== true) {
+      isPreviewingRef.current = false
+    }
+    if ((targetKind === 'experiment' || options.fromLink === true || options.preview === true) && currentDoc !== null && path !== currentDoc.path) {
+      // Capture the reading position before a preview or experiment replaces the
+      // body; keep the earliest anchor when chaining previews.
+      setReturnTo(prev => prev ?? {
         path: currentDoc.path,
         title: currentDoc.title,
         scrollTop: paneRef.current?.scrollTop ?? 0,
       })
-    } else if (targetKind !== 'experiment') {
+    } else if (targetKind !== 'experiment' && options.keepScroll !== true && options.preview !== true) {
       setReturnTo(null)
-      if (options.keepScroll !== true) pendingScroll.current = null
+      pendingScroll.current = null
     }
     setNotice('')
     setSelected(path)
     setReader({ status: 'loading', path })
     try {
-      const doc = await client.readLecture(spaceId, path)
+      const readFn = options.preview && client.previewLecture ? client.previewLecture : client.readLecture
+      const doc = await readFn(spaceId, path)
       if (!alive.current || generation.current !== mine) return
       setReader({ status: 'ready', doc, fragment })
+      if (!row) {
+        // A freshly published lesson can arrive before the directory knows it.
+        void client.listLectures(spaceId).then(next => {
+          if (alive.current && generation.current === mine) setListState({ status: 'ready', list: next })
+        }).catch(() => {
+          if (alive.current && generation.current === mine) setNotice('讲义已打开，目录更新失败，请刷新目录。')
+        })
+      }
     } catch (error) {
       if (!alive.current || generation.current !== mine) return
       setSelected(null)
@@ -585,6 +664,7 @@ export function LectureZone(props: LectureZoneProps) {
     const target = returnTo
     if (target === null) return
     pendingScroll.current = target.scrollTop
+    isPreviewingRef.current = false
     setReturnTo(null)
     void select(target.path, undefined, { keepScroll: true })
   }
@@ -601,6 +681,20 @@ export function LectureZone(props: LectureZoneProps) {
     void select(resolved, undefined, { fromLink: true })
     return true
   }
+
+  // Report the active lecture metadata (path, version, kind, title) to the parent panel.
+  useEffect(() => {
+    if (reader.status === 'ready') {
+      props.onActiveLecture?.({
+        path: reader.doc.path,
+        version: reader.doc.version,
+        kind: reader.doc.kind,
+        title: reader.doc.title,
+      })
+    } else if (reader.status === 'idle' || reader.status === 'failed') {
+      props.onActiveLecture?.(null)
+    }
+  }, [reader, props.onActiveLecture])
 
   // Restore the captured scroll only after the returned lecture is on screen.
   useEffect(() => {
@@ -664,6 +758,8 @@ export function LectureZone(props: LectureZoneProps) {
 
   const onPaneScroll = (event: ReactUIEvent<HTMLElement>): void => {
     if (reader.status !== 'ready') return
+    // Previewing another section or experiment must not advance the main reading position.
+    if (returnTo !== null || isPreviewingRef.current) return
     savePositionSoon(reader.doc.path, Math.round(event.currentTarget.scrollTop))
   }
 
@@ -777,6 +873,15 @@ export function LectureZone(props: LectureZoneProps) {
     }
   }
 
+  const closeCandidates = () => {
+    setCandidatePanel(false)
+    setCandidates(null)
+    setCandidatesError('')
+    setLinkError('')
+    const trigger = linkTriggerRef.current
+    if (trigger !== null && trigger.isConnected) trigger.focus()
+  }
+
   /** Link an existing file in place; the directory refreshes from the Host response. */
   const linkExisting = async (path: string) => {
     if (!canLink || linking !== null) return
@@ -828,6 +933,7 @@ export function LectureZone(props: LectureZoneProps) {
   // is ready. The token makes repeated requests for the same path observable.
   const requestToken = props.openRequest?.token ?? null
   const requestPath = props.openRequest?.path ?? null
+  const requestPreview = props.openRequest?.preview ?? false
   const requestHeading = props.openRequest?.heading ?? null
   const requestBlockId = props.openRequest?.blockId ?? null
   useEffect(() => {
@@ -838,8 +944,8 @@ export function LectureZone(props: LectureZoneProps) {
     const fragment = requestHeading === null && requestBlockId === null
       ? undefined
       : { token: requestToken, heading: requestHeading, blockId: requestBlockId }
-    void select(requestPath, fragment)
-  }, [requestToken, requestPath, requestHeading, requestBlockId, listState.status])
+    void select(requestPath, fragment, { preview: requestPreview })
+  }, [requestToken, requestPath, requestPreview, requestHeading, requestBlockId, listState.status])
 
   return (
     <>
@@ -901,7 +1007,6 @@ export function LectureZone(props: LectureZoneProps) {
 
         <div className="lc-directory-head">
           <h3>讲义</h3>
-          <button className="lc-secondary lc-lecture-refresh" aria-label="刷新讲义目录" disabled={busy} onClick={reload}>刷新目录</button>
         </div>
         {listState.status === 'loading' && <p className="lc-hint" role="status">正在读取讲义目录…</p>}
         {listState.status === 'failed' && <p className="lc-hint">无法读取讲义目录。</p>}
@@ -928,67 +1033,83 @@ export function LectureZone(props: LectureZoneProps) {
           ))}
         </ul>
 
-        {(linkedRows.length > 0 || canLink) && (
-          <section className="lc-linked" aria-label="已关联文件">
-            <div className="lc-directory-head">
-              <h3>已关联文件</h3>
-              {canLink && (
-                <button className="lc-secondary" disabled={busy || linking !== null} onClick={() => void openCandidates()}>关联已有文件</button>
-              )}
-            </div>
-            {linkedRows.length === 0 && (
-              <p className="lc-hint">还没有关联本空间已有的文件。关联只登记路径，不复制、不移动原文件。</p>
-            )}
-            <ul className="lc-linked-list">
-              {linkedChapters.flatMap(group => group.entries.map(row => (
-                <li key={row.path}>
-                  <button
-                    aria-current={selected === row.path ? 'true' : undefined}
-                    disabled={busy || row.missing}
-                    title={row.path}
-                    onClick={() => void select(row.path)}
-                  >
-                    {row.title}{row.missing ? '（文件缺失）' : ''}
-                  </button>
-                  {canLink && (
-                    <button
-                      className="lc-secondary"
-                      aria-label={`取消关联 ${row.title}`}
-                      disabled={busy || linking !== null}
-                      onClick={() => void unlinkExisting(row.path)}
-                    >
-                      取消关联
-                    </button>
-                  )}
-                </li>
-              )))}
-            </ul>
-            {candidatePanel && (
-              <div className="lc-candidates" aria-label="可关联文件">
-                <p className="lc-hint">从学习空间已有文件里选一个加入目录；文件留在原处，不复制、不移动。</p>
-                {candidatesLoading && <p className="lc-hint" role="status">正在查找可关联文件…</p>}
-                {candidatesError !== '' && <p className="lc-hint" role="alert">{candidatesError}</p>}
-                {!candidatesLoading && candidatesError === '' && candidates !== null && candidates.files.length === 0 && (
-                  <p className="lc-hint">没有可关联的文件。把 .md 或 .html 放进这个学习空间的其他文件夹后再试。</p>
+        <details className="lc-materials" aria-label="资料区">
+          <summary>资料与文件</summary>
+          <div className="lc-directory-head">
+            <button className="lc-secondary lc-lecture-refresh" aria-label="刷新讲义目录" disabled={busy} onClick={reload}>刷新目录</button>
+          </div>
+          {(linkedRows.length > 0 || canLink) && (
+            <section className="lc-linked" aria-label="已关联文件">
+              <div className="lc-directory-head">
+                <h3>已关联文件</h3>
+                {canLink && (
+                  <button ref={linkTriggerRef} className="lc-secondary" disabled={busy || linking !== null} onClick={() => void openCandidates()}>关联已有文件</button>
                 )}
-                <ul className="lc-candidate-list">
-                  {candidates?.files.map(file => (
-                    <li key={file.path}>
-                      <button className="lc-secondary" disabled={busy || linking !== null} onClick={() => void linkExisting(file.path)}>
-                        {file.title}
-                      </button>
-                      <span className="lc-lecture-path">{file.path}</span>
-                    </li>
-                  ))}
-                </ul>
-                {candidates?.truncated === true && <p className="lc-hint">文件较多，只列出前 {candidates.files.length} 个。</p>}
-                {linkError !== '' && <p className="lc-hint" role="alert">{linkError}</p>}
-                <button className="lc-secondary" onClick={() => { setCandidatePanel(false); setCandidates(null); setCandidatesError(''); setLinkError('') }}>收起</button>
               </div>
-            )}
-            {!candidatePanel && linkError !== '' && <p className="lc-hint" role="alert">{linkError}</p>}
-          </section>
-        )}
+              {linkedRows.length === 0 && (
+                <p className="lc-hint">还没有关联本空间已有的文件。关联只登记路径，不复制、不移动原文件。</p>
+              )}
+              <ul className="lc-linked-list">
+                {linkedChapters.flatMap(group => group.entries.map(row => (
+                  <li key={row.path}>
+                    <button
+                      aria-current={selected === row.path ? 'true' : undefined}
+                      disabled={busy || row.missing}
+                      title={row.path}
+                      onClick={() => void select(row.path)}
+                    >
+                      {row.title}{row.missing ? '（文件缺失）' : ''}
+                    </button>
+                    {canLink && (
+                      <button
+                        className="lc-secondary"
+                        aria-label={`取消关联 ${row.title}`}
+                        disabled={busy || linking !== null}
+                        onClick={() => void unlinkExisting(row.path)}
+                      >
+                        取消关联
+                      </button>
+                    )}
+                  </li>
+                )))}
+              </ul>
+              {candidatePanel && (
+                <div
+                  className="lc-candidates"
+                  aria-label="可关联文件"
+                  onKeyDown={event => {
+                    if (event.key === 'Escape') {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      closeCandidates()
+                    }
+                  }}
+                >
+                  <p className="lc-hint">从学习空间已有文件里选一个加入目录；文件留在原处，不复制、不移动。</p>
+                  {candidatesLoading && <p className="lc-hint" role="status">正在查找可关联文件…</p>}
+                  {candidatesError !== '' && <p className="lc-hint" role="alert">{candidatesError}</p>}
+                  {!candidatesLoading && candidatesError === '' && candidates !== null && candidates.files.length === 0 && (
+                    <p className="lc-hint">没有可关联的文件。把 .md 或 .html 放进这个学习空间的其他文件夹后再试。</p>
+                  )}
+                  <ul className="lc-candidate-list">
+                    {candidates?.files.map(file => (
+                      <li key={file.path}>
+                        <button className="lc-secondary" disabled={busy || linking !== null} onClick={() => void linkExisting(file.path)}>
+                          {file.title}
+                        </button>
+                        <span className="lc-lecture-path">{file.path}</span>
+                      </li>
+                    ))}
+                  </ul>
+                  {candidates?.truncated === true && <p className="lc-hint">文件较多，只列出前 {candidates.files.length} 个。</p>}
+                  {linkError !== '' && <p className="lc-hint" role="alert">{linkError}</p>}
+                  <button className="lc-secondary" onClick={closeCandidates}>收起</button>
+                </div>
+              )}
+              {!candidatePanel && linkError !== '' && <p className="lc-hint" role="alert">{linkError}</p>}
+            </section>
+          )}
+        </details>
       </aside>
 
       <section className="lc-pane lc-lectures" aria-label="讲义" ref={paneRef} onScroll={onPaneScroll}>
@@ -1025,17 +1146,44 @@ export function LectureZone(props: LectureZoneProps) {
         {listState.status === 'ready' && reader.status === 'loading' && <p role="status">正在打开讲义…</p>}
 
         {listState.status === 'ready' && reader.status === 'ready' && (
-          <LectureReader
-            doc={reader.doc}
-            space={space}
-            askTeacher={props.askTeacher}
-            onOpenHref={openHref}
-            mathRenderer={props.mathRenderer}
-            returnTarget={reader.doc.kind === 'experiment' ? returnTo : null}
-            onReturn={returnToLecture}
-            onAnnotate={props.onAnnotate}
-            fragment={reader.fragment ?? null}
-          />
+          <>
+            <LectureReader
+              doc={reader.doc}
+              space={space}
+              askTeacher={props.askTeacher}
+              onExperimentSnapshot={props.onExperimentSnapshot}
+              onOpenHref={openHref}
+              mathRenderer={props.mathRenderer}
+              returnTarget={returnTo !== null && reader.doc.path !== returnTo.path ? returnTo : null}
+              onReturn={returnToLecture}
+              onAnnotate={props.onAnnotate}
+              fragment={reader.fragment ?? null}
+            />
+            {reader.doc.kind === 'markdown' && client.readPractice && (
+              <PracticePanel
+                client={client}
+                spaceId={space.id}
+                lessonId={reader.doc.path}
+                contentVersion={reader.doc.version}
+                onReviewAttempt={attempt => {
+                  const targetPath = attempt.lessonId && attempt.lessonId !== 'default'
+                    ? attempt.lessonId
+                    : reader.doc.path
+                  if (client.saveBrowsePosition) {
+                    void client.saveBrowsePosition(space.id, {
+                      kind: 'review',
+                      lecturePath: targetPath,
+                      lectureVersion: attempt.contentVersion,
+                      lessonId: attempt.lessonId,
+                      anchor: null,
+                      scrollTop: Math.round(paneRef.current?.scrollTop ?? 0),
+                    }).catch(() => undefined)
+                  }
+                  void select(targetPath, undefined, { preview: true })
+                }}
+              />
+            )}
+          </>
         )}
 
         {listState.status === 'ready' && reader.status === 'failed' && (

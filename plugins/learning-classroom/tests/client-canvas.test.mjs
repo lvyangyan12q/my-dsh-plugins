@@ -632,3 +632,52 @@ test('脉络与课堂切换互不覆盖，回到课堂仍停在原讲义', async
     await ui.unmount()
   }
 })
+test('确认后脉络可预览尚无正文的概念，返回保留选择与视口，手绘独立', async t => {
+  const client = fakeClient()
+  client.readPlan = async () => ({
+    status: 'draft', confirmed: true, version: 1,
+    lessons: [
+      { id: 'a', question: '什么是分母？', concepts: ['分母'], prerequisites: [], sources: [], lecturePath: null },
+      { id: 'b', question: '如何筛选？', outcome: '确定新的样本空间', concepts: ['条件概率'], prerequisites: ['a'], sources: [], lecturePath: null },
+    ],
+  })
+  const ui = await mount(client)
+  t.after(() => ui.unmount())
+  await ui.openCanvas()
+  const map = ui.document.querySelector('[aria-label="课程脉络"]')
+  assert.ok(map)
+  assert.match(map.textContent, /先修.*应用/)
+  assert.match(map.textContent, /分母.*→.*条件概率/)
+  map.scrollTop = 75
+  const button = findButton(map, '条件概率')
+  await ui.click(button)
+  assert.match(ui.document.querySelector('[aria-label="课节预览"]').textContent, /确定新的样本空间/)
+  await ui.click(findButton(ui.document, '返回脉络'))
+  assert.equal(map.scrollTop, 75)
+  assert.equal(button.getAttribute('aria-pressed'), 'true')
+  assert.equal(client.calls.some(c => c.action === 'lecture-read'), false)
+  await ui.click(findButton(ui.document, '手绘画布'))
+  assert.ok(isShown(node(ui, 'text')))
+})
+test('课程脉络另存有方向的 Canvas，保留原手绘文件', async t => {
+  const client = fakeClient()
+  client.readPlan = async () => ({
+    status:'draft', confirmed:true, version:2,
+    lessons:[
+      { id:'a', sources:[], concepts:['集合'], prerequisites:[], question:'集合是什么？' },
+      { id:'b', sources:[], concepts:['事件'], prerequisites:['a'], question:'如何描述事件？' },
+    ],
+  })
+  const ui = await mount(client)
+  t.after(() => ui.unmount())
+  await ui.openCanvas()
+  const link = ui.document.querySelector('a[download]')
+  assert.equal(link.download, '课程脉络-v2.canvas')
+  const file = JSON.parse(decodeURIComponent(link.href.split(',')[1]))
+  const labels = new Map(file.nodes.map(n => [n.id, n.text]))
+  const edge = file.edges.find(e => e.label === '先修')
+  assert.equal(labels.get(edge.fromNode), '集合')
+  assert.equal(labels.get(edge.toNode), '事件')
+  assert.equal(edge.toEnd, 'arrow')
+  assert.ok(file.edges.some(e => e.label === '应用' && labels.get(e.toNode) === '如何描述事件？'))
+})
