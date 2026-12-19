@@ -571,7 +571,12 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
             ? (
               <>
                 {api.readPlan && <CoursePlanPanel key={space.id} space={space} client={api} sessions={sessions}
-                  designSpace={designSpace} onView={setView} onLecture={openLectureFromNote} />}
+                  designSpace={designSpace} onView={setView} onLecture={openLectureFromNote}
+                  onPreview={path => {
+                    requestToken.current += 1
+                    setOpenLecture({ path, token: requestToken.current, preview: true })
+                    setMode('classroom')
+                  }} />}
                 <div className="lc-view-tabs" role="tablist" aria-label="主内容视图">
                   <button
                     type="button"

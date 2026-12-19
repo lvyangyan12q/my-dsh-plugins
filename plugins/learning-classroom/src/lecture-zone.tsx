@@ -43,6 +43,8 @@ export interface LectureZoneProps {
 export interface LectureOpenRequest {
   path: string
   token: number
+  /** Preview mode reads the file without advancing the main reading position. */
+  preview?: boolean
   /** Real heading/block fragment resolved from a wikilink, if any. */
   heading?: string | null
   blockId?: string | null
@@ -510,14 +512,14 @@ export function LectureZone(props: LectureZoneProps) {
   const select = async (
     path: string,
     fragment?: LinkFragment & { token: number },
-    options: { fromLink?: boolean; keepScroll?: boolean } = {},
+    options: { fromLink?: boolean; keepScroll?: boolean; preview?: boolean } = {},
   ) => {
     if (reader.status === 'loading' && reader.path === path) return
     const mine = generation.current
     const row = list?.lectures.find(lecture => lecture.path === path)
     const targetKind = row?.kind ?? (path.toLowerCase().endsWith('.html') ? 'experiment' : 'markdown')
     const currentDoc = reader.status === 'ready' && reader.doc.kind === 'markdown' ? reader.doc : null
-    if ((targetKind === 'experiment' || options.fromLink === true) && currentDoc !== null && path !== currentDoc.path) {
+    if ((targetKind === 'experiment' || options.fromLink === true || options.preview === true) && currentDoc !== null && path !== currentDoc.path) {
       // Capture the reading position before a preview or experiment replaces the
       // body; keep the earliest anchor when chaining previews.
       setReturnTo(prev => prev ?? {
@@ -525,7 +527,7 @@ export function LectureZone(props: LectureZoneProps) {
         title: currentDoc.title,
         scrollTop: paneRef.current?.scrollTop ?? 0,
       })
-    } else if (targetKind !== 'experiment' && options.keepScroll !== true) {
+    } else if (targetKind !== 'experiment' && options.keepScroll !== true && options.preview !== true) {
       setReturnTo(null)
       pendingScroll.current = null
     }
@@ -533,7 +535,8 @@ export function LectureZone(props: LectureZoneProps) {
     setSelected(path)
     setReader({ status: 'loading', path })
     try {
-      const doc = await client.readLecture(spaceId, path)
+      const readFn = options.preview && client.previewLecture ? client.previewLecture : client.readLecture
+      const doc = await readFn(spaceId, path)
       if (!alive.current || generation.current !== mine) return
       setReader({ status: 'ready', doc, fragment })
       if (!row) {
@@ -810,6 +813,7 @@ export function LectureZone(props: LectureZoneProps) {
   // is ready. The token makes repeated requests for the same path observable.
   const requestToken = props.openRequest?.token ?? null
   const requestPath = props.openRequest?.path ?? null
+  const requestPreview = props.openRequest?.preview ?? false
   const requestHeading = props.openRequest?.heading ?? null
   const requestBlockId = props.openRequest?.blockId ?? null
   useEffect(() => {
@@ -820,8 +824,8 @@ export function LectureZone(props: LectureZoneProps) {
     const fragment = requestHeading === null && requestBlockId === null
       ? undefined
       : { token: requestToken, heading: requestHeading, blockId: requestBlockId }
-    void select(requestPath, fragment)
-  }, [requestToken, requestPath, requestHeading, requestBlockId, listState.status])
+    void select(requestPath, fragment, { preview: requestPreview })
+  }, [requestToken, requestPath, requestPreview, requestHeading, requestBlockId, listState.status])
 
   return (
     <>
