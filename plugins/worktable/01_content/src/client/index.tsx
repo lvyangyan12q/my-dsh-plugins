@@ -9,12 +9,12 @@ import { NS, zh, en, type WorktableKey } from './locales'
 import { isAbs, joinPath, parentPathOf, basenameOf } from './pathutil'
 import {applicationViews} from './applicationViews'
 import { ApplicationLauncher, type ApplicationContent } from './applicationEntry'
-import { findConversationRoot, splitStore, SplitWorkspace, ConsolePane, setSplitT, setSplitEnv, layoutGeometryOf, cachedLayoutGeometry, type LayoutSpec, type SplitPane, type ConsoleCardData } from './split'
+import { findConversationRoot, splitStore, SplitWorkspace, ConsolePane, setSplitT, setSplitEnv, layoutGeometryOf, cachedLayoutGeometry, applyPaneContentToSpec, type LayoutSpec, type SplitPane, type ConsoleCardData } from './split'
 import { ProjectLayoutClient, layoutSnapshot, resolveProjectDirectory } from './projectLayoutClient.mjs'
 import { ProjectLayoutMutations } from './projectLayoutMutations.mjs'
 import { createAnnotationInput } from './hostInput'
 import { worktableUpgrade } from './hostTransport'
-import { WidgetMountRegistry, newWidgetId, widgetManifestPath, type WidgetBinding } from './widgetMount'
+import { WidgetMountRegistry, newWidgetId, widgetManifestPath, widgetTargets, type WidgetBinding } from './widgetMount'
 import { currentSessionOf, openHostSession, sendHostSession, createSessionSnapshotAdapter, childSessionIdsOf, pendingAckOf, sessionRuntimeMs } from './sessionCompat'
 import { cleanPreviewText, previewFromEvents, readSessionPreview, presetApiOf, modelApiOf, createHostSession, blankSessionNeedsWorkspace } from './sessionDetails'
 import { photoStore, kindOf } from './photoStore'
@@ -81,6 +81,8 @@ type ViewState = {
   orderBy: OrderBy
   dock: DockMode
   floatTop: number | null
+  /** 抽屉里已展开「窗口作品列表」的项目 id（true = 展开） */
+  expandedProjects?: Record<string, boolean>
   /** 控制室面板主题：dark/light/system（system = 跟随宿主 color-scheme，即 DSH 深色/白色/跟随系统设置） */
   consoleTheme?: 'dark' | 'light' | 'system'
   /** 控制室每行显示项目数（1-5，默认 3）*/
@@ -358,6 +360,13 @@ function loadView(): ViewState {
       orderBy,
       dock: p.dock === 'float' ? 'float' : 'footer',
       floatTop: typeof p.floatTop === 'number' ? p.floatTop : null,
+      expandedProjects: (() => {
+        const src = p.expandedProjects
+        if (!src || typeof src !== 'object' || Array.isArray(src)) return undefined
+        const out: Record<string, boolean> = {}
+        for (const k of Object.keys(src)) if (src[k] === true) out[k] = true
+        return Object.keys(out).length ? out : undefined
+      })(),
       consoleTheme: p.consoleTheme === 'dark' || p.consoleTheme === 'light' || p.consoleTheme === 'system' ? p.consoleTheme : 'system',
       consoleCols: typeof p.consoleCols === 'number' && p.consoleCols >= 1 && p.consoleCols <= 5 ? Math.round(p.consoleCols) : 3,
       consoleShape: p.consoleShape === 'circle' ? 'circle' : 'square',
@@ -918,6 +927,16 @@ function recordMountedWidget(bindingId: string, raw: string) {
 function persistPendingWidgets() {
   try { localStorage.setItem('dsh.worktable.pendingMount.v2', JSON.stringify(pendingMountRef.current)) } catch {}
 }
+/** 当前组件实例的 flushPendingFor（完成边沿的重试定时器用，避免 effect 依赖与定义顺序互相牵制）。 */
+const widgetFlushRef: { current: ((projectId: string, force?: boolean) => void) | null } = { current: null }
+/** 侧边栏底部「项目」菜单用：拿当前打开的引擎实例（面板未挂载时为空，调用方会先选中工作台面板再重试）。 */
+const worktableActions: { current: { openSplit: (spec: LayoutSpec) => void; openConsole: (explicitBound?: string | null) => void } | null } = { current: null }
+/** 挂载诊断：localStorage['dsh.worktable.debug']==='1' 时打印每一步的去向，便于定位「为什么没挂上」。 */function wtDebug(reason: string, binding?: WidgetBinding) {
+  try {
+    if (localStorage.getItem('dsh.worktable.debug') !== '1') return
+    console.info('[worktable:mount]', reason, binding ? { id: binding.bindingId, pane: binding.paneId, project: binding.projectId } : '')
+  } catch { /* 诊断失败不影响挂载 */ }
+}
 function invalidateWidgetProject(projectId: string) {
   widgetRegistry.revokeProject(projectId)
   for (const [id, pending] of Object.entries(pendingMountRef.current)) {
@@ -936,6 +955,23 @@ function buildMountContent(folder: string, d: any): any {
   const dir = parentPathOf(full)
   const name = basenameOf(full)
   return { kind: 'iframe', url: '/api/worktable/site/' + encodeURIComponent(dir) + '/' + encodeURIComponent(name), title: name }
+}
+
+/** 窗格内容 → 抽屉列表里的短标签（文件名 / 域名 / 内置窗名） */
+function contentLabel(c: any): string {
+  if (!c || typeof c !== 'object') return ''
+  if (c.kind === 'file') return basenameOf(String(c.path ?? ''))
+  if (c.kind === 'iframe') {
+    const u = String(c.url ?? '')
+    if (u.startsWith('/api/worktable/site/')) {
+      const seg = u.split('/').pop() ?? ''
+      try { return decodeURIComponent(seg) } catch { return seg }
+    }
+    try { return new URL(u).hostname || u } catch { return String(c.title ?? u) }
+  }
+  if (c.kind === 'application') return String(c.title ?? '')
+  if (c.kind === 'builtin') return String(c.type ?? '')
+  return String(c.title ?? c.kind ?? '')
 }
 
 /** 每会话最近观察到的待决身份；同为 need 的问题替换也必须重新点亮。 */
@@ -1856,6 +1892,7 @@ function buildCustomLayoutPrompt(req: string): string {
   }
 
   actionsRef.current = { openSplit, openConsole }
+  worktableActions.current = actionsRef.current
 
   /** 打开对话绑定弹窗：抓取会话分组 + 锚点定位 */
   const openBindPick = useCallback((id: string, anchor: HTMLElement) => {
@@ -2071,25 +2108,65 @@ function buildCustomLayoutPrompt(req: string): string {
   const [widgetTick, setWidgetTick] = useState(0)
   useEffect(() => widgetRegistry.subscribe(() => setWidgetTick((n) => n + 1)), [])
 
+  /** 面板没开时把结果写进持久化布局（layouts/views），并同步布局文件；写不进去才退回 pending 队列。 */
+  const mountToStoredSpec = useCallback((binding: WidgetBinding, row: 'left' | 'top' | 'main', index: number, content: any): boolean => {
+    const id = binding.projectId
+    const pr = projectsRef.current.projects
+    const stored = (pr.views[id] ?? pr.layouts.find((l) => l.id === id)) as LayoutSpec | undefined
+    if (!stored) return false
+    const target = widgetTargets(stored).find((t) => t.pane.id === binding.paneId)
+    const row2 = (target?.row ?? row) as 'left' | 'top' | 'main'
+    const idx = target ? target.index : index
+    const next = applyPaneContentToSpec(stored, row2, idx, content)
+    if (!next) return false
+    persistProjects((prev) => (prev.views[id]
+      ? { ...prev, views: { ...prev.views, [id]: next } }
+      : { ...prev, layouts: prev.layouts.map((l) => (l.id === id ? next : l)) }))
+    const folder = pr.folders[id]
+    if (folder) {
+      // schedule 只有在目录已被 read 过（writable）时才真正落盘；项目没开过就先读一次再写。
+      void (async () => {
+        try {
+          let readStatus = ''
+          const st = layoutClient.current.state(folder)
+          // state() 不暴露 writable，只能从状态推断：saved/unsaved 才有写权限
+          let writable = st.status === 'saved' || st.status === 'unsaved'
+          if (st.status === 'idle') {
+            const r = await layoutClient.current.read(folder, id)
+            readStatus = String(r?.status ?? '')
+            if (readStatus === 'stale' || readStatus === 'conflict' || readStatus === 'ambiguous') return
+            writable = readStatus === 'ok' || readStatus === 'missing' || readStatus === 'legacy'
+          }
+          if (!writable) { wtDebug('file-not-writable:' + readStatus + '/' + layoutClient.current.state(folder).status, binding); return }
+          layoutClient.current.schedule(folder, layoutSnapshot(next, cachedLayoutGeometry(next), pr.nameOverrides[id] ?? next.title))
+          await layoutClient.current.flush(folder)
+          wtDebug('file-scheduled', binding)
+        } catch (e) { wtDebug('file-write-failed:' + String(e), binding) }
+      })()
+    }
+    return true
+  }, [])
+
   /** 只处理当前有效绑定。await 后与实际替换前重新查归属，窗口编号非法时不退到窗口1。 */
   const applyWidgetManifest = useCallback(async (binding: WidgetBinding, rawManifest: string | null, force = false): Promise<void> => {
     let current = widgetProjectOf(binding.projectId)
-    if (!mountedRef.current || !widgetRegistry.isCurrent(binding, current.spec, current.folder)) return
+    if (!mountedRef.current || !widgetRegistry.isCurrent(binding, current.spec, current.folder)) { wtDebug('not-current', binding); return }
     const readSeq = (widgetReadSeqRef.current[binding.bindingId] ?? 0) + 1
     widgetReadSeqRef.current[binding.bindingId] = readSeq
     try {
       let raw = rawManifest
       if (raw == null) {
         const r = await fetch('/api/worktable/file?path=' + encodeURIComponent(widgetManifestPath(binding)), { cache: 'no-store' })
-        if (!r.ok) return
+        if (!r.ok) { wtDebug('manifest-unreadable-' + r.status, binding); return }
         raw = (await r.text()).trim()
       }
       current = widgetProjectOf(binding.projectId)
-      if (!mountedRef.current || !raw || widgetReadSeqRef.current[binding.bindingId] !== readSeq) return
+      if (!mountedRef.current || !raw || widgetReadSeqRef.current[binding.bindingId] !== readSeq) { wtDebug('stale-or-empty', binding); return }
       const resolved = widgetRegistry.resolve(binding, raw, current.spec, current.folder)
-      if (!resolved || (!force && mountedWidgetRef.current[binding.bindingId] === raw)) return
+      if (!resolved) { wtDebug('manifest-mismatch', binding); return }
+      if (!force && mountedWidgetRef.current[binding.bindingId] === raw) { wtDebug('already-mounted', binding); return }
       const content = buildMountContent(binding.folder, resolved.item)
-      if (!content) return
+      if (!content) { wtDebug('no-content', binding); return }
       const open = splitStore.active && splitStore.spec?.id === binding.projectId
       if (open) {
         // 新标签 id 使同名 HTML 在下一次完成后重新加载；不会用 raw 指纹挡住追改。
@@ -2097,9 +2174,17 @@ function buildCustomLayoutPrompt(req: string): string {
         recordMountedWidget(binding.bindingId, raw)
         delete pendingMountRef.current[binding.bindingId]
         persistPendingWidgets()
+        wtDebug('mounted-live', binding)
+      } else if (mountToStoredSpec(binding, resolved.target.row, resolved.target.index, content)) {
+        // 面板没开也写进持久化布局：下次打开项目直接从布局文件恢复，不再依赖打开时机。
+        recordMountedWidget(binding.bindingId, raw)
+        delete pendingMountRef.current[binding.bindingId]
+        persistPendingWidgets()
+        wtDebug('mounted-stored', binding)
       } else {
         pendingMountRef.current[binding.bindingId] = { binding }
         persistPendingWidgets()
+        wtDebug('queued-pending', binding)
       }
     } catch { /* 没有可验证的结果，不挂载旧目录的其他文件。 */ }
   }, [])
@@ -2170,6 +2255,100 @@ function buildCustomLayoutPrompt(req: string): string {
     }
     return map
   }, [projects.bindings, notifyTick, collectKids])
+
+  /** 消费某项目的待挂载队列：面板已打开时锁窗，否则写进持久化布局。 */
+  const flushPendingFor = useCallback((projectId: string, force = true) => {
+    for (const pending of Object.values(pendingMountRef.current)) {
+      if (pending?.binding?.projectId !== projectId) continue
+      void applyWidgetManifest(pending.binding, null, force)
+    }
+  }, [applyWidgetManifest])
+  widgetFlushRef.current = flushPendingFor
+
+  // 面板切到某个项目时补挂队列（打开项目 / 切会话 / 导航完成都会走到这里）
+  const lastFlushedWidgetId = useRef<string | null>(null)
+  useEffect(() => splitStore.subscribe(() => {
+    const id = splitStore.active && splitStore.spec ? splitStore.spec.id : null
+    if (!id) { lastFlushedWidgetId.current = null; return }
+    if (id === lastFlushedWidgetId.current) return
+    lastFlushedWidgetId.current = id
+    flushPendingFor(id, true)
+  }), [flushPendingFor])
+
+  // 完成之后导航/切会话仍是异步的：留一个退避重试点，把「读到那一刻面板还没打开」的队列补挂上
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      for (const pending of Object.values(pendingMountRef.current)) {
+        widgetFlushRef.current?.(pending.binding.projectId, true)
+      }
+    }, 1500)
+    return () => window.clearTimeout(timer)
+  }, [notifyTick])
+
+  // 诊断入口：控制台执行 __wtWidgetDiag() 可直接看到绑定/队列/已挂载
+  useEffect(() => {
+    try {
+      ;(window as any).__wtWidgetDiag = () => ({
+        active: splitStore.active ? splitStore.spec?.id ?? null : null,
+        bindings: widgetRegistry.entries().map((b) => ({ project: b.projectId, pane: b.paneId, window: b.window, manifest: widgetManifestPath(b) })),
+        pending: Object.keys(pendingMountRef.current),
+        mounted: Object.keys(mountedWidgetRef.current),
+      })
+    } catch { /* 诊断挂载失败不影响主流程 */ }
+  }, [])
+
+  /** 抽屉里的「窗口作品」列表：每个项目每个窗格当前挂着什么、自动挂载处于什么状态。 */  const artifactsByProject = useMemo(() => {
+    type ArtItem = { key: string; row: 'left' | 'top' | 'main'; index: number; window: string; paneId: string; label: string; tabId: string; status: 'ready' | 'pending' | 'mounted' | 'bound' | 'empty'; content: any }
+    const out: Record<string, ArtItem[]> = {}
+    const specs: LayoutSpec[] = [...projects.layouts, ...Object.values(projects.views)] as LayoutSpec[]
+    for (const spec of specs) {
+      if (!spec || typeof spec.id !== 'string' || spec.id === CONSOLE_ID) continue
+      if (out[spec.id]) continue
+      const bindings = widgetRegistry.entries(spec.id)
+      out[spec.id] = widgetTargets(spec).map((t) => {
+        const pane: any = t.pane
+        const tab = (pane.tabs ?? [])[0]
+        const content = tab?.content ?? null
+        const bound = bindings.find((b) => b.paneId === pane.id)
+        const isPending = bound ? !!pendingMountRef.current[bound.bindingId] : false
+        const isMounted = bound ? !!mountedWidgetRef.current[bound.bindingId] : false
+        return {
+          key: spec.id + ':' + String(pane.id),
+          row: t.row,
+          index: t.index,
+          window: t.window,
+          paneId: String(pane.id),
+          label: content ? contentLabel(content) : (tab?.title ?? ''),
+          tabId: tab?.id ?? '',
+          status: content ? 'ready' : bound ? (isPending ? 'pending' : isMounted ? 'mounted' : 'bound') : 'empty',
+          content,
+        }
+      })
+    }
+    return out
+  }, [projects.layouts, projects.views, widgetTick])
+
+  const toggleProjectExpanded = (id: string) => {
+    const cur = viewRef.current.expandedProjects ?? {}
+    persistView({ expandedProjects: { ...cur, [id]: cur[id] !== true } })
+  }
+
+  /** 点作品条目：有内容 → 打开项目并切到该标签（setActiveTab 不会撤销自动挂载）；只有清单 → 立即挂载。 */
+  const openArtifact = (spec: LayoutSpec, item: { row: 'left' | 'top' | 'main'; index: number; tabId: string; content: any }) => {
+    if (!item.content) {
+      flushPendingFor(spec.id, true)
+      void openSplit(spec)
+      reportUsed(spec.id)
+      return
+    }
+    void openSplit(spec)
+    reportUsed(spec.id)
+    window.setTimeout(() => {
+      try {
+        if (splitStore.active && splitStore.spec?.id === spec.id && item.tabId) splitStore.setActiveTab(item.row, item.index, item.tabId)
+      } catch { /* 切标签失败不影响打开 */ }
+    }, 140)
+  }
 
   /** 点开项目 = 确认提醒：ack 当前会话（含子代理）的待决/完成状态，圆点恢复常态实心 */
   const ackProjectNotify = (projectId: string) => {
@@ -3275,47 +3454,83 @@ function buildCustomLayoutPrompt(req: string): string {
         {renderProjectSlot
           ? renderProjectSlot('sidebar.worktable.project', ownerProps)
           : (visibleLayouts.length === 0 ? <div className="dsh-wt_empty">{t('empty')}</div> : null)}
-        {visibleLayouts.map((l) => (
-          <button
-            key={l.id}
-            type="button"
-            className="dsh-wt_layout"
-            data-on={activeSplitId === l.id ? 'true' : 'false'}
-            style={{ order: effectiveOrder.indexOf(l.id) + 1000, position: 'relative' }}
-            onClick={() => { openSplit(l); reportUsed(l.id) }}
-          >
-            <span
-              className="dsh-wt_layoutIcon dsh-wt_iconPick"
-              role="button"
-              tabIndex={0}
-              title={t('icons.change')}
-              onClick={(e) => { e.stopPropagation(); openIconPick('layout', l.id, e.currentTarget as HTMLElement) }}
-            >{l.icon ?? '🧱'}</span>
-            <span className="dsh-wt_layoutText">
-              <span className="dsh-wt_layoutName">{projects.nameOverrides[l.id] ?? l.title}</span>
-            </span>
-            <span
-              className={'dsh-wt_bindBtn'}
-              role="button"
-              tabIndex={0}
-              data-bound={bindNotifyMap[l.id] ?? (projects.bindings[l.id] ? 'true' : 'false')}
-              data-tip={projects.bindings[l.id]
-                ? t('bind.tipBound', { name: boundSessionTitle(projects.bindings[l.id]) }) + (bindNotifyMap[l.id] === 'busy' ? t('bind.tipBusy') : bindNotifyMap[l.id] === 'done' ? t('bind.tipDone') : bindNotifyMap[l.id] === 'need' ? t('bind.tipNeed') : '')
-                : t('bind.tipUnbound')}
-              aria-label={projects.bindings[l.id] ? t('bind.tipBound', { name: boundSessionTitle(projects.bindings[l.id]) }) : t('bind.tipUnbound')}
-              onClick={(e) => { e.stopPropagation(); openBindPick(l.id, e.currentTarget as HTMLElement) }}
-            ><span className="dsh-wt_bindCircles" aria-hidden /></span>
-            <span
-              className="dsh-wt_rowDel"
-              role="button"
-              tabIndex={0}
-              title={t('confirm.delete')}
-              aria-label={t('confirm.delete') + ' ' + (projects.nameOverrides[l.id] ?? l.title)}
-              onClick={(e) => { e.stopPropagation(); askDelete('layout', l.id, projects.nameOverrides[l.id] ?? l.title) }}
-            >✕</span>
-            <span className="dsh-wt_layoutArrow" aria-hidden>›</span>
-          </button>
-        ))}
+        {visibleLayouts.map((l) => {
+          const arts = artifactsByProject[l.id] ?? []
+          const expanded = (view.expandedProjects ?? {})[l.id] === true
+          const pname = projects.nameOverrides[l.id] ?? l.title
+          return (
+            <div key={l.id} className="dsh-wt_layoutGroup" style={{ order: effectiveOrder.indexOf(l.id) + 1000 }}>
+              <button
+                type="button"
+                className="dsh-wt_layout"
+                data-on={activeSplitId === l.id ? 'true' : 'false'}
+                style={{ position: 'relative' }}
+                onClick={() => { openSplit(l); reportUsed(l.id) }}
+              >
+                <span
+                  className="dsh-wt_layoutIcon dsh-wt_iconPick"
+                  role="button"
+                  tabIndex={0}
+                  title={t('icons.change')}
+                  onClick={(e) => { e.stopPropagation(); openIconPick('layout', l.id, e.currentTarget as HTMLElement) }}
+                >{l.icon ?? '🧱'}</span>
+                <span className="dsh-wt_layoutText">
+                  <span className="dsh-wt_layoutName">{projects.nameOverrides[l.id] ?? l.title}</span>
+                </span>
+                <span
+                  className={'dsh-wt_bindBtn'}
+                  role="button"
+                  tabIndex={0}
+                  data-bound={bindNotifyMap[l.id] ?? (projects.bindings[l.id] ? 'true' : 'false')}
+                  data-tip={projects.bindings[l.id]
+                    ? t('bind.tipBound', { name: boundSessionTitle(projects.bindings[l.id]) }) + (bindNotifyMap[l.id] === 'busy' ? t('bind.tipBusy') : bindNotifyMap[l.id] === 'done' ? t('bind.tipDone') : bindNotifyMap[l.id] === 'need' ? t('bind.tipNeed') : '')
+                    : t('bind.tipUnbound')}
+                  aria-label={projects.bindings[l.id] ? t('bind.tipBound', { name: boundSessionTitle(projects.bindings[l.id]) }) : t('bind.tipUnbound')}
+                  onClick={(e) => { e.stopPropagation(); openBindPick(l.id, e.currentTarget as HTMLElement) }}
+                ><span className="dsh-wt_bindCircles" aria-hidden /></span>
+                <span
+                  className="dsh-wt_rowDel"
+                  role="button"
+                  tabIndex={0}
+                  title={t('confirm.delete')}
+                  aria-label={t('confirm.delete') + ' ' + (projects.nameOverrides[l.id] ?? l.title)}
+                  onClick={(e) => { e.stopPropagation(); askDelete('layout', l.id, projects.nameOverrides[l.id] ?? l.title) }}
+                >✕</span>
+                <span className="dsh-wt_layoutArrow" aria-hidden>›</span>
+              </button>
+              <button
+                type="button"
+                className="dsh-wt_layoutExpand"
+                aria-expanded={expanded}
+                aria-controls={'dsh-wt-arts-' + l.id}
+                aria-label={(expanded ? t('artifacts.collapse') : t('artifacts.expand')) + ' ' + pname}
+                title={expanded ? t('artifacts.collapse') : t('artifacts.expand')}
+                onClick={() => toggleProjectExpanded(l.id)}
+              >{expanded ? '▾' : '▸'}</button>
+              {expanded && (
+                <div className="dsh-wt_artifacts" id={'dsh-wt-arts-' + l.id} role="group" aria-label={pname + ' · ' + t('artifacts.title')}>
+                  {arts.length === 0
+                    ? <div className="dsh-wt_artifactEmpty">{t('artifacts.none')}</div>
+                    : arts.map((a) => (
+                      <button
+                        key={a.key}
+                        type="button"
+                        className="dsh-wt_artifact"
+                        data-status={a.status}
+                        title={a.label || t('artifacts.blank')}
+                        onClick={() => openArtifact(l, a)}
+                      >
+                        <span className="dsh-wt_artifactName">{a.window}{a.label ? ' · ' + a.label : ''}</span>
+                        <span className="dsh-wt_artifactStatus">
+                          {a.status === 'pending' ? t('artifacts.pending') : a.status === 'mounted' ? t('artifacts.mounted') : a.status === 'bound' ? t('artifacts.bound') : a.status === 'ready' ? t('artifacts.ready') : t('artifacts.blank')}
+                        </span>
+                      </button>
+                    ))}
+                </div>
+              )}
+            </div>
+          )
+        })}
       </div>
 
       {visibleShortcuts.length > 0 && (
@@ -3477,6 +3692,13 @@ export function apply(ctx: any) {
     name: 'main',
     key: PANEL_ID,
   }, WorktableMainPage), 'dsh-worktable: main page')
+
+  // 侧边栏底部入口：点一下直接选项目/窗口，不必先打开工作台面板
+  ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
+    name: 'sidebar.footer.action',
+    id: 'dsh-worktable-projects',
+    order: 10,
+  }, WorktableProjectsAction), 'dsh-worktable: sidebar projects menu')
 }
 
 /** 面板入口图标：与宿主其他面板图标同规格的 1.7 描边四宫格。 */
@@ -3505,6 +3727,135 @@ function WorktableMainPage() {
         <ConsolePane />
       </div>
     </div>
+  )
+}
+
+// ── 侧边栏底部「项目」入口：一次点击直接选项目 / 窗口，不必先进工作台面板 ──
+type SidebarProject = { id: string; title: string; icon: string; console?: boolean; windows: { label: string; status: string }[] }
+
+/** 从本地项目表读侧边栏菜单数据（每次打开菜单现读，避免与面板状态不同步）。 */
+function buildSidebarProjects(): SidebarProject[] {
+  const pr = loadProjects()
+  const out: SidebarProject[] = []
+  const seen = new Set<string>()
+  const specs = [...pr.layouts, ...Object.values(pr.views)] as LayoutSpec[]
+  for (const spec of specs) {
+    if (!spec || typeof spec.id !== 'string' || seen.has(spec.id) || spec.id === CONSOLE_ID) continue
+    seen.add(spec.id)
+    const bindings = widgetRegistry.entries(spec.id)
+    const windows = widgetTargets(spec).slice(0, 5).map((t) => {
+      const pane: any = t.pane
+      const tab = (pane.tabs ?? [])[0]
+      const bound = bindings.find((b) => b.paneId === pane.id)
+      let status = '空'
+      if (tab?.content) status = '有内容'
+      else if (bound) status = pendingMountRef.current[bound.bindingId] ? '待挂载' : '有清单'
+      return { label: t.window + (tab?.title ? ' · ' + tab.title : ''), status }
+    })
+    out.push({ id: spec.id, title: pr.nameOverrides[spec.id] ?? spec.title, icon: (spec as any).icon ?? '🧱', windows })
+  }
+  const order = pr.order ?? []
+  out.sort((a, b) => {
+    const ia = order.indexOf(a.id), ib = order.indexOf(b.id)
+    return (ia < 0 ? 1e6 : ia) - (ib < 0 ? 1e6 : ib)
+  })
+  return out
+}
+
+/** 等到工作台引擎实例可用：面板没挂载就先选中「工作台」面板再等它挂载。 */
+function waitForWorktableActions(): Promise<typeof worktableActions.current> {
+  return new Promise((resolve) => {
+    if (worktableActions.current) return resolve(worktableActions.current)
+    try { (document.querySelector('button[aria-label="工作台"]') as HTMLElement | null)?.click() } catch { /* 宿主结构变化时退回直接开布局 */ }
+    const started = Date.now()
+    const tick = () => {
+      if (worktableActions.current || Date.now() - started > 2500) return resolve(worktableActions.current)
+      window.setTimeout(tick, 60)
+    }
+    tick()
+  })
+}
+
+async function openSidebarProject(target: { id: string; console?: boolean }) {
+  if (target.console) { (await waitForWorktableActions())?.openConsole(); return }
+  const pr = loadProjects()
+  const spec = (pr.layouts.find((l) => l.id === target.id) ?? pr.views[target.id]) as LayoutSpec | undefined
+  if (!spec) return
+  const api = await waitForWorktableActions()
+  if (api) api.openSplit(spec)
+  else { try { splitStore.open(spec) } catch { /* 宿主未就绪时静默失败，不弹错 */ } }
+}
+
+/** 侧边栏底部的「项目」按钮 + 项目/窗口菜单。 */
+function WorktableProjectsAction({ wide }: any) {
+  const [open, setOpen] = useState(false)
+  const [items, setItems] = useState<SidebarProject[]>([])
+  const [pos, setPos] = useState<{ left: number; bottom: number } | null>(null)
+  const btnRef = useRef<HTMLButtonElement | null>(null)
+  useEffect(() => {
+    if (!open) return
+    const close = () => setOpen(false)
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false) }
+    window.addEventListener('click', close)
+    window.addEventListener('keydown', onKey)
+    return () => { window.removeEventListener('click', close); window.removeEventListener('keydown', onKey) }
+  }, [open])
+  const toggle = () => {
+    if (open) { setOpen(false); return }
+    const r = btnRef.current?.getBoundingClientRect()
+    if (r) setPos({ left: Math.max(8, Math.min(r.left, window.innerWidth - 304)), bottom: window.innerHeight - r.top + 8 })
+    setItems(buildSidebarProjects())
+    setOpen(true)
+  }
+  const openPanel = () => { setOpen(false); try { (document.querySelector('button[aria-label="工作台"]') as HTMLElement | null)?.click() } catch {} }
+  return (
+    <>
+      <button
+        ref={btnRef}
+        type="button"
+        className={'dsh-wt_footBtn' + (wide ? ' dsh-wt_footBtnWide' : '')}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label="工作台项目"
+        title="工作台项目：直接打开已做好的窗口"
+        onClick={(e) => { e.stopPropagation(); toggle() }}
+      >
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" aria-hidden>
+          <rect x="4" y="4" width="7" height="7" rx="1.6" />
+          <rect x="13" y="4" width="7" height="7" rx="1.6" />
+          <rect x="4" y="13" width="13" height="7" rx="1.6" />
+        </svg>
+        {wide ? <span className="dsh-wt_footBtnText">项目</span> : null}
+      </button>
+      {open && pos ? (
+        <div className="dsh-wt_projMenu" role="menu" aria-label="工作台项目" style={{ left: pos.left, bottom: pos.bottom }} onClick={(e) => e.stopPropagation()}>
+          <div className="dsh-wt_projMenuHead">工作台项目</div>
+          <button type="button" role="menuitem" className="dsh-wt_projRow" onClick={() => { setOpen(false); void openSidebarProject({ id: CONSOLE_ID, console: true }) }}>
+            <span className="dsh-wt_projIcon" aria-hidden>🖥️</span>
+            <span className="dsh-wt_projName">控制室</span>
+          </button>
+          {items.map((p) => (
+            <div key={p.id}>
+              <button type="button" role="menuitem" className="dsh-wt_projRow" onClick={() => { setOpen(false); void openSidebarProject(p) }}>
+                <span className="dsh-wt_projIcon" aria-hidden>{p.icon}</span>
+                <span className="dsh-wt_projName">{p.title}</span>
+                <span className="dsh-wt_projCount">{p.windows.length ? p.windows.length + ' 窗' : ''}</span>
+              </button>
+              {p.windows.map((w) => (
+                <div key={w.label} className="dsh-wt_projWin">
+                  <span className="dsh-wt_projWinName">{w.label}</span>
+                  <span className="dsh-wt_projWinStatus" data-on={w.status === '有内容' ? 'true' : undefined}>{w.status}</span>
+                </div>
+              ))}
+            </div>
+          ))}
+          {items.length === 0 ? <div className="dsh-wt_projEmpty">还没有项目</div> : null}
+          <div className="dsh-wt_projMenuFoot">
+            <button type="button" className="dsh-wt_projMore" onClick={openPanel}>打开完整工作台</button>
+          </div>
+        </div>
+      ) : null}
+    </>
   )
 }
 

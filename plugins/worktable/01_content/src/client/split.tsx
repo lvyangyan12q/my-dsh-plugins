@@ -110,6 +110,28 @@ function withLeftPanes(spec: any, panes: SplitPane[]): any {
   return { ...spec, left: first ?? null, leftMore: rest.length ? rest : null }
 }
 
+/** 纯函数：把内容写进 spec 指定窗格（不触碰内存引擎）。
+ * 供「项目没打开时也要把自动挂载结果写进持久化布局」使用；窗格不存在时返回 null。 */
+export function applyPaneContentToSpec(spec: LayoutSpec, row: PaneRow, index: number, content: SplitContent): LayoutSpec | null {
+  const tab: PaneTab = { id: 'w' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2), title: tabTitleOf(content), content, active: 0 }
+  const mutate = (pane: SplitPane): SplitPane => ({ ...pane, content: null, tabs: [tab], active: 0 })
+  if (row === 'left') {
+    const lp = leftPanesOf(spec)
+    if (!lp[index]) return null
+    return withLeftPanes(spec, lp.map((p, k) => (k === index ? mutate(p) : p)))
+  }
+  if (row === 'top') {
+    const top = [...(spec.top ?? [])]
+    if (!top[index]) return null
+    top[index] = mutate(top[index])
+    return { ...spec, top }
+  }
+  const main = [...spec.main]
+  if (!main[index]) return null
+  main[index] = mutate(main[index])
+  return { ...spec, main }
+}
+
 type SplitState = {
   active: boolean
   spec: LayoutSpec | null
