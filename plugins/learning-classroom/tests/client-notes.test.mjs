@@ -321,6 +321,34 @@ test('保存失败时保留编辑内容并说明原因，可以重试保存', as
   }
 })
 
+test('保存失败后可复制当前内容，剪贴板不可用时给出手动复制提示', async () => {
+  const store = noteStore({ '笔记/我的笔记.md': '# 我的笔记\n\n原文\n' })
+  const ui = await mount(store)
+  const originalClipboard = navigator.clipboard
+  let copied = ''
+  try {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { async writeText(text) { copied = text } },
+    })
+    store.setNextSaveError(Object.assign(new Error('磁盘不可写。'), { code: 'note-save-failed' }))
+    await ui.type('# 待复制内容\n')
+    await ui.wait(30)
+
+    assert.match(ui.status(), /保存失败/)
+    await ui.click('复制内容')
+    assert.equal(copied, '# 待复制内容\n', '复制按钮写入当前编辑正文')
+    assert.match(ui.text(), /已复制当前笔记内容/)
+
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined })
+    await ui.click('复制内容')
+    assert.match(ui.text(), /无法访问剪贴板/)
+  } finally {
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: originalClipboard })
+    await ui.unmount()
+  }
+})
+
 test('可以在 笔记/ 目录下的多个 Markdown 文件之间切换', async () => {
   const store = noteStore({
     '笔记/我的笔记.md': '# 我的笔记\n',

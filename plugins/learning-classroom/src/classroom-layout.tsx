@@ -57,8 +57,9 @@ export interface ClassroomLayoutViewProps {
 export type ClassroomMainView = 'lecture' | 'canvas'
 
 const styles = `
-.lc-layout-root{display:flex;flex-direction:column;gap:8px;min-height:0;flex:1}
-.lc-layout-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.lc-layout-root{display:flex;flex-direction:column;gap:8px;min-height:0;min-width:0;max-width:100%;flex:1;overflow-x:hidden}
+.lc-layout-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;max-width:100%}
+.lc-layout-tabs{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;max-width:100%}
 .lc-layout-caption{font-size:12px;color:var(--dsh-text-secondary,#59636e)}
 .lc-layout-toggle,.lc-layout-tab,.lc-layout-reset{padding:3px 10px;border:1px solid var(--dsh-border,#d8dee4);border-radius:999px;background:var(--dsh-surface,#fff);color:inherit;font-size:12px;cursor:pointer}
 .lc-layout-tab[aria-pressed="true"]{border-color:var(--dsh-accent,#0969da);background:#ddf4ff;color:#0969da;font-weight:600}
@@ -113,6 +114,7 @@ export function ClassroomLayoutView(props: ClassroomLayoutViewProps) {
   const resetRef = useRef<HTMLButtonElement | null>(null)
   const lastFocus = useRef<HTMLElement | null>(null)
   const wasNarrow = useRef<boolean | null>(null)
+  const narrowTrigger = useRef<Partial<Record<ClassroomZone, HTMLElement | null>>>({})
 
   const current = draft ?? layout
   // Decide from the committed layout, not the drag preview: a separator drag
@@ -235,6 +237,18 @@ export function ClassroomLayoutView(props: ClassroomLayoutViewProps) {
     commit(next)
   }
 
+  const closeNarrowPanel = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!narrow || activeZone === 'lecture' || event.key !== 'Escape' || event.defaultPrevented) return
+    const target = event.target
+    if (target instanceof HTMLElement && target.closest('.lc-layout-bar') !== null) return
+    const closing = activeZone
+    event.preventDefault()
+    setActiveZone('lecture')
+    const trigger = narrowTrigger.current[closing]
+      ?? root.current?.querySelector<HTMLButtonElement>(`[data-narrow-zone="${closing}"]`)
+    if (trigger && trigger.isConnected) trigger.focus()
+  }
+
   return (
     <div
       className="lc-layout-root"
@@ -242,12 +256,13 @@ export function ClassroomLayoutView(props: ClassroomLayoutViewProps) {
       onFocusCapture={event => {
         if (event.target instanceof HTMLElement) lastFocus.current = event.target
       }}
+      onKeyDown={closeNarrowPanel}
     >
       <style>{styles}</style>
       <div className="lc-layout-bar" role="toolbar" aria-label="课堂布局">
         <span className="lc-layout-caption">{narrow ? '分区' : '分栏'}</span>
         {narrow && (
-          <div key="narrow-tabs" role="group" aria-label="课堂分区">
+          <div key="narrow-tabs" className="lc-layout-tabs" role="group" aria-label="课堂分区">
             {zoneIds.map(zone => {
               const label = zone === 'lecture' && mainView === 'canvas' ? '脉络' : zoneLabels[zone]
               return (
@@ -258,7 +273,10 @@ export function ClassroomLayoutView(props: ClassroomLayoutViewProps) {
                   aria-pressed={activeZone === zone}
                   tabIndex={activeZone === zone ? 0 : -1}
                   data-narrow-zone={zone}
-                  onClick={() => setActiveZone(resolveNarrowZone(zone))}
+                  onClick={event => {
+                    narrowTrigger.current[zone] = event.currentTarget
+                    setActiveZone(resolveNarrowZone(zone))
+                  }}
                   onKeyDown={event => moveNarrow(zone, event)}
                 >
                   {label}

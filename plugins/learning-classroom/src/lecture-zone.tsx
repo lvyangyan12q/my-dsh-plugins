@@ -379,8 +379,9 @@ export function LectureZone(props: LectureZoneProps) {
   const [candidatesError, setCandidatesError] = useState('')
   const [linking, setLinking] = useState<string | null>(null)
   const [linkError, setLinkError] = useState('')
-  /** The lecture an experiment was opened from, including its scroll position. */
+  /** The lecture a preview or experiment was opened from, including its scroll position. */
   const [returnTo, setReturnTo] = useState<{ path: string; title: string; scrollTop: number } | null>(null)
+  const linkTriggerRef = useRef<HTMLButtonElement | null>(null)
   const paneRef = useRef<HTMLElement | null>(null)
   const pendingScroll = useRef<number | null>(null)
   // Positions saved by this reader, keyed by space: a late response for the
@@ -554,17 +555,17 @@ export function LectureZone(props: LectureZoneProps) {
     const row = list?.lectures.find(lecture => lecture.path === path)
     const targetKind = row?.kind ?? (path.toLowerCase().endsWith('.html') ? 'experiment' : 'markdown')
     const currentDoc = reader.status === 'ready' && reader.doc.kind === 'markdown' ? reader.doc : null
-    if (targetKind === 'experiment' && currentDoc !== null) {
-      // Capture the reading position before the experiment replaces the body;
-      // the return action restores it after the lecture is rendered again.
-      setReturnTo({
+    if ((targetKind === 'experiment' || options.fromLink === true) && currentDoc !== null && path !== currentDoc.path) {
+      // Capture the reading position before a preview or experiment replaces the
+      // body; keep the earliest anchor when chaining previews.
+      setReturnTo(prev => prev ?? {
         path: currentDoc.path,
         title: currentDoc.title,
         scrollTop: paneRef.current?.scrollTop ?? 0,
       })
-    } else if (targetKind !== 'experiment') {
+    } else if (targetKind !== 'experiment' && options.keepScroll !== true) {
       setReturnTo(null)
-      if (options.keepScroll !== true) pendingScroll.current = null
+      pendingScroll.current = null
     }
     setNotice('')
     setSelected(path)
@@ -672,6 +673,8 @@ export function LectureZone(props: LectureZoneProps) {
 
   const onPaneScroll = (event: ReactUIEvent<HTMLElement>): void => {
     if (reader.status !== 'ready') return
+    // Previewing another section or experiment must not advance the main reading position.
+    if (returnTo !== null) return
     savePositionSoon(reader.doc.path, Math.round(event.currentTarget.scrollTop))
   }
 
@@ -783,6 +786,15 @@ export function LectureZone(props: LectureZoneProps) {
     } finally {
       if (alive.current && generation.current === mine) setCandidatesLoading(false)
     }
+  }
+
+  const closeCandidates = () => {
+    setCandidatePanel(false)
+    setCandidates(null)
+    setCandidatesError('')
+    setLinkError('')
+    const trigger = linkTriggerRef.current
+    if (trigger !== null && trigger.isConnected) trigger.focus()
   }
 
   /** Link an existing file in place; the directory refreshes from the Host response. */
@@ -909,7 +921,6 @@ export function LectureZone(props: LectureZoneProps) {
 
         <div className="lc-directory-head">
           <h3>讲义</h3>
-          <button className="lc-secondary lc-lecture-refresh" aria-label="刷新讲义目录" disabled={busy} onClick={reload}>刷新目录</button>
         </div>
         {listState.status === 'loading' && <p className="lc-hint" role="status">正在读取讲义目录…</p>}
         {listState.status === 'failed' && <p className="lc-hint">无法读取讲义目录。</p>}
@@ -936,67 +947,83 @@ export function LectureZone(props: LectureZoneProps) {
           ))}
         </ul>
 
-        {(linkedRows.length > 0 || canLink) && (
-          <section className="lc-linked" aria-label="已关联文件">
-            <div className="lc-directory-head">
-              <h3>已关联文件</h3>
-              {canLink && (
-                <button className="lc-secondary" disabled={busy || linking !== null} onClick={() => void openCandidates()}>关联已有文件</button>
-              )}
-            </div>
-            {linkedRows.length === 0 && (
-              <p className="lc-hint">还没有关联本空间已有的文件。关联只登记路径，不复制、不移动原文件。</p>
-            )}
-            <ul className="lc-linked-list">
-              {linkedChapters.flatMap(group => group.entries.map(row => (
-                <li key={row.path}>
-                  <button
-                    aria-current={selected === row.path ? 'true' : undefined}
-                    disabled={busy || row.missing}
-                    title={row.path}
-                    onClick={() => void select(row.path)}
-                  >
-                    {row.title}{row.missing ? '（文件缺失）' : ''}
-                  </button>
-                  {canLink && (
-                    <button
-                      className="lc-secondary"
-                      aria-label={`取消关联 ${row.title}`}
-                      disabled={busy || linking !== null}
-                      onClick={() => void unlinkExisting(row.path)}
-                    >
-                      取消关联
-                    </button>
-                  )}
-                </li>
-              )))}
-            </ul>
-            {candidatePanel && (
-              <div className="lc-candidates" aria-label="可关联文件">
-                <p className="lc-hint">从学习空间已有文件里选一个加入目录；文件留在原处，不复制、不移动。</p>
-                {candidatesLoading && <p className="lc-hint" role="status">正在查找可关联文件…</p>}
-                {candidatesError !== '' && <p className="lc-hint" role="alert">{candidatesError}</p>}
-                {!candidatesLoading && candidatesError === '' && candidates !== null && candidates.files.length === 0 && (
-                  <p className="lc-hint">没有可关联的文件。把 .md 或 .html 放进这个学习空间的其他文件夹后再试。</p>
+        <details className="lc-materials" aria-label="资料区">
+          <summary>资料与文件</summary>
+          <div className="lc-directory-head">
+            <button className="lc-secondary lc-lecture-refresh" aria-label="刷新讲义目录" disabled={busy} onClick={reload}>刷新目录</button>
+          </div>
+          {(linkedRows.length > 0 || canLink) && (
+            <section className="lc-linked" aria-label="已关联文件">
+              <div className="lc-directory-head">
+                <h3>已关联文件</h3>
+                {canLink && (
+                  <button ref={linkTriggerRef} className="lc-secondary" disabled={busy || linking !== null} onClick={() => void openCandidates()}>关联已有文件</button>
                 )}
-                <ul className="lc-candidate-list">
-                  {candidates?.files.map(file => (
-                    <li key={file.path}>
-                      <button className="lc-secondary" disabled={busy || linking !== null} onClick={() => void linkExisting(file.path)}>
-                        {file.title}
-                      </button>
-                      <span className="lc-lecture-path">{file.path}</span>
-                    </li>
-                  ))}
-                </ul>
-                {candidates?.truncated === true && <p className="lc-hint">文件较多，只列出前 {candidates.files.length} 个。</p>}
-                {linkError !== '' && <p className="lc-hint" role="alert">{linkError}</p>}
-                <button className="lc-secondary" onClick={() => { setCandidatePanel(false); setCandidates(null); setCandidatesError(''); setLinkError('') }}>收起</button>
               </div>
-            )}
-            {!candidatePanel && linkError !== '' && <p className="lc-hint" role="alert">{linkError}</p>}
-          </section>
-        )}
+              {linkedRows.length === 0 && (
+                <p className="lc-hint">还没有关联本空间已有的文件。关联只登记路径，不复制、不移动原文件。</p>
+              )}
+              <ul className="lc-linked-list">
+                {linkedChapters.flatMap(group => group.entries.map(row => (
+                  <li key={row.path}>
+                    <button
+                      aria-current={selected === row.path ? 'true' : undefined}
+                      disabled={busy || row.missing}
+                      title={row.path}
+                      onClick={() => void select(row.path)}
+                    >
+                      {row.title}{row.missing ? '（文件缺失）' : ''}
+                    </button>
+                    {canLink && (
+                      <button
+                        className="lc-secondary"
+                        aria-label={`取消关联 ${row.title}`}
+                        disabled={busy || linking !== null}
+                        onClick={() => void unlinkExisting(row.path)}
+                      >
+                        取消关联
+                      </button>
+                    )}
+                  </li>
+                )))}
+              </ul>
+              {candidatePanel && (
+                <div
+                  className="lc-candidates"
+                  aria-label="可关联文件"
+                  onKeyDown={event => {
+                    if (event.key === 'Escape') {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      closeCandidates()
+                    }
+                  }}
+                >
+                  <p className="lc-hint">从学习空间已有文件里选一个加入目录；文件留在原处，不复制、不移动。</p>
+                  {candidatesLoading && <p className="lc-hint" role="status">正在查找可关联文件…</p>}
+                  {candidatesError !== '' && <p className="lc-hint" role="alert">{candidatesError}</p>}
+                  {!candidatesLoading && candidatesError === '' && candidates !== null && candidates.files.length === 0 && (
+                    <p className="lc-hint">没有可关联的文件。把 .md 或 .html 放进这个学习空间的其他文件夹后再试。</p>
+                  )}
+                  <ul className="lc-candidate-list">
+                    {candidates?.files.map(file => (
+                      <li key={file.path}>
+                        <button className="lc-secondary" disabled={busy || linking !== null} onClick={() => void linkExisting(file.path)}>
+                          {file.title}
+                        </button>
+                        <span className="lc-lecture-path">{file.path}</span>
+                      </li>
+                    ))}
+                  </ul>
+                  {candidates?.truncated === true && <p className="lc-hint">文件较多，只列出前 {candidates.files.length} 个。</p>}
+                  {linkError !== '' && <p className="lc-hint" role="alert">{linkError}</p>}
+                  <button className="lc-secondary" onClick={closeCandidates}>收起</button>
+                </div>
+              )}
+              {!candidatePanel && linkError !== '' && <p className="lc-hint" role="alert">{linkError}</p>}
+            </section>
+          )}
+        </details>
       </aside>
 
       <section className="lc-pane lc-lectures" aria-label="讲义" ref={paneRef} onScroll={onPaneScroll}>
@@ -1039,7 +1066,7 @@ export function LectureZone(props: LectureZoneProps) {
             askTeacher={props.askTeacher}
             onOpenHref={openHref}
             mathRenderer={props.mathRenderer}
-            returnTarget={reader.doc.kind === 'experiment' ? returnTo : null}
+            returnTarget={returnTo !== null && reader.doc.path !== returnTo.path ? returnTo : null}
             onReturn={returnToLecture}
             onAnnotate={props.onAnnotate}
             fragment={reader.fragment ?? null}

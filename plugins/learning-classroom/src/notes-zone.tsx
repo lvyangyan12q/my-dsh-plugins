@@ -120,7 +120,7 @@ const styles = `
 .lc-note-tabs{display:flex;gap:6px}
 .lc-note-tab{padding:3px 12px;border:1px solid var(--dsh-border,#d8dee4);border-radius:999px;background:var(--dsh-surface,#fff);color:inherit;cursor:pointer;font-size:12px}
 .lc-note-tab[aria-selected="true"]{background:var(--dsh-accent,#0969da);border-color:var(--dsh-accent,#0969da);color:#fff}
-.lc-note-compare{display:grid;grid-template-columns:1fr 1fr;gap:8px;min-width:0}
+.lc-note-compare{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:8px;min-width:0}
 .lc-note-compare section{display:flex;flex-direction:column;gap:4px;min-width:0}
 .lc-note-compare h3{margin:0;font-size:12px}
 .lc-note-compare pre{margin:0;max-height:260px;overflow:auto;padding:8px;border:1px solid var(--dsh-border,#d8dee4);border-radius:6px;background:var(--dsh-surface,#fff);white-space:pre-wrap;word-break:break-word;font-size:12px}
@@ -157,6 +157,7 @@ export function NotesZone({ client, space, debounceMs = defaultDebounceMs, openR
   const [pageRisk, setPageRisk] = useState(() => hasNonDurableDrafts())
   const [askNotice, setAskNotice] = useState('')
   const [askError, setAskError] = useState('')
+  const [copyNotice, setCopyNotice] = useState('')
 
   const alive = useRef(true)
   const editorRef = useRef<HTMLTextAreaElement | null>(null)
@@ -1029,6 +1030,20 @@ export function NotesZone({ client, space, debounceMs = defaultDebounceMs, openR
     onNoteState?.({ spaceId: space.id, path, version: versionRef.current, status })
   }, [onNoteState, path, space.id, status])
 
+  const copyContent = async () => {
+    const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard
+    if (clipboard === undefined || typeof clipboard.writeText !== 'function') {
+      setCopyNotice('无法访问剪贴板，请手动选中编辑器内容复制。')
+      return
+    }
+    try {
+      await clipboard.writeText(contentRef.current)
+      setCopyNotice('已复制当前笔记内容。')
+    } catch {
+      setCopyNotice('无法访问剪贴板，请手动选中编辑器内容复制。')
+    }
+  }
+
   const knownOption = notes.some(note => note.path === path)
   return (
     <div className="lc-notes-root">
@@ -1113,8 +1128,12 @@ export function NotesZone({ client, space, debounceMs = defaultDebounceMs, openR
         <div className="lc-alert" role="alert">
           <p>{message}</p>
           {status === 'failed' && (
-            <button type="button" className="lc-secondary" onClick={() => { void enqueueSave(captureRequest('explicit')) }}>重试保存</button>
+            <div className="lc-note-actions">
+              <button type="button" className="lc-secondary" onClick={() => { void enqueueSave(captureRequest('explicit')) }}>重试保存</button>
+              <button type="button" className="lc-secondary" onClick={() => { void copyContent() }}>复制内容</button>
+            </div>
           )}
+          {copyNotice !== '' && <p className="lc-hint" role="status">{copyNotice}</p>}
         </div>
       )}
 

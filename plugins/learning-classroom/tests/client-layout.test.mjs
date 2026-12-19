@@ -448,3 +448,30 @@ test('布局按学习空间读取与保存，切换空间后互不影响', async
     await ui.unmount()
   }
 })
+
+test('720px 窄窗在侧栏内按 Escape 回到讲义并把焦点还给触发按钮，根容器禁止横向溢出', async () => {
+  const client = fakeClient()
+  const ui = await mount(client)
+  try {
+    await ui.resizeContainer(720)
+    const notesTab = ui.document.querySelector('[data-narrow-zone="notes"]')
+    assert.ok(notesTab)
+    await ui.click(notesTab)
+    assert.equal(ui.visible('我的笔记'), true)
+
+    const editor = ui.document.querySelector('[aria-label="笔记编辑器"]')
+    assert.ok(editor)
+    editor.focus()
+    await ui.press(editor, 'Escape')
+
+    assert.equal(ui.visible('讲义'), true, '按 Escape 后回到讲义')
+    assert.equal(ui.visible('我的笔记'), false, '按 Escape 后收起窄窗侧栏')
+    assert.equal(ui.document.activeElement, notesTab, '焦点返回打开该侧栏的触发按钮')
+
+    const css = [...ui.document.querySelectorAll('style')].map(node => node.textContent).join('\n')
+    assert.match(css, /\.lc-layout-root\{[^}]*overflow-x:hidden/, '布局根容器防止横向溢出')
+    assert.match(css, /\.lc-layout-tabs\{[^}]*flex-wrap:wrap/, '窄窗分区按钮组允许换行')
+  } finally {
+    await ui.unmount()
+  }
+})
