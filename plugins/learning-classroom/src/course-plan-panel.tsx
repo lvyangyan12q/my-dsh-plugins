@@ -11,7 +11,13 @@ import { attemptStageLabel, type PracticeRecord } from './practice.ts'
 import type { SessionsLike } from './session-zone.tsx'
 import { LegacyImport } from './legacy-import.tsx'
 import { PlanEditor } from './plan-editor.tsx'
-import { sendTeacherPrompt } from './teacher-send.ts'
+import { inspectTeacherSession, sendTeacherPrompt } from './teacher-send.ts'
+import {
+  canApplyPlanResult,
+  classifyRecoveryError,
+  createRequestGuard,
+  type RecoveryNotice,
+} from './request-guard.ts'
 
 interface PlanProps {
   client: ClassroomClient
@@ -25,25 +31,82 @@ interface PlanProps {
 
 export function CoursePlanPanel({ client, sessions, space, designSpace, onView, onLecture, onPreview }: PlanProps) {
   const [plan, setPlan] = useState<CoursePlan | null>(null)
+  const planRef = useRef<CoursePlan | null>(null)
   const [practice, setPractice] = useState<PracticeRecord | null>(null)
   const [error, setError] = useState('')
+  const [recovery, setRecovery] = useState<RecoveryNotice | null>(null)
+  const [reconcileNotice, setReconcileNotice] = useState('')
+  const [stoppedNotice, setStoppedNotice] = useState('')
   const [loaded, setLoaded] = useState(false)
   const [sending, setSending] = useState(false)
   const [previousLessonPath, setPreviousLessonPath] = useState<string | null>(null)
-  const current = useRef<AbortController>()
+  const guardRef = useRef(createRequestGuard())
+  const pendingLessonRef = useRef<{ lessonId: string; requestId: string; version: number; lessonRequestId: string } | null>(null)
 
   const [manual, setManual] = useState(false)
   const [waiting, setWaiting] = useState(false)
 
-  async function requestLessonPublication(started: Draft, lessonId: string, signal: AbortSignal) {
+  function applyPlan(next: CoursePlan | null): boolean {
+    if (!canApplyPlanResult(planRef.current, next)) return false
+    planRef.current = next
+    setPlan(next)
+    return true
+  }
+
+  function showFailure(cause: unknown, fallback: string) {
+    const notice = classifyRecoveryError(cause instanceof Error ? cause : new Error(fallback))
+    setRecovery(notice)
+    setError(notice.message)
+  }
+
+  function clearFeedback() {
+    setError('')
+    setRecovery(null)
+    setStoppedNotice('')
+  }
+
+  function stopWaiting() {
+    const pending = pendingLessonRef.current
+    pendingLessonRef.current = null
+    guardRef.current.stop()
+    setWaiting(false)
+    setSending(false)
+    setStoppedNotice('已停止等待，迟到结果及旧计划结果不会覆盖当前课或跳课；已有内容仍可阅读，可随时核对或重试。')
+    if (pending && client.stopLesson) {
+      void client.stopLesson({
+        action: 'lesson-stop',
+        spaceId: space.id,
+        lessonId: pending.lessonId,
+        requestId: pending.requestId,
+        version: pending.version,
+        lessonRequestId: pending.lessonRequestId,
+      }).then(updated => {
+        if (updated.spaceId === space.id && canApplyPlanResult(planRef.current, updated)) {
+          applyPlan(updated)
+        }
+      }).catch(() => { /* stop fence is best-effort when offline */ })
+    }
+  }
+
+  async function requestLessonPublication(started: Draft, lessonId: string, ticket: ReturnType<typeof guardRef.current.begin>) {
+    const { signal } = ticket
     const request = started.lessonRequestId
     const index = started.lessons.findIndex(row => row.id === lessonId)
     const row = started.lessons[index]
     if (!row) return
     if (row.lecturePath) {
+      pendingLessonRef.current = null
       setWaiting(false)
-      onLecture(row.lecturePath)
+      if (ticket.isCurrent()) onLecture(row.lecturePath)
       return
+    }
+    if (request) {
+      pendingLessonRef.current = {
+        lessonId,
+        requestId: started.requestId,
+        version: started.version,
+        lessonRequestId: request,
+      }
     }
     const text = [
       '只生成当前一节讲义，调用 classroom_lecture_write，必须带上以下 lessonRequestId。请用例子讲解并给出一道练习，缺少资料时 sources 写「未提供来源」。',
@@ -52,75 +115,87 @@ export function CoursePlanPanel({ client, sessions, space, designSpace, onView, 
       '第 ' + (index + 1) + ' 课：' + JSON.stringify(row),
     ].join('\n')
     await sendTeacherPrompt({ client, sessions, space, onView, signal, text })
-    signal.throwIfAborted()
+    if (!ticket.isCurrent()) return
     async function checkPublication() {
       const saved = await client.readPlan?.(space.id, signal)
-      signal.throwIfAborted()
+      if (!ticket.isCurrent()) return
       if (saved?.status !== 'draft' || saved.requestId !== started.requestId || saved.version !== started.version
         || saved.activeLessonId !== lessonId || (saved.lessonRequestId && saved.lessonRequestId !== request)) {
-        throw new Error('课程已改变，请重新读取课表。')
+        pendingLessonRef.current = null
+        setWaiting(false)
+        setReconcileNotice('检测到课程状态已更新，已忽略过期结果。请先核对最新课表。')
+        return
       }
       const path = saved.lessons.find(item => item.id === lessonId)?.lecturePath
       if (path) {
-        setPlan(saved)
-        setWaiting(false)
-        onLecture(path)
+        pendingLessonRef.current = null
+        if (applyPlan(saved)) {
+          setWaiting(false)
+          onLecture(path)
+        }
         return
       }
       const timer = setTimeout(() => {
         signal.removeEventListener('abort', cancel)
-        void checkPublication().catch(report)
+        if (ticket.isCurrent()) void checkPublication().catch(report)
       }, 1500)
       const cancel = () => clearTimeout(timer)
       signal.addEventListener('abort', cancel, { once: true })
     }
     function report(cause: unknown) {
-      if (signal.aborted) return
+      if (!ticket.isCurrent()) return
+      pendingLessonRef.current = null
       setWaiting(false)
-      setError(cause instanceof Error ? cause.message : '讲义请求失败')
+      showFailure(cause, '讲义请求失败')
     }
     await checkPublication()
   }
 
   async function startLesson(lessonId: string) {
-    if (!client.startLesson || plan?.status !== 'draft' || waiting) return
+    if (!client.startLesson || plan?.status !== 'draft' || waiting || guardRef.current.isActive()) return
     const existing = plan.lessons.find(row => row.id === lessonId)?.lecturePath
     if (!existing && manual && !window.confirm('确认发送本课讲义请求给老师？')) return
-    current.current?.abort()
-    const controller = new AbortController()
-    current.current = controller
-    const { signal } = controller
+    const ticket = guardRef.current.begin()
     setWaiting(true)
-    setError('')
+    clearFeedback()
+    setReconcileNotice('')
     try {
       const started = await client.startLesson({
         action: 'lesson-start', spaceId: space.id, lessonId, version: plan.version,
         requestId: plan.requestId, previous: plan.lessonRequestId ?? null,
-      }, signal)
-      signal.throwIfAborted()
-      if (started.status !== 'draft') throw new Error('请重新读取课程计划。')
-      setPlan(started)
-      await requestLessonPublication(started, lessonId, signal)
+      }, ticket.signal)
+      if (!ticket.isCurrent()) return
+      if (started.status !== 'draft') {
+        showFailure(new Error('请重新读取课程计划。'), '请重新读取课程计划。')
+        return
+      }
+      if (!applyPlan(started)) {
+        setWaiting(false)
+        setReconcileNotice('已忽略旧计划或低版本结果，未覆盖当前课。')
+        return
+      }
+      await requestLessonPublication(started, lessonId, ticket)
     } catch (cause) {
-      if (signal.aborted) return
+      if (!ticket.isCurrent()) return
+      pendingLessonRef.current = null
       setWaiting(false)
-      setError(cause instanceof Error ? cause.message : '讲义请求失败')
+      showFailure(cause, '讲义请求失败')
+    } finally {
+      guardRef.current.finish(ticket.epoch)
     }
   }
 
   async function completeAndContinue() {
-    if (!client.completeLesson || plan?.status !== 'draft' || waiting) return
+    if (!client.completeLesson || plan?.status !== 'draft' || waiting || guardRef.current.isActive()) return
     const activeLesson = plan.lessons.find(row => row.id === plan.activeLessonId) ?? plan.lessons[0]
     if (!activeLesson) return
     const previewNext = nextIncompleteLesson(plan, activeLesson.id)
     if (previewNext && !previewNext.lecturePath && manual && !window.confirm('确认发送下一课讲义请求给老师？')) return
-    current.current?.abort()
-    const controller = new AbortController()
-    current.current = controller
-    const { signal } = controller
+    const ticket = guardRef.current.begin()
     setPreviousLessonPath(activeLesson.lecturePath)
     setWaiting(true)
-    setError('')
+    clearFeedback()
+    setReconcileNotice('')
     try {
       const result = await client.completeLesson({
         action: 'lesson-complete',
@@ -129,36 +204,46 @@ export function CoursePlanPanel({ client, sessions, space, designSpace, onView, 
         requestId: plan.requestId,
         version: plan.version,
         previous: plan.lessonRequestId ?? null,
-      }, signal)
-      signal.throwIfAborted()
-      setPlan(result.plan)
+      }, ticket.signal)
+      if (!ticket.isCurrent()) return
+      if (!applyPlan(result.plan)) {
+        setWaiting(false)
+        setReconcileNotice('已忽略过期推进结果，未覆盖当前课。')
+        return
+      }
       if (result.finished || !result.nextLessonId) {
         if (client.readPractice) {
-          const loadedPractice = await client.readPractice(space.id, signal)
-          if (!signal.aborted) setPractice(loadedPractice)
+          const loadedPractice = await client.readPractice(space.id, ticket.signal)
+          if (ticket.isCurrent()) setPractice(loadedPractice)
         }
         setWaiting(false)
         return
       }
-      await requestLessonPublication(result.plan, result.nextLessonId, signal)
+      if (result.alreadyCompleted) {
+        const nextRow = result.plan.lessons.find(row => row.id === result.nextLessonId)
+        setWaiting(false)
+        if (nextRow?.lecturePath) onLecture(nextRow.lecturePath)
+        return
+      }
+      await requestLessonPublication(result.plan, result.nextLessonId, ticket)
     } catch (cause) {
-      if (signal.aborted) return
+      if (!ticket.isCurrent()) return
       setWaiting(false)
-      setError(cause instanceof Error ? cause.message : '推进下一课失败')
+      showFailure(cause, '推进下一课失败')
+    } finally {
+      guardRef.current.finish(ticket.epoch)
     }
   }
 
   async function skipCurrentLesson() {
-    if (!client.skipLesson || plan?.status !== 'draft' || waiting) return
+    if (!client.skipLesson || plan?.status !== 'draft' || waiting || guardRef.current.isActive()) return
     const activeLesson = plan.lessons.find(row => row.id === plan.activeLessonId) ?? plan.lessons[0]
     if (!activeLesson) return
-    current.current?.abort()
-    const controller = new AbortController()
-    current.current = controller
-    const { signal } = controller
+    const ticket = guardRef.current.begin()
     setPreviousLessonPath(activeLesson.lecturePath)
     setWaiting(true)
-    setError('')
+    clearFeedback()
+    setReconcileNotice('')
     try {
       const result = await client.skipLesson({
         action: 'lesson-skip',
@@ -167,9 +252,12 @@ export function CoursePlanPanel({ client, sessions, space, designSpace, onView, 
         requestId: plan.requestId,
         version: plan.version,
         previous: plan.lessonRequestId ?? null,
-      }, signal)
-      signal.throwIfAborted()
-      setPlan(result.plan)
+      }, ticket.signal)
+      if (!ticket.isCurrent()) return
+      if (!applyPlan(result.plan)) {
+        setWaiting(false)
+        return
+      }
       if (!result.nextLessonId) {
         setWaiting(false)
         return
@@ -181,12 +269,14 @@ export function CoursePlanPanel({ client, sessions, space, designSpace, onView, 
       } else if (manual && !window.confirm('确认发送下一课讲义请求给老师？')) {
         setWaiting(false)
       } else {
-        await requestLessonPublication(result.plan, result.nextLessonId, signal)
+        await requestLessonPublication(result.plan, result.nextLessonId, ticket)
       }
     } catch (cause) {
-      if (signal.aborted) return
+      if (!ticket.isCurrent()) return
       setWaiting(false)
-      setError(cause instanceof Error ? cause.message : '跳过本课失败')
+      showFailure(cause, '跳过本课失败')
+    } finally {
+      guardRef.current.finish(ticket.epoch)
     }
   }
 
@@ -194,9 +284,9 @@ export function CoursePlanPanel({ client, sessions, space, designSpace, onView, 
     if (!client.pauseLesson || plan?.status !== 'draft') return
     const activeLesson = plan.lessons.find(row => row.id === plan.activeLessonId) ?? plan.lessons[0]
     if (!activeLesson) return
-    current.current?.abort()
+    guardRef.current.stop()
     setWaiting(false)
-    setError('')
+    clearFeedback()
     try {
       const latestPractice = client.readPractice ? await client.readPractice(space.id) : practice
       if (latestPractice) setPractice(latestPractice)
@@ -218,15 +308,15 @@ export function CoursePlanPanel({ client, sessions, space, designSpace, onView, 
         ...(latestAttempt?.feedback ? { feedback: latestAttempt.feedback } : {}),
         todos,
       })
-      setPlan(saved)
+      applyPlan(saved)
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '保存暂停状态失败')
+      showFailure(cause, '保存暂停状态失败')
     }
   }
 
   async function resumeLearning() {
     if (!client.resumeLesson || plan?.status !== 'draft') return
-    setError('')
+    clearFeedback()
     try {
       const saved = await client.resumeLesson({
         action: 'lesson-resume',
@@ -234,28 +324,27 @@ export function CoursePlanPanel({ client, sessions, space, designSpace, onView, 
         requestId: plan.requestId,
         version: plan.version,
       })
-      setPlan(saved)
+      applyPlan(saved)
       if (saved.status === 'draft') {
         const activeLesson = saved.lessons.find(row => row.id === saved.activeLessonId) ?? saved.lessons[0]
         if (activeLesson?.lecturePath) onLecture(activeLesson.lecturePath)
       }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '恢复学习失败')
+      showFailure(cause, '恢复学习失败')
     }
   }
 
   async function refresh(design = false) {
-    current.current?.abort()
-    const controller = new AbortController()
-    current.current = controller
-    const { signal } = controller
+    const ticket = guardRef.current.begin()
+    const { signal } = ticket
     setSending(design)
-    setError('')
+    clearFeedback()
+    if (design) setReconcileNotice('')
     try {
       if (design && client.startPlan) {
         const pending = await client.startPlan(space.id, plan?.requestId ?? null, signal)
-        if (signal.aborted) return
-        setPlan(pending)
+        if (!ticket.isCurrent()) return
+        applyPlan(pending)
         const text = [
           '根据下面的学习目标倒推可检验的结课任务和完整有序课表。先修排在前面，每课一个可验证的问题。',
           '只调用 classroom_plan_write，暂不生成讲义或实验。解释基础、时长、资料对安排的影响。只引用明确提供的资料，无来源填空数组。',
@@ -263,21 +352,47 @@ export function CoursePlanPanel({ client, sessions, space, designSpace, onView, 
         ].join('\n')
         await sendTeacherPrompt({ client, sessions, space, onView, signal, text })
       }
-      if (signal.aborted) return
+      if (!ticket.isCurrent()) return
       setSending(false)
       const read = async () => {
         const saved = await client.readPlan?.(space.id, signal)
-        if (signal.aborted) return
-        setPlan(saved ?? null)
-        if (client.readPractice && saved?.status === 'draft' && (saved.finished || saved.paused)) {
+        if (!ticket.isCurrent()) return
+        const nextPlan = saved ?? null
+        if (nextPlan !== null && !applyPlan(nextPlan)) {
+          setReconcileNotice('已忽略旧计划结果，保留当前课表。')
+          setLoaded(true)
+          return
+        }
+        if (nextPlan === null && planRef.current === null) {
+          setLoaded(true)
+          return
+        }
+        if (client.readPractice && nextPlan?.status === 'draft' && (nextPlan.finished || nextPlan.paused)) {
           const loadedPractice = await client.readPractice(space.id, signal).catch(() => null)
-          if (!signal.aborted && loadedPractice) setPractice(loadedPractice)
+          if (ticket.isCurrent() && loadedPractice) setPractice(loadedPractice)
         }
         setLoaded(true)
-        if (saved?.status === 'pending') {
+
+        // On reconnect/reconcile, inspect native session status and published file
+        // BEFORE ever asking the user to retry. Never blindly resend a prompt.
+        const hasPendingLesson = nextPlan?.status === 'draft'
+          && Boolean(nextPlan.lessonRequestId)
+          && nextPlan.lessons.some(item => item.id === nextPlan.activeLessonId && !item.lecturePath)
+        if (!design && (nextPlan?.status === 'pending' || hasPendingLesson)) {
+          const health = await inspectTeacherSession({ sessions, sessionId: space.sessionId, signal })
+          if (!ticket.isCurrent()) return
+          const existingNote = nextPlan?.status === 'draft' && nextPlan.lessons.some(item => item.lecturePath)
+            ? '已有内容仍可阅读。'
+            : ''
+          setReconcileNotice(`已核对原生任务与已发布文件：${health.message} 请求结果未确认前不会盲目重发。${existingNote}`)
+        } else if (!design) {
+          setReconcileNotice('')
+        }
+
+        if (nextPlan?.status === 'pending') {
           const timer = setTimeout(() => {
             signal.removeEventListener('abort', cancel)
-            void read().catch(report)
+            if (ticket.isCurrent()) void read().catch(report)
           }, 2000)
           const cancel = () => clearTimeout(timer)
           signal.addEventListener('abort', cancel, { once: true })
@@ -286,23 +401,45 @@ export function CoursePlanPanel({ client, sessions, space, designSpace, onView, 
       await read()
     } catch (cause) {
       report(cause)
+    } finally {
+      guardRef.current.finish(ticket.epoch)
     }
     function report(cause: unknown) {
-      if (signal.aborted) return
+      if (!ticket.isCurrent()) return
       setSending(false)
-      setError(cause instanceof Error ? cause.message : '排课失败')
+      showFailure(cause, '排课失败')
     }
   }
 
+  function handleRecoveryAction() {
+    if (recovery?.kind === 'approval-denied' || recovery?.kind === 'bind-failed' || recovery?.kind === 'session-unavailable') {
+      if (plan?.status === 'draft' && active && !active.lecturePath && client.startLesson) {
+        void startLesson(active.id)
+        return
+      }
+      if (plan?.status === 'pending' && client.startPlan) {
+        void refresh(true)
+        return
+      }
+    }
+    void refresh(false)
+  }
+
   useEffect(() => {
-    let active = true
+    let activeMount = true
     queueMicrotask(() => {
-      if (!active) return
+      if (!activeMount) return
       const design = designSpace.current === space.id
       if (design) designSpace.current = null
       void refresh(design)
     })
-    return () => { active = false; current.current?.abort() }
+    return () => {
+      activeMount = false
+      // Closing the panel only cancels client listeners/polling and fences
+      // late UI callbacks. It does NOT cancel the host's in-flight request so
+      // reopening can reconcile the native task and published file.
+      guardRef.current.close()
+    }
   }, [space.id, client])
 
   const active = plan?.status === 'draft'
@@ -325,14 +462,33 @@ export function CoursePlanPanel({ client, sessions, space, designSpace, onView, 
     <section aria-label="课程计划" style={{ overflow: 'auto', overflowWrap: 'anywhere', maxHeight: '45%', flexShrink: 0 }}>
       {error && (
         <p role="alert">
+          {recovery?.title ? <strong>{recovery.title}：</strong> : null}
           {error}{' '}
-          <button type="button" onClick={() => void refresh()}>重新读取</button>
+          <button type="button" onClick={handleRecoveryAction}>{recovery?.retryLabel ?? '重新读取'}</button>
+          {recovery?.retryLabel !== '重新读取' && (
+            <>
+              {' '}
+              <button type="button" className="lc-secondary" onClick={() => void refresh(false)}>重新读取</button>
+            </>
+          )}
           {previousLessonPath && (
             <>
               {' '}
               <button type="button" onClick={() => (onPreview ?? onLecture)(previousLessonPath)}>回看上一课</button>
             </>
           )}
+        </p>
+      )}
+      {!error && stoppedNotice && (
+        <p role="status">
+          {stoppedNotice}{' '}
+          <button type="button" className="lc-secondary" onClick={() => void refresh(false)}>核对状态</button>
+        </p>
+      )}
+      {!error && reconcileNotice && (
+        <p role="status">
+          {reconcileNotice}{' '}
+          <button type="button" className="lc-secondary" onClick={() => void refresh(false)}>核对状态</button>
         </p>
       )}
       {plan?.status === 'draft' ? (
@@ -405,7 +561,7 @@ export function CoursePlanPanel({ client, sessions, space, designSpace, onView, 
           )}
           {waiting ? (
             <p role="status">等待讲义发布，可在老师会话审批或停止。
-              <button type="button" onClick={() => { current.current?.abort(); setWaiting(false) }}>停止等待</button>
+              <button type="button" onClick={stopWaiting}>停止等待</button>
               {previousLessonPath && (
                 <>
                   {' '}

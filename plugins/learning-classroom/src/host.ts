@@ -140,7 +140,7 @@ const generationStagingSuffix = '.learning-classroom.tmp'
 const knownActions = [
   'vault-choose', 'space-create', 'space-open', 'session-open',
   'lecture-list', 'lecture-read', 'lecture-candidates', 'lecture-link', 'lecture-unlink',
-  'lesson-start', 'lesson-complete', 'lesson-skip', 'lesson-pause', 'lesson-resume', 'plan-relink', 'plan-revise', 'plan-start', 'plan-read', 'topic-read', 'topic-save', 'summary-read', 'summary-save',
+  'lesson-start', 'lesson-stop', 'lesson-complete', 'lesson-skip', 'lesson-pause', 'lesson-resume', 'plan-relink', 'plan-revise', 'plan-start', 'plan-read', 'topic-read', 'topic-save', 'summary-read', 'summary-save',
   'position-save', 'note-select',
   'note-list', 'note-read', 'note-save', 'canvas-read', 'layout-save',
   'practice-read', 'practice-submit', 'practice-feedback-retry', 'practice-flag', 'practice-view', 'practice-complete',
@@ -175,6 +175,8 @@ const commandSchema = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('plan-read'), spaceId: z.string().min(1).max(64) }),
   z.strictObject({ action: z.literal('lesson-start'), spaceId: z.string().min(1).max(64),
     lessonId: z.string().min(1).max(64), requestId: z.uuid(), version: z.int().positive(), previous: z.uuid().nullable() }),
+  z.strictObject({ action: z.literal('lesson-stop'), spaceId: z.string().min(1).max(64),
+    lessonId: z.string().min(1).max(64), requestId: z.uuid(), version: z.int().positive(), lessonRequestId: z.uuid() }),
   z.strictObject({ action: z.literal('lesson-complete'), spaceId: z.string().min(1).max(64),
     lessonId: z.string().min(1).max(64), requestId: z.uuid(), version: z.int().positive(), previous: z.uuid().nullable() }),
   z.strictObject({ action: z.literal('lesson-skip'), spaceId: z.string().min(1).max(64),
@@ -2157,6 +2159,20 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
         await savePlan(root, space, plan, hash)
         return plan
       })
+      case 'lesson-stop': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { plan, hash } = await loadPlan(root, space)
+        if (plan?.status !== 'draft' || plan.requestId !== command.requestId || plan.version !== command.version) {
+          throw new ClassroomError('lesson-conflict', '课程状态已更新，请重新读取课表。', 409)
+        }
+        if (plan.lessonRequestId === command.lessonRequestId && plan.activeLessonId === command.lessonId) {
+          delete plan.lessonRequestId
+          await savePlan(root, space, plan, hash)
+        }
+        return plan
+      })
       case 'lesson-complete': return enqueue(async () => {
         const state = store.read()
         const root = await requireVault(state)
@@ -2170,9 +2186,18 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
         if (!row) throw new ClassroomError('lesson-invalid', '未找到要完成的课节。')
         const completed = plan.completedLessonIds ?? []
         const alreadyCompleted = completed.includes(row.id)
-        if (!alreadyCompleted) {
-          plan.completedLessonIds = [...completed, row.id]
+        if (alreadyCompleted) {
+          // Idempotent repeat / concurrent view completion: never overwrite
+          // activeLessonId or regenerate lessonRequestId.
+          return {
+            plan,
+            nextLessonId: plan.finished ? null : (plan.activeLessonId ?? nextIncompleteLesson(plan, row.id)?.id ?? null),
+            completed: true,
+            finished: Boolean(plan.finished),
+            alreadyCompleted: true,
+          }
         }
+        plan.completedLessonIds = [...completed, row.id]
         if (plan.skippedLessonIds?.includes(row.id)) {
           plan.skippedLessonIds = plan.skippedLessonIds.filter(id => id !== row.id)
         }

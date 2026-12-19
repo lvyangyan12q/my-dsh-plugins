@@ -67,6 +67,7 @@ export interface ClassroomClient {
    * pretending they work.
    */
   startLesson?(input: Extract<ClassroomCommand, { action: 'lesson-start' }>, signal?: AbortSignal): Promise<CoursePlan>
+  stopLesson?(input: Extract<ClassroomCommand, { action: 'lesson-stop' }>, signal?: AbortSignal): Promise<CoursePlan>
   completeLesson?(input: Extract<ClassroomCommand, { action: 'lesson-complete' }>, signal?: AbortSignal): Promise<LessonAdvanceView>
   skipLesson?(input: Extract<ClassroomCommand, { action: 'lesson-skip' }>, signal?: AbortSignal): Promise<LessonAdvanceView>
   pauseLesson?(input: Extract<ClassroomCommand, { action: 'lesson-pause' }>, signal?: AbortSignal): Promise<CoursePlan>
@@ -148,6 +149,7 @@ export function createClassroomClient(fetchImpl: FetchLike = (input, init) => fe
     previewLecture: (spaceId, path, signal) => post<LectureReadView>({ action: 'lecture-read', spaceId, path, preview: true }, signal),
     readLecture: (spaceId, path, signal) => post<LectureReadView>({ action: 'lecture-read', spaceId, path }, signal),
     startLesson: (input, signal) => post<CoursePlan>(input, signal),
+    stopLesson: (input, signal) => post<CoursePlan>(input, signal),
     completeLesson: (input, signal) => post<LessonAdvanceView>(input, signal),
     skipLesson: (input, signal) => post<LessonAdvanceView>(input, signal),
     pauseLesson: (input, signal) => post<CoursePlan>(input, signal),
