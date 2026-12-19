@@ -904,3 +904,65 @@ test('A、B 两个保存都 pending 时回 A：A 仍 busy，结束只清自己�
     await ui.unmount()
   }
 })
+
+test('从讲义链接预览另一节可返回原文锚点且不推进主课进度，文件操作收进资料区并恢复关闭焦点', async () => {
+  const positionSaves = []
+  const docs = docsFor()
+  docs['讲义/02-后讲.md'] = {
+    ...docs['讲义/02-后讲.md'],
+    content: `${article}\n\n[查看先讲](01-先讲.md)`,
+  }
+  const client = {
+    async load() { return structuredClone(readyView) },
+    async command() { return structuredClone(readyView) },
+    async listLectures() { return { spaceId: space.id, lectures, selectedPath: null, missingSelection: null, folderMissing: false } },
+    async readLecture(_spaceId, path) { return structuredClone(docs[path]) },
+    async listLectureCandidates() { return { files: defaultCandidates, truncated: false } },
+    async linkLecture() { return { spaceId: space.id, lectures, selectedPath: null, missingSelection: null, folderMissing: false } },
+    async unlinkLecture() { return { spaceId: space.id, lectures, selectedPath: null, missingSelection: null, folderMissing: false } },
+    async saveReadingPosition(input) {
+      positionSaves.push(input)
+      return { readingPosition: { path: input.path, scrollTop: input.scrollTop } }
+    },
+    async listNotes() { return { notes: [], defaultPath: space.notePath } },
+  }
+  const ui = await mount(client)
+  try {
+    // File operations are tucked into the collapsible 资料区.
+    const materials = ui.directory().querySelector('details[aria-label="资料区"]')
+    assert.ok(materials, '文件操作应收进资料区')
+    assert.ok(findButton(materials, '刷新目录'), '刷新目录位于资料区')
+    const linkTrigger = findButton(materials, '关联已有文件')
+    assert.ok(linkTrigger, '关联已有文件位于资料区')
+
+    await ui.click(linkTrigger)
+    const candidatePanel = ui.directory().querySelector('[aria-label="可关联文件"]')
+    assert.ok(candidatePanel)
+    await ui.click(findButton(candidatePanel, '收起'))
+    assert.equal(ui.directory().querySelector('[aria-label="可关联文件"]'), null)
+    assert.equal(dom.window.document.activeElement, linkTrigger, '关闭可关联文件面板后焦点返回触发按钮')
+
+    // Preview another markdown lecture from a link, scroll it, verify progress is untouched, and return.
+    await ui.click(findButton(ui.directory(), '后讲'))
+    const pane = dom.window.document.querySelector('[aria-label="讲义"]')
+    pane.scrollTop = 180
+    const previewLink = [...pane.querySelectorAll('a')].find(link => link.textContent.includes('查看先讲'))
+    assert.ok(previewLink)
+    await ui.click(previewLink)
+    assert.match(pane.textContent, /第一节正文/)
+
+    // Scrolling the preview must not save reading position.
+    pane.scrollTop = 320
+    await act(async () => { pane.dispatchEvent(new dom.window.Event('scroll', { bubbles: false })) })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 600)) })
+    assert.equal(positionSaves.length, 0, '预览另一节时不推进主课进度')
+
+    const back = findButton(pane, '返回讲义')
+    assert.ok(back, '预览另一节后应提供返回原讲义入口')
+    await ui.click(back)
+    assert.match(pane.textContent, /样本空间/)
+    assert.equal(pane.scrollTop, 180, '返回后应恢复原文滚动锚点')
+  } finally {
+    await ui.unmount()
+  }
+})
