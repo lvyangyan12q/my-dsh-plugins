@@ -5,7 +5,9 @@ import {
   excerptForQuestion,
   formatQuestionBlock,
   questionExcerptLimit,
+  questionMaterialLabel,
   removeContextBlock,
+  replaceContextBlock,
 } from '../src/question-context.ts'
 
 /**
@@ -162,4 +164,70 @@ test('摘录统一换行、去首尾空白，超长时截断并显式标记', ()
 
   const custom = excerptForQuestion('abcdef', 3)
   assert.deepEqual(custom, { text: 'abc', truncated: true })
+})
+
+test('实验快照块冻结范围、参数、读数、来源与版本，并支持原位替换', () => {
+  const snap30_50 = {
+    kind: 'experiment-snapshot',
+    spaceTitle: '概率论',
+    title: '地铁乘客与交集比例',
+    path: '讲义/01-地铁条件概率.html',
+    version: 'exp-v1',
+    unsaved: false,
+    excerpt: '观察范围：乘地铁的人；参数：总人数 100 人，乘地铁人数 50 人，交集人数 30 人；读数：地铁范围读数 60 %',
+    truncated: false,
+    snapshot: {
+      scopeLabel: '乘地铁的人',
+      parameters: [
+        { name: 'total', label: '总人数', value: 100, unit: '人' },
+        { name: 'subway', label: '乘地铁人数', value: 50, unit: '人' },
+        { name: 'both', label: '交集人数', value: 30, unit: '人' },
+      ],
+      readouts: [
+        { name: 'subwayRatio', label: '地铁范围读数', formatted: '60 %', error: null },
+      ],
+      sources: ['课堂示例'],
+    },
+  }
+
+  assert.equal(questionMaterialLabel(snap30_50), '实验《地铁乘客与交集比例》快照')
+  const block1 = formatQuestionBlock(snap30_50, 'q1')
+  assert.match(block1, /【提问上下文】/)
+  assert.match(block1, /编号：q1/)
+  assert.match(block1, /材料：实验《地铁乘客与交集比例》快照 · 讲义\/01-地铁条件概率\.html/)
+  assert.match(block1, /版本：exp-v1/)
+  assert.match(block1, /观察范围：乘地铁的人/)
+  assert.match(block1, /乘地铁人数 50 人/)
+  assert.match(block1, /交集人数 30 人/)
+  assert.match(block1, /地铁范围读数 60 %/)
+  assert.match(block1, /来源：课堂示例/)
+
+  const snap30_40 = {
+    ...snap30_50,
+    version: 'exp-v1',
+    excerpt: '观察范围：乘地铁的人；参数：总人数 100 人，乘地铁人数 40 人，交集人数 30 人；读数：地铁范围读数 75 %',
+    snapshot: {
+      ...snap30_50.snapshot,
+      parameters: [
+        { name: 'total', label: '总人数', value: 100, unit: '人' },
+        { name: 'subway', label: '乘地铁人数', value: 40, unit: '人' },
+        { name: 'both', label: '交集人数', value: 30, unit: '人' },
+      ],
+      readouts: [
+        { name: 'subwayRatio', label: '地铁范围读数', formatted: '75 %', error: null },
+      ],
+    },
+  }
+  const block2 = formatQuestionBlock(snap30_40, 'q1')
+
+  const draft = `我的问题：\n\n${block1}\n\n请解释原因。`
+  const replaced = replaceContextBlock(draft, block1, block2)
+  assert.deepEqual(replaced, {
+    status: 'replaced',
+    draft: `我的问题：\n\n${block2}\n\n请解释原因。`,
+  })
+
+  // Missing or ambiguous blocks refuse replacement instead of guessing.
+  assert.deepEqual(replaceContextBlock('没有这个块', block1, block2), { status: 'missing' })
+  assert.deepEqual(replaceContextBlock(`${block1}\n\n${block1}`, block1, block2), { status: 'ambiguous' })
 })

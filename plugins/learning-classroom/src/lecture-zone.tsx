@@ -10,7 +10,7 @@ import type {
   ReadingPositionView,
   TopicView,
 } from './contract.ts'
-import { ExperimentPanel } from './experiment-panel.tsx'
+import { ExperimentPanel, type ExperimentSnapshot } from './experiment-panel.tsx'
 import type { ExperimentSpec } from './experiment-spec.ts'
 import { ContinuityZone } from './continuity-zone.tsx'
 import { groupCourseLectures, resolveLectureHref } from './lectures.ts'
@@ -33,6 +33,8 @@ export interface LectureZoneProps {
   onAnnotate?: (request: AnnotationSourceInput) => Promise<{ ok: boolean; message: string }>
   /** Adds the selected passage or the current lecture to the native teacher draft. */
   askTeacher?: AskTeacher
+  /** Reports the latest live experiment snapshot so "更新快照" can read it explicitly. */
+  onExperimentSnapshot?: (snapshot: ExperimentSnapshot | null) => void
   /** Inject a math renderer (tests or an alternate host); production uses KaTeX. */
   mathRenderer?: MathRenderer
   /** Debounce before a scroll offset is written as navigation state; tests shorten it. */
@@ -144,8 +146,34 @@ function MarkdownBody({
  * is built from a fixed trusted runtime source; only the escaped JSON spec is
  * injected. The frame has no same-origin permission and no external data channel.
  */
-function ExperimentFrame({ spec, spaceId, path, version }: { spec: ExperimentSpec; spaceId: string; path: string; version: string | null }) {
-  return <ExperimentPanel spec={spec} spaceId={spaceId} path={path} version={version} />
+function ExperimentFrame({
+  spec,
+  spaceId,
+  spaceTitle,
+  path,
+  version,
+  askTeacher,
+  onSnapshotChange,
+}: {
+  spec: ExperimentSpec
+  spaceId: string
+  spaceTitle: string
+  path: string
+  version: string | null
+  askTeacher?: AskTeacher
+  onSnapshotChange?: (snapshot: ExperimentSnapshot) => void
+}) {
+  return (
+    <ExperimentPanel
+      spec={spec}
+      spaceId={spaceId}
+      spaceTitle={spaceTitle}
+      path={path}
+      version={version}
+      askTeacher={askTeacher}
+      onSnapshotChange={onSnapshotChange}
+    />
+  )
 }
 
 /** Legacy arbitrary HTML/script experiments are never rendered. */
@@ -195,18 +223,36 @@ function LectureReader(props: {
   askTeacher?: AskTeacher
   onOpenHref?: (href: string) => boolean
   mathRenderer?: MathRenderer
+  onExperimentSnapshot?: (snapshot: ExperimentSnapshot | null) => void
   /** Present only when this experiment was opened from a lecture. */
   returnTarget?: { title: string } | null
   onReturn?: () => void
   onAnnotate?: (request: AnnotationSourceInput) => Promise<{ ok: boolean; message: string }>
   fragment?: (LinkFragment & { token: number }) | null
 }) {
-  const { doc, space, askTeacher, onOpenHref, returnTarget, onReturn, onAnnotate, fragment, mathRenderer } = props
+  const { doc, space, askTeacher, onOpenHref, returnTarget, onReturn, onAnnotate, fragment, mathRenderer, onExperimentSnapshot } = props
   const bodyRef = useRef<HTMLDivElement | null>(null)
+  const snapshotRef = useRef<ExperimentSnapshot | null>(null)
   const [notice, setNotice] = useState('')
   const [askError, setAskError] = useState('')
   const [fragmentNotice, setFragmentNotice] = useState('')
   const askBusy = useRef(false)
+
+  useEffect(() => {
+    if (doc.kind !== 'experiment' || doc.experiment === null) {
+      snapshotRef.current = null
+      onExperimentSnapshot?.(null)
+    }
+    return () => {
+      snapshotRef.current = null
+      onExperimentSnapshot?.(null)
+    }
+  }, [doc.kind, doc.experiment, doc.path, onExperimentSnapshot])
+
+  const handleSnapshot = (snapshot: ExperimentSnapshot) => {
+    snapshotRef.current = snapshot
+    onExperimentSnapshot?.(snapshot)
+  }
 
   // A wikilink fragment must land on the real heading/block in the rendered
   // lecture. Opening the file without locating it is reported, not hidden.
@@ -231,6 +277,39 @@ function LectureReader(props: {
       return
     }
     const selected = selection.kind === 'inside' ? selection.text : ''
+    if (selected === '' && doc.kind === 'experiment' && snapshotRef.current !== null && snapshotRef.current.path === doc.path) {
+      const snap = snapshotRef.current
+      const bounded = excerptForQuestion(snap.summary)
+      if (bounded.text === '') {
+        setNotice('')
+        setAskError('当前实验没有可附加的读数快照。')
+        return
+      }
+      askBusy.current = true
+      try {
+        const result = await askTeacher.ask({
+          kind: 'experiment-snapshot',
+          spaceTitle: space.title,
+          title: snap.title,
+          path: snap.path,
+          version: snap.version,
+          unsaved: false,
+          excerpt: bounded.text,
+          truncated: bounded.truncated,
+          snapshot: snap.meta,
+        })
+        if (result.ok) {
+          setAskError('')
+          setNotice('已把当前实验快照追加到老师输入框，未发送。')
+        } else {
+          setNotice('')
+          setAskError(result.reason)
+        }
+      } finally {
+        askBusy.current = false
+      }
+      return
+    }
     const source = selected !== '' ? selected : doc.kind === 'markdown' ? doc.content ?? '' : ''
     if (source.trim() === '') {
       setNotice('')
@@ -298,7 +377,17 @@ function LectureReader(props: {
           {doc.kind === 'markdown'
             ? <MarkdownBody content={doc.content ?? ''} onOpenHref={onOpenHref} mathRenderer={mathRenderer} />
             : doc.experiment !== null
-              ? <ExperimentFrame spec={doc.experiment} spaceId={space.id} path={doc.path} version={doc.version} />
+              ? (
+                <ExperimentFrame
+                  spec={doc.experiment}
+                  spaceId={space.id}
+                  spaceTitle={space.title}
+                  path={doc.path}
+                  version={doc.version}
+                  askTeacher={askTeacher}
+                  onSnapshotChange={handleSnapshot}
+                />
+              )
               : <ExperimentUnsupported doc={doc} />}
         </div>
       </AnnotationAction>
@@ -1027,6 +1116,7 @@ export function LectureZone(props: LectureZoneProps) {
               doc={reader.doc}
               space={space}
               askTeacher={props.askTeacher}
+              onExperimentSnapshot={props.onExperimentSnapshot}
               onOpenHref={openHref}
               mathRenderer={props.mathRenderer}
               returnTarget={returnTo !== null && reader.doc.path !== returnTo.path ? returnTo : null}

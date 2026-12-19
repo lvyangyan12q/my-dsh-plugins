@@ -159,6 +159,10 @@ export interface TeacherSessionZoneProps {
   onRemoveContext?: (id: string) => Promise<AskQuestionResult>
   /** Forgets one block that is no longer in the draft. */
   onDismissContext?: (id: string) => void
+  /** Replaces one frozen experiment snapshot block in place with the live snapshot. */
+  onUpdateSnapshot?: (id: string) => Promise<AskQuestionResult>
+  /** Returns focus to the lecture/note/experiment location that triggered "问老师". */
+  onReturnToOrigin?: () => void
 }
 
 /**
@@ -337,6 +341,8 @@ export function TeacherSessionZone(props: TeacherSessionZoneProps) {
           draft={composerDraft?.draft ?? null}
           onRemove={props.onRemoveContext ?? (async () => ({ ok: false, reason: '还没有连接移除动作。' }))}
           onDismiss={props.onDismissContext ?? (() => {})}
+          onUpdateSnapshot={props.onUpdateSnapshot}
+          onReturnToOrigin={props.onReturnToOrigin}
         />
       )}
       {phase === 'unavailable' && (

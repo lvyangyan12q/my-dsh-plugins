@@ -193,3 +193,35 @@ test('命令 chip 与原生引用块存在时拒绝整体改写：公开状态�
   assert.deepEqual(face.remove(block), { ok: true })
   assert.deepEqual(setDraftCalls, ['原草稿'])
 })
+
+test('替换只在可编辑普通草稿上原位更新目标块，并沿用未知引用保护', () => {
+  const oldBlock = '【提问上下文】\n编号：q1\n摘录：\n> 30/50 -> 60%'
+  const newBlock = '【提问上下文】\n编号：q1\n摘录：\n> 30/40 -> 75%'
+  const other = '【提问上下文】\n编号：q2\n摘录：\n> 另一段引用'
+  const setDraftCalls = []
+  const state = { draft: `我的问题：\n\n${oldBlock}\n\n${other}`, phase: 'plain', draftRev: 1, occurrences: [] }
+  const input = {
+    state: { getSnapshot: () => ({ ...state, occurrences: [...state.occurrences] }) },
+    setDraft(text) { setDraftCalls.push(text); state.draft = text },
+  }
+  const face = faceWith({
+    input: { requestDraftInitialization() { return 'applied' }, for() { return input } },
+  })
+
+  assert.deepEqual(face.replace(oldBlock, newBlock, [other]), { ok: true })
+  assert.equal(state.draft, `我的问题：\n\n${newBlock}\n\n${other}`)
+  assert.deepEqual(setDraftCalls, [`我的问题：\n\n${newBlock}\n\n${other}`])
+
+  // Missing block refuses without touching draft.
+  const missing = face.replace(oldBlock, newBlock, [other])
+  assert.equal(missing.ok, false)
+  assert.match(missing.reason, /找不到/)
+  assert.equal(setDraftCalls.length, 1)
+
+  // Unknown native quote refuses without touching draft.
+  state.draft = `> 原生引用\n\n${newBlock}`
+  const quoted = face.replace(newBlock, oldBlock)
+  assert.equal(quoted.ok, false)
+  assert.match(quoted.reason, /引用/)
+  assert.equal(setDraftCalls.length, 1)
+})
