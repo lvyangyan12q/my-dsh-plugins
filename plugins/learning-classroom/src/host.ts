@@ -1,5 +1,19 @@
 import { revisedPlan, checkOrder } from './plan-revision.ts'
 import { revisionSchema, validatePlan, type CoursePlan, type PlanSubmission } from './course-plan.ts'
+import {
+  createEmptyPracticeRecord,
+  flagPracticeAttempt,
+  markLessonCompleted,
+  markLessonViewed,
+  maxPracticeBytes,
+  parsePracticeRecord,
+  practiceFileName,
+  practiceQuestionSchema,
+  recordPracticeAttempt,
+  resolvePracticeQuestion,
+  retryPracticeFeedback,
+  type PracticeRecord,
+} from './practice.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { link, lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -28,6 +42,7 @@ import type {
   NoteDocumentView,
   NoteListView,
   NoteSaveView,
+  PracticeAttemptResultView,
   SummaryView,
   TopicView,
 } from './contract.ts'
@@ -108,6 +123,7 @@ const knownActions = [
   'lesson-start', 'plan-relink', 'plan-revise', 'plan-start', 'plan-read', 'topic-read', 'topic-save', 'summary-read', 'summary-save',
   'position-save', 'note-select',
   'note-list', 'note-read', 'note-save', 'canvas-read', 'layout-save',
+  'practice-read', 'practice-submit', 'practice-feedback-retry', 'practice-flag', 'practice-view', 'practice-complete',
   'link-resolve',
 ] as const
 
@@ -179,6 +195,35 @@ const commandSchema = z.discriminatedUnion('action', [
     overwrite: z.boolean().optional(),
   }).strict(),
   z.object({ action: z.literal('canvas-read'), spaceId: z.string().min(1).max(64) }).strict(),
+  z.object({ action: z.literal('practice-read'), spaceId: z.string().min(1).max(64) }).strict(),
+  z.object({
+    action: z.literal('practice-submit'),
+    spaceId: z.string().min(1).max(64),
+    requestId: z.uuid(),
+    lessonId: z.string().trim().min(1).max(400),
+    questionId: z.string().trim().min(1).max(120),
+    contentVersion: z.string().trim().min(1).max(200),
+    answer: z.string().max(200),
+    sourceExcerpt: z.string().max(2000).nullable().optional(),
+    simulateFeedbackFailure: z.boolean().optional(),
+    question: practiceQuestionSchema.optional(),
+  }).strict(),
+  z.object({
+    action: z.literal('practice-feedback-retry'),
+    spaceId: z.string().min(1).max(64),
+    requestId: z.uuid(),
+    question: practiceQuestionSchema.optional(),
+  }).strict(),
+  z.object({
+    action: z.literal('practice-flag'),
+    spaceId: z.string().min(1).max(64),
+    requestId: z.uuid(),
+    flaggedForReview: z.boolean().optional(),
+    stillHasDoubt: z.boolean().optional(),
+    doubtNote: z.string().max(1000).nullable().optional(),
+  }).strict(),
+  z.object({ action: z.literal('practice-view'), spaceId: z.string().min(1).max(64), lessonId: z.string().trim().min(1).max(400) }).strict(),
+  z.object({ action: z.literal('practice-complete'), spaceId: z.string().min(1).max(64), lessonId: z.string().trim().min(1).max(400) }).strict(),
   z.object({
     action: z.literal('link-resolve'),
     spaceId: z.string().min(1).max(64),
@@ -1114,6 +1159,19 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
   const savePlan = (root: string, space: ClassroomSpace, plan: CoursePlan, hash: string | null) =>
     saveKnowledgeFile(root, space, planFile, JSON.stringify(plan, null, 2), hash, planCodes, planLimit)
 
+  const practiceCodes = { ...topicFileCodes, label: '练习记录', conflict: 'practice-conflict' }
+  const loadPractice = async (root: string, space: ClassroomSpace): Promise<{ record: PracticeRecord; hash: string | null }> => {
+    await spaceFolderOf(root, space)
+    const relative = space.directory + '/' + practiceFileName
+    const file = await readKnowledgeFile(await resolveVaultPath(root, relative, probe), relative, practiceCodes, maxPracticeBytes)
+    if (!file) return { record: createEmptyPracticeRecord(space.id), hash: null }
+    let input: unknown
+    try { input = JSON.parse(file.content) } catch { throw new ClassroomError('practice-invalid', '练习记录.json 格式错误，请检查文件。') }
+    return { record: parsePracticeRecord(input, space.id), hash: contentVersion(file.content) }
+  }
+  const savePractice = (root: string, space: ClassroomSpace, record: PracticeRecord, hash: string | null) =>
+    saveKnowledgeFile(root, space, practiceFileName, JSON.stringify(record, null, 2), hash, practiceCodes, maxPracticeBytes)
+
   const startPlan = (spaceId: string, previous: string | null) => enqueue(async () => {
     const state = store.read()
     const root = await requireVault(state)
@@ -1886,6 +1944,8 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
     | NoteDocumentView
     | NoteSaveView
     | CanvasReadView
+    | PracticeRecord
+    | PracticeAttemptResultView
     | LinkResolveView
   > => {
     const parsed = commandSchema.safeParse(input)
@@ -1993,6 +2053,73 @@ export function installClassroom(options: ClassroomHostOptions): ClassroomHost {
       case 'note-read': return noteRead(command.spaceId, command.path)
       case 'note-save': return noteSave(command)
       case 'canvas-read': return readCanvas(command.spaceId)
+      case 'practice-read': return enqueue(async () => {
+        const state = store.read()
+        return (await loadPractice(await requireVault(state), spaceOf(state, command.spaceId))).record
+      })
+      case 'practice-submit': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadPractice(root, space)
+        const question = resolvePracticeQuestion(command.questionId, command.question)
+        const next = recordPracticeAttempt(record, {
+          requestId: command.requestId,
+          question,
+          lessonId: command.lessonId,
+          contentVersion: command.contentVersion,
+          answer: command.answer,
+          sourceExcerpt: command.sourceExcerpt,
+          feedbackFailed: command.simulateFeedbackFailure,
+        })
+        if (!next.deduplicated) {
+          await savePractice(root, space, next.record, hash)
+        }
+        return next
+      })
+      case 'practice-feedback-retry': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadPractice(root, space)
+        const existing = record.attempts.find(item => item.requestId === command.requestId)
+        if (!existing) throw new ClassroomError('practice-attempt-missing', '未找到要重试反馈的作答记录。', 404)
+        const question = resolvePracticeQuestion(existing.questionId, command.question)
+        const next = retryPracticeFeedback(record, command.requestId, question)
+        await savePractice(root, space, next.record, hash)
+        return { ...next, deduplicated: true }
+      })
+      case 'practice-flag': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadPractice(root, space)
+        const next = flagPracticeAttempt(record, command.requestId, {
+          flaggedForReview: command.flaggedForReview,
+          stillHasDoubt: command.stillHasDoubt,
+          doubtNote: command.doubtNote,
+        })
+        await savePractice(root, space, next.record, hash)
+        return { ...next, deduplicated: true }
+      })
+      case 'practice-view': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadPractice(root, space)
+        const next = markLessonViewed(record, command.lessonId)
+        if (next !== record) await savePractice(root, space, next, hash)
+        return next
+      })
+      case 'practice-complete': return enqueue(async () => {
+        const state = store.read()
+        const root = await requireVault(state)
+        const space = spaceOf(state, command.spaceId)
+        const { record, hash } = await loadPractice(root, space)
+        const next = markLessonCompleted(record, command.lessonId)
+        if (next !== record) await savePractice(root, space, next, hash)
+        return next
+      })
       case 'link-resolve': return resolveLink(command.spaceId, command.target, command.fromPath)
       case 'layout-save': return saveLayout(command.spaceId, command.layout)
     }

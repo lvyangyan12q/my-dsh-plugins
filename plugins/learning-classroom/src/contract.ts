@@ -1,6 +1,7 @@
 import type { CanvasEnd, CanvasNodeType, CanvasRelation, CanvasSide } from './canvas.ts'
 import type { ExperimentSpec, ExperimentParameter } from './experiment-spec.ts'
 import type { ClassroomLayout } from './layout.ts'
+import type { PracticeAttempt, PracticeQuestion, PracticeRecord } from './practice.ts'
 
 /** Wire contract shared by the Host service and the browser panel. */
 export interface ClassroomSpaceView {
@@ -204,7 +205,46 @@ export type ClassroomCommand =
   | { action: 'position-save'; spaceId: string; path: string; scrollTop: number }
   | { action: 'note-select'; spaceId: string; path: string }
   | { action: 'canvas-read'; spaceId: string }
+  | { action: 'practice-read'; spaceId: string }
+  | {
+    action: 'practice-submit'
+    spaceId: string
+    requestId: string
+    lessonId: string
+    questionId: string
+    contentVersion: string
+    answer: string
+    sourceExcerpt?: string | null
+    simulateFeedbackFailure?: boolean
+    question?: PracticeQuestion
+  }
+  | {
+    action: 'practice-feedback-retry'
+    spaceId: string
+    requestId: string
+    question?: PracticeQuestion
+  }
+  | {
+    action: 'practice-flag'
+    spaceId: string
+    requestId: string
+    flaggedForReview?: boolean
+    stillHasDoubt?: boolean
+    doubtNote?: string | null
+  }
+  | { action: 'practice-view'; spaceId: string; lessonId: string }
+  | { action: 'practice-complete'; spaceId: string; lessonId: string }
   | LinkResolveCommand
+
+export type PracticeSubmitCommand = Extract<ClassroomCommand, { action: 'practice-submit' }>
+export type PracticeFeedbackRetryCommand = Extract<ClassroomCommand, { action: 'practice-feedback-retry' }>
+export type PracticeFlagCommand = Extract<ClassroomCommand, { action: 'practice-flag' }>
+
+export interface PracticeAttemptResultView {
+  attempt: PracticeAttempt
+  record: PracticeRecord
+  deduplicated: boolean
+}
 
 export type LayoutSaveCommand = Extract<ClassroomCommand, { action: 'layout-save' }>
 export type TopicSaveCommand = Extract<ClassroomCommand, { action: 'topic-save' }>
