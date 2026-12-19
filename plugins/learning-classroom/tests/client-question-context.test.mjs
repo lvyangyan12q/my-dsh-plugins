@@ -553,3 +553,113 @@ test('原生输入接缝不可用或被宿主拒绝时明确说明，不伪造�
     await noSeam.unmount()
   }
 })
+
+test('以 30/50 实验快照提问后改变实验不改草稿，主动点「更新快照」才原位替换，并支持返回原位置', async t => {
+  const { compileExperimentDraft } = await import('../src/experiment-spec.ts')
+  const experimentPath = '讲义/03-地铁实验.html'
+  const experimentSpec = compileExperimentDraft({
+    fileName: '03-地铁实验.html',
+    title: '地铁乘客与交集比例',
+    sources: ['课堂示例'],
+    parameters: [
+      { name: 'total', label: '总人数', min: 0, max: 200, step: 10, default: 100, unit: '人' },
+      { name: 'subway', label: '乘地铁人数', min: 0, max: 200, step: 10, default: 50, unit: '人' },
+      { name: 'both', label: '交集人数', min: 0, max: 200, step: 10, default: 30, unit: '人' },
+    ],
+    readouts: [
+      { name: 'subwayRatio', label: '地铁范围读数', expression: 'both / subway * 100', unit: '%', decimals: 0 },
+    ],
+    render: {
+      kind: 'bars',
+      xParameter: 'subway',
+      samples: 24,
+      xLabel: '乘地铁人数',
+      yLabel: '比例 (%)',
+      series: [{ label: '交集占比', expression: 'both / max(subway, 1) * 100' }],
+    },
+  })
+
+  const expClient = {
+    async load() { return structuredClone(view({ spaces: [space({ lecturePath: experimentPath })] })) },
+    async listLectures(spaceId) {
+      return {
+        spaceId,
+        lectures: [
+          { path: experimentPath, fileName: '03-地铁实验.html', title: '地铁乘客与交集比例', order: 1, kind: 'experiment', chapter: '', source: 'lectures', missing: false },
+        ],
+        selectedPath: experimentPath,
+        missingSelection: null,
+        folderMissing: false,
+      }
+    },
+    async readLecture(spaceId, path) {
+      return {
+        spaceId,
+        path,
+        fileName: '03-地铁实验.html',
+        title: '地铁乘客与交集比例',
+        kind: 'experiment',
+        content: null,
+        experiment: experimentSpec,
+        version: 'exp-v1',
+      }
+    },
+    async listNotes() { return { notes: [{ path: notePath, name: '我的笔记.md' }], defaultPath: notePath } },
+    async readNote(spaceId, path) { return { path, content: noteDiskContent, version: 'd'.repeat(64), updatedAt: '2026-11-09T00:00:00.000Z' } },
+    async saveNote() { throw new Error('本测试不保存笔记') },
+    async command() { throw new Error('本测试不接受命令') },
+  }
+
+  const conversation = createConversation({ draft: '我的提问：' })
+  const { ui } = await mountedPanel(t, { client: expClient, conversation })
+
+  const askBtn = buttonIn(ui.document, '动态实验', '用当前快照问老师')
+  assert.ok(askBtn, '实验区应有「用当前快照问老师」按钮')
+  askBtn.focus()
+  await ui.click(askBtn)
+
+  assert.equal(conversation.initializationCalls.length, 1)
+  const initialDraft = conversation.draft()
+  assert.ok(initialDraft.startsWith('我的提问：'))
+  assert.match(initialDraft, /实验《地铁乘客与交集比例》快照/)
+  assert.match(initialDraft, /版本：exp-v1/)
+  assert.match(initialDraft, /来源：课堂示例/)
+  assert.match(initialDraft, /乘地铁人数 50 人/)
+  assert.match(initialDraft, /交集人数 30 人/)
+  assert.match(initialDraft, /地铁范围读数 60 %/)
+  assert.deepEqual(conversation.submitCalls, [], '未发送不得调用老师')
+
+  // Change experiment subway parameter from 50 -> 40 (75%).
+  const subwaySlider = ui.document.querySelector('input[type="range"][aria-label="乘地铁人数"]')
+  assert.ok(subwaySlider)
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set
+    setter.call(subwaySlider, '40')
+    subwaySlider.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+  })
+  await settle(1)
+
+  // Draft must still point to the frozen 30/50 snapshot until explicitly updated.
+  assert.equal(conversation.draft(), initialDraft)
+  assert.match(conversation.draft(), /乘地铁人数 50 人/)
+  assert.doesNotMatch(conversation.draft(), /乘地铁人数 40 人/)
+
+  // Explicit update replaces the block in place, keeping learner draft text.
+  const updateBtn = buttonIn(ui.document, '提问上下文条', '更新快照')
+  assert.ok(updateBtn, '上下文条应提供「更新快照」按钮')
+  await ui.click(updateBtn)
+
+  const updatedDraft = conversation.draft()
+  assert.ok(updatedDraft.startsWith('我的提问：'))
+  assert.match(updatedDraft, /乘地铁人数 40 人/)
+  assert.match(updatedDraft, /地铁范围读数 75 %/)
+  assert.doesNotMatch(updatedDraft, /乘地铁人数 50 人/)
+  assert.deepEqual(conversation.submitCalls, [], '更新快照不得自动发送')
+
+  // Return to origin focuses back on the trigger button.
+  const returnBtn = buttonIn(ui.document, '提问上下文条', '返回原位置')
+  assert.ok(returnBtn, '上下文条应提供「返回原位置」按钮')
+  returnBtn.focus()
+  await ui.click(returnBtn)
+  assert.equal(ui.document.activeElement, askBtn, '点击返回原位置应把焦点带回触发按钮')
+})

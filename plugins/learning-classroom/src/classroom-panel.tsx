@@ -7,12 +7,14 @@ import { CanvasZone, type CanvasOpenTarget } from './canvas-zone.tsx'
 import { ClassroomLayoutView, type ClassroomMainView } from './classroom-layout.tsx'
 import type { ComposerFace, ConversationLike } from './composer.ts'
 import type { LinkFragment } from './fragments.ts'
+import type { ExperimentSnapshot } from './experiment-panel.tsx'
 import { normalizeLayout, type ClassroomLayout } from './layout.ts'
-import { LectureZone, type LectureOpenRequest } from './lecture-zone.tsx'
 import { createNativeOpenSeam, type NativeOpenSeam } from './native-open.ts'
 import { NotesZone, type NoteAppendRequest, type NoteOpenRequest, type NoteStateView } from './notes-zone.tsx'
+import { LectureZone, type LectureOpenRequest } from './lecture-zone.tsx'
 import {
   createAskedContext,
+  excerptForQuestion,
   type AskQuestionResult,
   type AskTeacher,
   type AskedContext,
@@ -142,12 +144,16 @@ function ClassroomGrid(props: {
   questionContexts: readonly AskedContext[]
   onRemoveContext: (id: string) => Promise<AskQuestionResult>
   onDismissContext: (id: string) => void
+  onUpdateSnapshot: (id: string) => Promise<AskQuestionResult>
+  onReturnToOrigin: () => void
+  onExperimentSnapshot: (snapshot: ExperimentSnapshot | null) => void
   onComposer: (face: ComposerFace | null) => void
 }) {
   const {
     client, view, space, busy, onOpen, openLecture, openNote, sessions, renderSlot, SessionProvider,
     mainView, canvas, onView, onLayoutChange, onAnnotate, appendRequest, onNoteState, onOpenLecture,
-    askTeacher, getConversation, questionContexts, onRemoveContext, onDismissContext, onComposer,
+    askTeacher, getConversation, questionContexts, onRemoveContext, onDismissContext, onUpdateSnapshot,
+    onReturnToOrigin, onExperimentSnapshot, onComposer,
   } = props
   return (
     <ClassroomLayoutView
@@ -166,6 +172,7 @@ function ClassroomGrid(props: {
           openRequest={openLecture}
           onAnnotate={onAnnotate}
           askTeacher={askTeacher}
+          onExperimentSnapshot={onExperimentSnapshot}
         />
       )}
       notes={(
@@ -193,6 +200,8 @@ function ClassroomGrid(props: {
           questionContexts={questionContexts}
           onRemoveContext={onRemoveContext}
           onDismissContext={onDismissContext}
+          onUpdateSnapshot={onUpdateSnapshot}
+          onReturnToOrigin={onReturnToOrigin}
         />
       )}
     />
@@ -235,6 +244,8 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
   // and a new face must not cause an extra classroom render (that would mount a
   // second native seat render for a cosmetic state change).
   const composerRef = useRef<ComposerFace | null>(null)
+  const experimentSnapshotRef = useRef<ExperimentSnapshot | null>(null)
+  const askOriginRef = useRef<HTMLElement | null>(null)
   const questionSeq = useRef(0)
   const requestToken = useRef(0)
   const noteToken = useRef(0)
@@ -358,6 +369,9 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
       return { ok: false, reason: askReason || '老师会话准备好后才能追加提问上下文。' }
     }
     if (input.excerpt.trim() === '') return { ok: false, reason: '没有可附加的摘录，未追加。' }
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      askOriginRef.current = document.activeElement
+    }
     questionSeq.current += 1
     const context = createAskedContext(input, `q${questionSeq.current}`)
     const result = face.append(context.block)
@@ -390,6 +404,54 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
     if (target === null) return
     setAsked(previous => ({ ...previous, [target]: (previous[target] ?? []).filter(row => row.id !== id) }))
   }
+
+  /** Replace one frozen experiment snapshot block with the currently open experiment's live state. */
+  async function updateSnapshot(id: string): Promise<AskQuestionResult> {
+    const target = currentSpaceId
+    const face = composerRef.current
+    const oldContext = questionContexts.find(row => row.id === id)
+    if (target === null || oldContext === undefined) return { ok: false, reason: '这条上下文已经不在此学习空间。' }
+    if (oldContext.kind !== 'experiment-snapshot') return { ok: false, reason: '只有实验快照支持更新快照。' }
+    if (face === null || face.spaceId !== target) return { ok: false, reason: '老师会话还没准备好，未更新。' }
+    const live = experimentSnapshotRef.current
+    if (live === null || live.spaceId !== target || live.path !== oldContext.path) {
+      return { ok: false, reason: '当前没有打开这个实验，无法更新快照；请先打开原实验后再更新。' }
+    }
+    const bounded = excerptForQuestion(live.summary)
+    if (bounded.text === '') return { ok: false, reason: '当前实验没有可附加的读数快照。' }
+    const nextContext = createAskedContext({
+      kind: 'experiment-snapshot',
+      spaceTitle: space?.title ?? oldContext.spaceTitle,
+      title: live.title,
+      path: live.path,
+      version: live.version,
+      unsaved: false,
+      excerpt: bounded.text,
+      truncated: bounded.truncated,
+      snapshot: live.meta,
+    }, oldContext.id)
+    const known = questionContexts.filter(row => row.id !== id).map(row => row.block)
+    const result = face.replace(oldContext.block, nextContext.block, known)
+    if (!result.ok) return result
+    if (alive.current) {
+      setAsked(previous => ({
+        ...previous,
+        [target]: (previous[target] ?? []).map(row => (row.id === id ? nextContext : row)),
+      }))
+    }
+    return { ok: true }
+  }
+
+  /** Focus back on the control where the learner triggered "问老师". */
+  const returnToOrigin = useCallback((): void => {
+    setMode('classroom')
+    const trigger = askOriginRef.current
+    if (trigger !== null && trigger.isConnected) trigger.focus()
+  }, [])
+
+  const handleExperimentSnapshot = useCallback((snapshot: ExperimentSnapshot | null): void => {
+    experimentSnapshotRef.current = snapshot
+  }, [])
 
   /**
    * The classroom's ask capability. The zone publishes its face through this
@@ -626,6 +688,9 @@ export function ClassroomPanel({ client, sessions, renderSlot, SessionProvider, 
                     questionContexts={questionContexts}
                     onRemoveContext={removeContext}
                     onDismissContext={dismissContext}
+                    onUpdateSnapshot={updateSnapshot}
+                    onReturnToOrigin={returnToOrigin}
+                    onExperimentSnapshot={handleExperimentSnapshot}
                     onComposer={publishComposer}
                   />
                 </div>

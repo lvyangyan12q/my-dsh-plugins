@@ -179,3 +179,70 @@ test('ExperimentPanel 无法恢复旧版本时说明重置原因，且保持 ifr
   assert.equal(iframe.getAttribute('referrerpolicy'), 'no-referrer')
   await act(async () => { root.unmount() })
 })
+
+test('ExperimentPanel 报告当前快照并支持用当前快照问老师（冻结参数、范围、读数、来源和版本）', async () => {
+  const storage = createMemoryStorage()
+  const snapshots = []
+  const asked = []
+  const askTeacher = {
+    available: true,
+    reason: '',
+    async ask(input) {
+      asked.push(input)
+      return { ok: true }
+    },
+  }
+
+  const rootEl = dom.window.document.getElementById('root')
+  const root = createRoot(rootEl)
+  await act(async () => {
+    root.render(h(ExperimentPanel, {
+      spec: commuteSpec,
+      spaceId: 'space-a',
+      path: '讲义/01.html',
+      version: 'exp-v1',
+      scopes: commuteScopes,
+      constraints: commuteConstraints,
+      storage,
+      askTeacher,
+      onSnapshotChange: snapshot => snapshots.push(snapshot),
+    }))
+  })
+
+  // Switch scope to subway and set subway to 50 (both=30 -> 60%).
+  const subwayScopeBtn = [...rootEl.querySelectorAll('button')].find(b => b.textContent?.trim() === '乘地铁的人')
+  await act(async () => { subwayScopeBtn.click() })
+  const subwaySlider = rootEl.querySelector('input[type="range"][aria-label="乘地铁人数"]')
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set
+    setter.call(subwaySlider, '50')
+    subwaySlider.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+  })
+
+  const askBtn = [...rootEl.querySelectorAll('button')].find(b => b.textContent?.includes('用当前快照问老师'))
+  assert.ok(askBtn, '实验面板应提供「用当前快照问老师」按钮')
+  await act(async () => { askBtn.click() })
+
+  assert.equal(asked.length, 1)
+  assert.equal(asked[0].kind, 'experiment-snapshot')
+  assert.equal(asked[0].version, 'exp-v1')
+  assert.equal(asked[0].snapshot.scopeLabel, '乘地铁的人')
+  assert.deepEqual(asked[0].snapshot.sources, ['课堂示例'])
+  assert.match(asked[0].excerpt, /乘地铁人数 50 人/)
+  assert.match(asked[0].excerpt, /交集人数 30 人/)
+  assert.match(asked[0].excerpt, /地铁范围读数 60 %/)
+
+  // Changing the slider afterwards emits a new live snapshot, without mutating
+  // the previously asked snapshot object.
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set
+    setter.call(subwaySlider, '40')
+    subwaySlider.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+  })
+  assert.match(asked[0].excerpt, /乘地铁人数 50 人/)
+  const latest = snapshots.at(-1)
+  assert.ok(latest)
+  assert.match(latest.summary, /乘地铁人数 40 人/)
+  assert.match(latest.summary, /地铁范围读数 75 %/)
+  await act(async () => { root.unmount() })
+})

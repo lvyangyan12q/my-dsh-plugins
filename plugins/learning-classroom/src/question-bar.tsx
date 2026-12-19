@@ -19,6 +19,10 @@ export interface QuestionContextBarProps {
   onRemove(id: string): Promise<AskQuestionResult>
   /** Forget one block that is no longer in the draft (already sent or edited). */
   onDismiss(id: string): void
+  /** Replace one frozen experiment snapshot block in place with the live snapshot. */
+  onUpdateSnapshot?(id: string): Promise<AskQuestionResult>
+  /** Return keyboard focus to where the learner triggered "问老师". */
+  onReturnToOrigin?(): void
 }
 
 const styles = `
@@ -74,6 +78,19 @@ export function QuestionContextBar(props: QuestionContextBarProps) {
     }
   }
 
+  const updateSnapshot = async (context: AskedContext) => {
+    if (busy !== null || props.onUpdateSnapshot === undefined) return
+    setBusy(context.id)
+    try {
+      const result = await props.onUpdateSnapshot(context.id)
+      setNotice(result.ok
+        ? { ok: true, text: '已用当前实验快照原位更新这段上下文；草稿其余内容没有改动。' }
+        : { ok: false, text: result.reason })
+    } finally {
+      setBusy(null)
+    }
+  }
+
   return (
     <section className="lc-question-bar" aria-label="提问上下文条">
       <style>{styles}</style>
@@ -108,6 +125,18 @@ export function QuestionContextBar(props: QuestionContextBarProps) {
                   >
                     {expanded === context.id ? '收起摘录' : '查看摘录'}
                   </button>
+                  {context.kind === 'experiment-snapshot' && props.onUpdateSnapshot !== undefined && present !== false && (
+                    <button
+                      type="button"
+                      className="lc-secondary"
+                      aria-label={`更新快照：${label}`}
+                      disabled={busy !== null || present === null}
+                      title={present === null ? '无法读取原生草稿，暂不能更新快照' : '用当前打开的实验状态替换草稿中的旧快照'}
+                      onClick={() => { void updateSnapshot(context) }}
+                    >
+                      {busy === context.id ? '更新中…' : '更新快照'}
+                    </button>
+                  )}
                   {present === false
                     ? (
                       <button
@@ -137,6 +166,13 @@ export function QuestionContextBar(props: QuestionContextBarProps) {
             )
           })}
         </ul>
+      )}
+      {props.onReturnToOrigin !== undefined && (
+        <div className="lc-question-actions">
+          <button type="button" className="lc-secondary" onClick={props.onReturnToOrigin}>
+            返回原位置
+          </button>
+        </div>
       )}
       {notice !== null && (
         <p className="lc-question-notice" role={notice.ok ? 'status' : 'alert'}>{notice.text}</p>

@@ -14,6 +14,8 @@ import {
   type StorageLike,
 } from './experiment-state.ts'
 
+import { excerptForQuestion, type AskTeacher, type ExperimentSnapshotMeta } from './question-context.ts'
+
 export interface ExperimentScope {
   id: string
   label: string
@@ -24,15 +26,31 @@ export interface ExperimentPredictionOption {
   label: string
 }
 
+/** Frozen snapshot emitted by `ExperimentPanel` for context-aware Q&A. */
+export interface ExperimentSnapshot {
+  spaceId: string
+  spaceTitle: string
+  title: string
+  path: string
+  version: string | null
+  scope: string | null
+  scopeLabel: string | null
+  summary: string
+  meta: ExperimentSnapshotMeta
+}
+
 export interface ExperimentPanelProps {
   spec: ExperimentSpec
   spaceId: string
+  spaceTitle?: string
   path: string
   version: string | null
   scopes?: readonly ExperimentScope[]
   constraints?: readonly ParameterConstraint[]
   predictionOptions?: readonly ExperimentPredictionOption[]
   storage?: StorageLike | null
+  askTeacher?: AskTeacher
+  onSnapshotChange?: (snapshot: ExperimentSnapshot) => void
 }
 
 function browserStorage(): StorageLike | null {
@@ -59,15 +77,22 @@ const experimentPanelStyles = `
 @media (prefers-reduced-motion:reduce){.lc-lecture-experiment,.lc-lecture-experiment *{animation:none!important;transition:none!important}}
 `
 
+const EMPTY_SCOPES: readonly ExperimentScope[] = []
+const EMPTY_CONSTRAINTS: readonly ParameterConstraint[] = []
+const EMPTY_PREDICTIONS: readonly ExperimentPredictionOption[] = []
+
 export function ExperimentPanel(props: ExperimentPanelProps) {
   const {
     spec,
     spaceId,
+    spaceTitle = '',
     path,
     version,
-    scopes = [],
-    constraints = [],
-    predictionOptions = [],
+    scopes = EMPTY_SCOPES,
+    constraints = EMPTY_CONSTRAINTS,
+    predictionOptions = EMPTY_PREDICTIONS,
+    askTeacher,
+    onSnapshotChange,
   } = props
   const storage = props.storage === undefined ? browserStorage() : props.storage
   const mountId = useId()
@@ -88,6 +113,9 @@ export function ExperimentPanel(props: ExperimentPanelProps) {
   const [prediction, setPrediction] = useState<string | null>(initial.prediction)
   const [resetReason, setResetReason] = useState<string | null>(initial.resetReason)
   const [errorMessage, setErrorMessage] = useState('')
+  const [askNotice, setAskNotice] = useState('')
+  const [askError, setAskError] = useState('')
+  const askBusy = useRef(false)
 
   useEffect(() => {
     setValues(initial.values)
@@ -138,6 +166,69 @@ export function ExperimentPanel(props: ExperimentPanelProps) {
     () => formatExperimentSummary(spec, values, readouts, activeScopeLabel),
     [spec, values, readouts, activeScopeLabel],
   )
+  const currentSnapshot = useMemo<ExperimentSnapshot>(() => ({
+    spaceId,
+    spaceTitle,
+    title: spec.title,
+    path,
+    version,
+    scope,
+    scopeLabel: activeScopeLabel,
+    summary: summaryText,
+    meta: {
+      scopeLabel: activeScopeLabel,
+      parameters: spec.parameters.map(parameter => ({
+        name: parameter.name,
+        label: parameter.label,
+        value: values[parameter.name] ?? parameter.default,
+        unit: parameter.unit,
+      })),
+      readouts: readouts.map(readout => ({
+        name: readout.name,
+        label: readout.label,
+        formatted: readout.formatted,
+        error: readout.error,
+      })),
+      sources: [...spec.sources],
+    },
+  }), [spaceId, spaceTitle, spec, path, version, scope, activeScopeLabel, summaryText, values, readouts])
+
+  useEffect(() => {
+    onSnapshotChange?.(currentSnapshot)
+  }, [currentSnapshot, onSnapshotChange])
+
+  const askWithSnapshot = async () => {
+    if (askTeacher === undefined || askTeacher.available === false || askBusy.current) return
+    const bounded = excerptForQuestion(currentSnapshot.summary)
+    if (bounded.text === '') {
+      setAskNotice('')
+      setAskError('当前实验没有可附加的读数快照。')
+      return
+    }
+    askBusy.current = true
+    try {
+      const result = await askTeacher.ask({
+        kind: 'experiment-snapshot',
+        spaceTitle: currentSnapshot.spaceTitle,
+        title: currentSnapshot.title,
+        path: currentSnapshot.path,
+        version: currentSnapshot.version,
+        unsaved: false,
+        excerpt: bounded.text,
+        truncated: bounded.truncated,
+        snapshot: currentSnapshot.meta,
+      })
+      if (result.ok) {
+        setAskError('')
+        setAskNotice('已把当前实验快照追加到老师输入框，未发送。')
+      } else {
+        setAskNotice('')
+        setAskError(result.reason)
+      }
+    } finally {
+      askBusy.current = false
+    }
+  }
 
   const changeParameter = (name: string, rawValue: number) => {
     const candidate = { ...values, [name]: rawValue }
@@ -271,10 +362,23 @@ export function ExperimentPanel(props: ExperimentPanelProps) {
 
         <div className="lc-exp-row">
           <p className="lc-exp-summary" aria-live="polite">{summaryText}</p>
+          {askTeacher !== undefined && (
+            <button
+              type="button"
+              className="lc-secondary"
+              disabled={askTeacher.available === false}
+              title={askTeacher.available ? '把当前范围、参数、读数和版本冻结追加到老师输入框，不自动发送' : askTeacher.reason}
+              onClick={() => { void askWithSnapshot() }}
+            >
+              用当前快照问老师
+            </button>
+          )}
           <button type="button" className="lc-secondary" onClick={resetToDefaults}>
             重置为默认值
           </button>
         </div>
+        {askNotice !== '' && <p className="lc-exp-status" role="status">{askNotice}</p>}
+        {askError !== '' && <p className="lc-exp-alert" role="alert">{askError}</p>}
       </section>
 
       <iframe

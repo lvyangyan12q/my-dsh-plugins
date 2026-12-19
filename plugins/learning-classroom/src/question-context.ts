@@ -10,7 +10,15 @@
  */
 
 /** Which material the excerpt came from; the reader names it in the block. */
-export type QuestionContextKind = 'lecture' | 'lecture-selection' | 'note-selection'
+export type QuestionContextKind = 'lecture' | 'lecture-selection' | 'note-selection' | 'experiment-snapshot'
+
+/** Structured facts frozen when the learner asks about a dynamic experiment. */
+export interface ExperimentSnapshotMeta {
+  scopeLabel: string | null
+  parameters: readonly { name: string; label: string; value: number; unit: string }[]
+  readouts: readonly { name: string; label: string; formatted: string; error: string | null }[]
+  sources: readonly string[]
+}
 
 /** Everything the block freezes at the moment the learner asks. */
 export interface QuestionContextInput {
@@ -27,6 +35,8 @@ export interface QuestionContextInput {
   unsaved: boolean
   excerpt: string
   truncated: boolean
+  /** Present only when `kind === 'experiment-snapshot'`. */
+  snapshot?: ExperimentSnapshotMeta
 }
 
 /** Maximum excerpt length: one material fragment, never the vault. */
@@ -59,6 +69,7 @@ export function createAskedContext(input: QuestionContextInput, id: string): Ask
 
 /** Material label shown in the context strip and used as its button label. */
 export function questionMaterialLabel(input: Pick<QuestionContextInput, 'kind' | 'title'>): string {
+  if (input.kind === 'experiment-snapshot') return `实验《${input.title}》快照`
   if (input.kind === 'note-selection') return `笔记《${input.title}》`
   if (input.kind === 'lecture-selection') return `讲义《${input.title}》选段`
   return `讲义《${input.title}》`
@@ -106,6 +117,7 @@ function versionLine(input: QuestionContextInput): string {
 }
 
 function materialLine(input: QuestionContextInput): string {
+  if (input.kind === 'experiment-snapshot') return `材料：实验《${input.title}》快照 · ${input.path}`
   if (input.kind === 'note-selection') {
     return input.unsaved
       ? `材料：笔记《${input.title}》 · ${input.path}（未保存，取自当前编辑内容）`
@@ -124,12 +136,14 @@ function materialLine(input: QuestionContextInput): string {
  * blocks, and removing either copy would be a guess.
  */
 export function formatQuestionBlock(input: QuestionContextInput, token?: string): string {
+  const sources = input.snapshot?.sources ?? []
   const lines = [
     '【提问上下文】',
     ...token === undefined || token.trim() === '' ? [] : [`编号：${token.trim()}`],
     `主题：${input.spaceTitle}`,
     materialLine(input),
     versionLine(input),
+    ...sources.length > 0 ? [`来源：${sources.join('、')}`] : [],
     '摘录：',
     quoteExcerpt(input.excerpt),
   ]
@@ -171,4 +185,25 @@ export function removeContextBlock(draft: string, block: string): RemoveContextR
   if (draft.indexOf(block, first + block.length) >= 0) return { status: 'ambiguous' }
   const start = first >= 2 && draft.slice(first - 2, first) === '\n\n' ? first - 2 : first
   return { status: 'removed', draft: draft.slice(0, start) + draft.slice(first + block.length) }
+}
+
+/** Result of replacing one previously appended block in place. */
+export type ReplaceContextResult =
+  | { status: 'replaced'; draft: string }
+  | { status: 'missing' }
+  | { status: 'ambiguous' }
+
+/**
+ * Replace exactly one appended block in place while preserving every byte of
+ * surrounding learner text. Used when the learner explicitly updates a frozen
+ * experiment snapshot before sending.
+ */
+export function replaceContextBlock(draft: string, oldBlock: string, newBlock: string): ReplaceContextResult {
+  const first = draft.indexOf(oldBlock)
+  if (first < 0) return { status: 'missing' }
+  if (draft.indexOf(oldBlock, first + oldBlock.length) >= 0) return { status: 'ambiguous' }
+  return {
+    status: 'replaced',
+    draft: draft.slice(0, first) + newBlock + draft.slice(first + oldBlock.length),
+  }
 }
