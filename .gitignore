@@ -2,6 +2,7 @@
 **/lib/
 **/.checks/
 **/*.tsbuildinfo
+**/*.tgz
 .local/
 .scratch/
 .env
