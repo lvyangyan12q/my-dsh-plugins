@@ -1,5 +1,9 @@
 # Local Task Tracking
 
+学习课堂「从目标排课到连续学习」见[本地入口](../../.scratch/learning-journey/spec.md)、[唯一规格正文](../../plugins/learning-classroom/docs/learning-journey-spec.md)与[交互样例](../../plugins/learning-classroom/docs/learning-journey.html)。状态 open，标签 ready-for-agent，实施与真实宿主验收待开展。
+
+[14 张连续学习工单](../../.scratch/learning-journey/issues/README.md)已按依赖发布。01 可立即开始，14 汇总真实安装与完整学习体验验收。
+
 ## Configuration（setup-matt-pocock-skills · 2026-11-07）
 
 - **Tracker**: local markdown. No remote issue IDs; no `gh` / `glab` dependency.
@@ -95,7 +99,13 @@ Worktable框架规格已按grill-with-docs首轮确认区分首阶段与后续�
 
 用户明确放弃旧个人学习插件作为基线，允许删除，不要求兼容、迁移或运行回退。新版规划以[基于本地知识文件的 DSH 学习课堂重建路线](../wayfinder/personal-learning-rebuild/map.md)为准；旧个人学习实现、专属规格与实验台工单已按授权删除，不再作为新版任务来源。
 
-本地地图及子票沿用 parent、labels、status、assignee、blocked_by 的 frontmatter 约定，仅使用 wayfinder 标签；结论写各票 Resolution，地图只作索引。首版方向为 DSH 四区课堂、Obsidian 兼容本地知识文件和真实内嵌会话。当前为规划，不代表新版已实现。
+本地地图及子票沿用 parent、labels、status、assignee、blocked_by 的 frontmatter 约定，仅使用 wayfinder 标签；结论写各票 Resolution，地图只作索引。首版方向为 DSH 四区课堂、Obsidian 兼容本地知识文件和真实内嵌会话。本轮规格入口为[学习课堂：B 阅读优先](../wayfinder/personal-learning-rebuild/spec.md)，身份 `learning-classroom-spec`，唯一 triage 标签 `ready-for-agent`。2026-11-10 用户选定 B 原型；第二版记录文件、会话与上下文边界及 G01—G14 交付验收。集成分支已有部分实现但未完成真实验收；本轮只修订文档，不继续开发或安装。现有实施图须对照新版补覆盖，不能以旧工单勾选宣称新版完成。
+
+
+
+2026-11-09 规格已发布：[学习课堂](../wayfinder/personal-learning-rebuild/spec.md)，身份 `learning-classroom-spec`，status=open，唯一 triage 标签 ready-for-agent。地图四个决策票全部关闭；测试 seam 为「真实宿主 HTTP 集成 + jsdom 客户端渲染」，待用户确认后实施。实现工作由该规格派生，规划地图不再展开新票。
+[学习课堂实施图](../wayfinder/personal-learning-rebuild/implementation/README.md)已按 `to-tickets` 发布 9 个垂直切片，一票一文件，`Blocked by` 表达阻塞：01 骨架与知识库 →（02 目录讲义、03 笔记、05 内嵌会话）→ 04 双链批注、06 生成、07 脉络、08 布局 → 09 冷启动与真实验收。实施前先读规格与各票验收项；完成以票内条件与真实证据为准，不以提交或构建成功代替。
+2026-11-10 用户已批准[第二版十张增量工单](../../.scratch/learning-classroom-b-v2/issues/README.md)，按本地一票一文件及 Blocked by 表达依赖；当前执行前沿为「真实宿主最小课堂」。最终验收覆盖 G01—G14，包含双链批注，不包含 AI 自动生成 Canvas。用户指定 OpenCode Go DeepSeek Flash 子代理开发、6.1sol 监工审查，并用 DevTools 确认页面；模型路由须获本 Session 授权，不使用未批准替代。
 
 旧包已从当前 web profile 卸载；旧源码、构建产物、发行包及专属规划目录已在正确工作目录内删除，原先的删除保护阻碍已解除。未清除 DSH Session 或共享存储。实际范围与验证见已关闭的[旧个人学习插件安全退场](../wayfinder/personal-learning-rebuild/issues/05-legacy-retirement.md)。
 
@@ -105,6 +115,7 @@ Worktable框架规格已按grill-with-docs首轮确认区分首阶段与后续�
 
 用户已确认今日任务直接进入课堂、固定班主任/老师职责、资料库与自由练习同层展示、在插件内学习与答疑。准确安装包在现有 3080 的完整用户流程为拟定最高测试 seam，待用户核对；公开原生会话内嵌和任务级会话隔离须先验证。此增量替代旧课堂的强制原生页导航和手动角色配置交互，不关闭旧票、不影响个人学习插件重建范围。
 
+八张实施票在[任务驱动课堂实施图](../../.scratch/kaogong-task-centered-learning/issues/)，一票一文件，集成分支 `feat/kaogong-task-classroom`。依赖：01 与 02 与 07 无阻塞（前沿）；03 依赖 01/02；04 与 05 依赖 02/03；06 依赖 02；08 依赖 01–07。01 若判定公开接口不足，以「能力缺口报告 + 公开接口变更申请」收尾，不以模拟聊天或强制跳转代替；03 之后的答疑切片因此顺延。票号顺序即依赖顺序，不代表实施完成。
 
 ## 中枢（central-agent）规格与票据（2026-11-17）
 

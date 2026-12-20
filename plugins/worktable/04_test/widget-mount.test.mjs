@@ -145,23 +145,25 @@ test('project ids are independent even when generated within one clock tick', ()
 })
 
 // Execute the real async loader and real lockPane method, not a reimplementation.
-function mountingFixture() {
+function mountingFixture(opts = {}) {
   const { registry, store } = registryFixture()
   const specs = { A: specOf('A'), B: specOf('B') }, folders = { A: 'C:/shared', B: 'C:/shared' }
   const lockMethod = section(splitSource, '  lockPane(row, i, content) {', '\n  /** 更新指定标签页')
   const splitStore = evaluate('const splitStore = { active: true, spec: null, onSpecMutated: null, persist() {}, notify() {}, ' + lockMethod + ' }; export { splitStore }', { tabTitleOf: c => c.title }).splitStore
   splitStore.spec = specs.A
   splitStore.onSpecMutated = s => { specs[s.id] = s }
-  const calls = [], reads = [], files = new Map()
+  const calls = [], reads = [], files = new Map(), storedCalls = []
   const lock = splitStore.lockPane
   splitStore.lockPane = function (...args) { calls.push(args); lock.apply(this, args) }
   const pendingMountRef = { current: {} }, mountedWidgetRef = { current: {} }, mountedRef = { current: true }
   const mountContent = evaluate(section(indexSource, 'function buildMountContent(', '\n/** 每会话最近观察') + '\nexport { buildMountContent }', paths).buildMountContent
   const bindings = {
-    useCallback: fn => fn, widgetRegistry: registry,
+    useCallback: fn => fn, widgetRegistry: registry, wtDebug() {},
     widgetProjectOf: id => ({ folder: folders[id], spec: splitStore.active && splitStore.spec?.id === id ? splitStore.spec : specs[id] }),
     widgetManifestPath, mountedRef, mountedWidgetRef, pendingMountRef, widgetReadSeqRef: { current: {} }, splitStore, buildMountContent: mountContent,
     recordMountedWidget: (id, raw) => { mountedWidgetRef.current[id] = raw }, persistPendingWidgets() {},
+    // 面板未打开时的「写进持久化布局」：默认不可用（老用例继续走 pending 队列），个别用例可替换
+    mountToStoredSpec: (...args) => { storedCalls.push(args); return opts.mountStored === true },
     async fetch(url) {
       const path = new URL(url, 'http://fixture').searchParams.get('path')
       reads.push(path)
@@ -170,7 +172,7 @@ function mountingFixture() {
     },
   }
   const apply = evaluate(section(indexSource, '  const applyWidgetManifest = useCallback(', '\n  // 完成边沿') + '\nexport { applyWidgetManifest }', bindings).applyWidgetManifest
-  return { registry, store, specs, folders, splitStore, calls, reads, files, pendingMountRef, mountedWidgetRef, mountedRef, apply }
+  return { registry, store, specs, folders, splitStore, calls, reads, files, storedCalls, pendingMountRef, mountedWidgetRef, mountedRef, apply }
 }
 test('actual loader never reads the root legacy file and cannot mount project A in B', async () => {
   const f = mountingFixture(), b = f.registry.begin('A', f.specs.A, f.folders.A, 'S', '窗口1')[0]
@@ -230,6 +232,30 @@ test('pending result is revalidated after refresh/move and rejected after manual
   f.registry.revokePane('A', 'p1')
   await f.apply(pending.binding, null, true)
   assert.equal(f.calls.length, 1)
+})
+test('panel closed still writes the result into the persisted layout instead of parking it', async () => {
+  const f = mountingFixture({ mountStored: true }), b = f.registry.begin('A', f.specs.A, f.folders.A, 'S', '窗口1')[0]
+  f.splitStore.active = false
+  await f.apply(b, resultOf(b))
+  assert.equal(f.storedCalls.length, 1)
+  assert.deepEqual([f.storedCalls[0][1], f.storedCalls[0][2]], ['top', 0])
+  assert.equal(f.pendingMountRef.current[b.bindingId], undefined)
+  assert.equal(f.mountedWidgetRef.current[b.bindingId], resultOf(b))
+})
+test('stored-spec writer fills only the bound pane and rejects a missing pane', () => {
+  const src = section(splitSource, 'export function applyPaneContentToSpec(', 'type SplitState =')
+  const { applyPaneContentToSpec } = evaluate(src, {
+    tabTitleOf: c => c.title ?? 'x',
+    leftPanesOf: spec => (spec.left ? [spec.left, ...(spec.leftMore ?? [])] : []),
+    withLeftPanes: (spec, panes) => ({ ...spec, left: panes[0] ?? null, leftMore: panes.slice(1).length ? panes.slice(1) : null }),
+  })
+  const spec = specOf('A'), content = { kind: 'iframe', url: '/api/worktable/site/x/a.html', title: 'a.html' }
+  const next = applyPaneContentToSpec(spec, 'top', 0, content)
+  assert.equal(next.top[0].tabs.length, 1)
+  assert.equal(next.top[0].tabs[0].content.title, 'a.html')
+  assert.equal(spec.top[0].tabs, undefined, '原 spec 不应被就地改写')
+  assert.equal(applyPaneContentToSpec(spec, 'top', 9, content), null)
+  assert.equal(applyPaneContentToSpec(spec, 'main', 0, content).main[0].tabs[0].content.title, 'a.html')
 })
 test('loading legacy project state preserves its saved windows without using old pending', () => {
   const saved = specOf('old')

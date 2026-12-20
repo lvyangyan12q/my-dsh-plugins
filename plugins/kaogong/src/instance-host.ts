@@ -12,7 +12,7 @@ export class KaogongHost {
   readonly gate = new CommandGate()
   constructor(private readonly services: {
     applications: Pick<ApplicationDirectory, 'resolveView'>
-    roles: Pick<RoleDirectory, 'resolveSession'>
+    roles: Pick<RoleDirectory, 'resolveSession'> & Partial<Pick<RoleDirectory, 'hasLiveSession'>>
     pool: Pick<KaogongInstancePool, 'acquire' | 'close'>
     connection: { admit(request: IncomingMessage): unknown }
     registry(state: KaogongInstanceState, command?: string): Registry | Promise<Registry>
@@ -72,6 +72,11 @@ export class KaogongHost {
       if (!tool) throw new Error('Tool unavailable')
       return tool.execute(args, execution as Parameters<typeof tool.execute>[1])
     })
+  }
+  activeSync(name: string, sessionId: string): boolean {
+    const access = modelToolAccess(name)
+    if (this.closing || !access || !sessionId) return false
+    return this.services.roles.hasLiveSession?.(sessionId) ?? false
   }
   async active(name: string, context: {agent: {session: {id: string}}}): Promise<boolean> {
     const access = modelToolAccess(name)
