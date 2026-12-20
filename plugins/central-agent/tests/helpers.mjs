@@ -7,7 +7,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CentralAgentService } from '../src/hub-service.js'
 import { createTaskStore } from '../src/task-store.js'
+import { isCodeTask } from '../src/acceptance.js'
+import { deriveResultAcceptanceBinding } from '../src/result-acceptance-binding.js'
+import { createResultAcceptanceCapability } from '../src/user-action-capability.js'
 import { createFakeGit, createUserActionResolver } from './fake-git.mjs'
+
+// 供 acceptance-e2e 等自建 harness 复用同一真实本地确认能力。
+export { createResultAcceptanceCapability } from '../src/user-action-capability.js'
 
 const clone = (value) => structuredClone(value)
 
@@ -268,6 +274,78 @@ export function registerKnowledgeMaintenanceAction(h, input, actionId = null) {
   return { ...input, actionId: id }
 }
 
+/** 离线测试里用于结果验收的中枢绑定 fixture（真实契约仍要求服务层核对精确绑定）。 */
+export const TEST_HUB_BINDING = Object.freeze({
+  sessionId: 'hub-session-1',
+  boundAt: '2026-11-09T00:00:00.000Z',
+})
+
+/**
+ * 集中验收辅助（task-67）：与生产同构的「本地单次确认能力 + 结果 binding 派生」。
+ *
+ * - 纯分析任务保持旧路径：登记 `kind:'acceptance'` 的宿主用户动作后调用 acceptResult；
+ * - 代码任务按 task-66 契约：`deriveResultAcceptanceBinding` 派生具体结果身份，
+ *   `createResultAcceptanceCapability().runGranted(...)` 产生本地单次确认，
+ *   再以 `expectedBinding + expectedHubBinding` 调 acceptResult；
+ * - 不直接写 acceptance/integration 事实，不伪造成功；派生失败时交给服务显式拒绝。
+ *
+ * @param {{ service: object, deps: object, capability?: object }} input
+ */
+export function createAcceptanceToolkit({ service, deps, capability = createResultAcceptanceCapability() } = {}) {
+  if (!service || !deps?.store) throw new Error('createAcceptanceToolkit 需要 service 与 deps.store')
+  let actionSeq = 0
+  /** 在模拟宿主注册表里登记一个用户动作（默认普通方案批准）。 */
+  const registerAction = (kind, taskId, actionId = `${kind}-action-${++actionSeq}`) => {
+    if (typeof deps.userActionResolver?.register !== 'function') {
+      throw new Error('当前 harness 未注入用户动作注册表，无法登记动作')
+    }
+    deps.userActionResolver.register(actionId, { taskId, kind })
+    return actionId
+  }
+  /** 确保测试任务有可核对的中枢绑定；已有绑定则沿用（不覆盖真实归属语义）。 */
+  const ensureHubBinding = async (taskId, hubBinding = { ...TEST_HUB_BINDING }) => {
+    const state = await deps.store.read()
+    const existing = state.hubBindings?.[taskId]
+    if (existing) return { ...existing }
+    await deps.store.mutate((draft) => {
+      draft.hubBindings ??= {}
+      draft.hubBindings[taskId] = { ...hubBinding }
+    })
+    return { ...hubBinding }
+  }
+  const accept = async (taskId, { note = null, actionId = null } = {}) => {
+    const state = await deps.store.read()
+    const task = state.tasks?.[taskId]
+    if (!task || !isCodeTask(task)) {
+      // 纯分析任务：保留既有可信用户动作路径。
+      const id = actionId ?? registerAction('acceptance', taskId)
+      return service.acceptResult(taskId, { actionId: id, note })
+    }
+    // 代码任务：派生当前具体结果（已验收时回退到冻结的结果身份，供幂等重放核对）。
+    const derived = deriveResultAcceptanceBinding(state, taskId)
+    const expectedBinding = derived.ok
+      ? derived.binding
+      : state.tasks?.[taskId]?.acceptance?.resultBinding ?? null
+    if (!expectedBinding) {
+      // 不能派生出可核对结果时交给服务显式拒绝（不伪造 expectedBinding/成功）。
+      return service.acceptResult(taskId, { actionId: null })
+    }
+    const hubBinding = await ensureHubBinding(taskId)
+    return capability.runGranted(
+      expectedBinding,
+      (grantedActionId) =>
+        service.acceptResult(taskId, {
+          actionId: grantedActionId,
+          note,
+          expectedBinding,
+          expectedHubBinding: hubBinding,
+        }),
+      { hubSessionId: hubBinding.sessionId, hubBinding },
+    )
+  }
+  return { capability, accept, registerAction, ensureHubBinding }
+}
+
 /** 每个测试独立临时工作区 + 数据目录 + 全套 fake 依赖。 */
 export function createHarness(
   t,
@@ -311,21 +389,11 @@ export function createHarness(
     knowledgeMaintenanceChecker,
     artifacts,
   }
+  // task-67：集中注入真实本地单次确认能力；代码任务验收由 createAcceptanceToolkit 统一处理。
+  const resultAcceptanceCapability = createResultAcceptanceCapability()
+  deps.resultAcceptanceResolver = resultAcceptanceCapability.resolver
   const service = new CentralAgentService(deps)
-  let actionSeq = 0
-  /** 在模拟宿主注册表里登记一个用户动作（默认普通方案批准）。 */
-  const registerAction = (kind, taskId, actionId = `${kind}-action-${++actionSeq}`) => {
-    if (typeof deps.userActionResolver?.register !== 'function') {
-      throw new Error('当前 harness 未注入用户动作注册表，无法登记动作')
-    }
-    deps.userActionResolver.register(actionId, { taskId, kind })
-    return actionId
-  }
-  /** 模拟用户点击「验收」：登记 `kind:'acceptance'` 的可信动作后调用验收。 */
-  const accept = (taskId, { note = null, actionId = null } = {}) => {
-    const id = actionId ?? registerAction('acceptance', taskId)
-    return service.acceptResult(taskId, { actionId: id, note })
-  }
+  const acceptance = createAcceptanceToolkit({ service, deps, capability: resultAcceptanceCapability })
   return {
     workspace,
     dir,
@@ -333,8 +401,8 @@ export function createHarness(
     verification: deps.integrationVerification,
     ...deps,
     service,
-    registerAction,
-    accept,
+    resultAcceptanceCapability,
+    ...acceptance,
     makeService({
       gateway: nextGateway = null,
       ids = null,

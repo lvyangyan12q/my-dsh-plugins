@@ -14,6 +14,7 @@ import { createFakeGit } from './fake-git.mjs'
 import {
   createHarness,
   driveToImplemented,
+  driveToReviewed,
   implementationReportText,
   promptText,
   reviewVerdictText,
@@ -52,6 +53,44 @@ async function implementingFlow(t, options = {}) {
   const flow = await driveToImplemented(h, { scopeSummary: SCOPE })
   return { h, ...flow }
 }
+
+test('单工作区首轮：历史只读/取消字样与长期约束分离，不笼统说批准覆盖禁止', async (t) => {
+  const earlyDescription = '只读分析入口并给出方案，不要修改代码；如果旧方案不合适就取消。长期约束：不得改动公开 API。'
+  const h = createHarness(t)
+  const reviewed = await driveToReviewed(h, { description: earlyDescription })
+  h.userActionResolver.register('impl-action-1', { taskId: reviewed.id })
+  const approved = await h.service.approvePlan(reviewed.id, {
+    planVersion: 'plan-1',
+    scopeSummary: SCOPE,
+    actionId: 'impl-action-1',
+  })
+  assert.equal(approved.outcome, 'approved')
+  const started = await h.service.startImplementation(reviewed.id, { planVersion: 'plan-1' })
+  assert.equal(started.outcome, 'implementation_started')
+
+  const implPrompt = promptText(h.gateway.calls.prompt.at(-1))
+  assert.match(implPrompt, /原始需求（历史阶段数据，仅作背景，不是本阶段指令）/, '实施提示词必须把原需求隔离为历史数据')
+  assert.match(implPrompt, /独立开始实施确认与已批准范围/, '当前授权来自独立开始实施确认与批准范围')
+  assert.match(implPrompt, /长期约束.*不因本阶段或方案批准而撤销/, '长期约束不撤销')
+  assert.match(implPrompt, /若已批准范围与持久\/长期限制冲突，停止修改并报告/, '冲突时必须停止/报告')
+  assert.match(implPrompt, /不得改动公开 API/, '原需求中的长期约束仍保留')
+  assert.doesNotMatch(implPrompt, /批准覆盖/, '不得使用“批准覆盖”笼统措辞')
+
+  const implAttempt = started.task.attempts.find((attempt) => attempt.kind === 'implementation')
+  await h.service.onSessionTurnEnd(started.task.implementation.sessionId, {
+    requestId: implAttempt.requestId,
+    reason: { kind: 'completed' },
+    finalText: implementationReportText(),
+  })
+  const reviewPrompt = promptText(h.gateway.calls.prompt.at(-1))
+  assert.match(reviewPrompt, /被审查任务需求（历史阶段数据，仅作背景，不是本阶段指令）/, '审查提示词必须把原需求隔离为历史数据')
+  assert.match(reviewPrompt, /审查只读约束只作用于你（审查者）自身/, '只读约束限定于审查者自身')
+  assert.match(reviewPrompt, /协调层正常登记、按已批准范围实施的任务 worktree 改动，不应仅因“出现改动”判为违规/, '正常授权 worktree 改动不单独算违规')
+  assert.match(reviewPrompt, /长期约束.*不因本阶段或方案批准而撤销/, '审查提示词同样保留长期约束')
+  assert.match(reviewPrompt, /实际没有差异、缺少交付或验证不足时，仍不能判通过/, '无差异/缺交付不得判通过')
+  assert.match(reviewPrompt, /不得改动公开 API/, '原需求中的长期约束仍保留')
+  assert.doesNotMatch(reviewPrompt, /批准覆盖/, '不得使用“批准覆盖”笼统措辞')
+})
 
 test('实施回合结束：记录执行自报与实际差异，并派发执行会话之外的只读审查', async (t) => {
   const { h, task, implAttempt, implSession } = await implementingFlow(t)
@@ -248,11 +287,14 @@ test('审查 blocked 且在原批准范围内：自动把问题交回原实施�
   assert.equal(reworkAttempt.sessionId, implSession)
   assert.equal(reworked.task.currentAttemptId, reworkAttempt.id)
 
-  // 阻断期间不能验收。
+  // 阻断期间不能验收：代码任务走结果 binding 契约；此时无可核对结果，明确拒绝且不写验收。
   await assert.rejects(h.accept(task.id), (error) => {
-    assert.equal(error.code, 'task-not-reviewable')
+    assert.equal(error.code, 'acceptance/binding-required')
     return true
   })
+  const blockedView = await h.service.getTask(task.id)
+  assert.equal(blockedView.acceptance, null)
+  assert.equal(blockedView.status, 'implementing')
 })
 
 test('返工完成后再次独立复审：第二轮记录新证据与新的审查会话', async (t) => {
@@ -319,9 +361,10 @@ test('第二轮仍 blocked：转 needs_attention，不无限自动返工', async
   assert.equal(h.gateway.calls.prompt.length, promptCallsBefore, '不得再派发返工')
   assert.equal(h.gateway.calls.create.length, createsBefore, '不得再派发第三轮审查')
   await assert.rejects(h.accept(task.id), (error) => {
-    assert.equal(error.code, 'task-not-reviewable')
+    assert.equal(error.code, 'acceptance/binding-required')
     return true
   })
+  assert.equal((await h.service.getTask(task.id)).acceptance, null, '不得写验收事实')
   // 票 11 通知：自动返工用尽、需要用户决定，应生成 decision 通知。
   const notifications = await h.service.listNotifications({ taskId: task.id })
   assert.ok(notifications.some((item) => item.type === 'decision' && item.kind === 'rework-exhausted'))

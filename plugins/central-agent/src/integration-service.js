@@ -18,6 +18,7 @@
  * （见 `resumeFromMergedEvidence`）。
  */
 import { nonEmptyString } from './util/strings.js'
+import { isDeepStrictEqual } from 'node:util'
 import { appendHistory } from './history.js'
 import { resolveUserActionSource, ACCEPTANCE_ACTION_KIND } from './approval.js'
 import {
@@ -30,10 +31,12 @@ import { pathKey } from './workspace.js'
 import {
   analysisAcceptanceEvidence,
   buildAcceptance,
-  codeTaskAcceptanceEvidence,
   isCodeTask,
 } from './acceptance.js'
 import { createSerialQueue, integrationTargetKey } from './integration-queue.js'
+import { deriveResultAcceptanceBinding } from './result-acceptance-binding.js'
+import { hubBindingOf, sameHubBinding } from './hub-binding.js'
+import { currentStopEpoch, isStopFenced } from './stop-epoch.js'
 
 export const INTEGRATION_APPROVAL_KIND = 'integration-approval'
 export const TRUSTED_SOURCE_KIND = 'user-action'
@@ -296,6 +299,7 @@ export class IntegrationCoordinator {
     git = null,
     verification = null,
     userActionResolver = null,
+    resultAcceptanceResolver = null,
     notify = null,
     queue = null,
   } = {}) {
@@ -306,6 +310,7 @@ export class IntegrationCoordinator {
     this.git = git
     this.verification = verification
     this.userActionResolver = userActionResolver
+    this.resultAcceptanceResolver = resultAcceptanceResolver
     this.notify = typeof notify === 'function' ? notify : null
     this.queue = queue ?? createSerialQueue()
   }
@@ -314,14 +319,40 @@ export class IntegrationCoordinator {
 
   /**
    * 记录用户验收。代码任务进入 `accepted`（仍需单独集成批准）；纯分析任务直接 `completed`。
-   * 验收来源必须是宿主记录的真实用户动作（`kind:'acceptance'`）：resolver 未注入或校验失败
-   * 一律 403 `acceptance-source-untrusted`，且**在任何读写之前**拒绝（不留下验收事实）。
-   * 重复验收幂等：已有验收记录时不改写、不重复通知（仍要求可信来源）。
+   *
+   * 代码任务（task-66）：只接受 **task-64 结果 binding + task-65 本地单次确认能力** 的组合。
+   * - 业务来源 kind 仍是 `acceptance`（用户动作），但绑定种类是 `result-acceptance`；
+   * - resolver 必须由服务构造时显式注入，调用参数不能携带 resolver；
+   * - 代码任务旧裸 `actionId` 一律拒绝（`acceptance/binding-required`）；
+   * - 消费后在同一 `store.mutate` 重新派生当前结果并核对精确 hubBinding/stop；
+   * - mutate 抛错不能推断未登记：读回同一 binding 才认定 accepted，否则 unknown/needsVerification，
+   *   不误报 accepted、不自动重试；
+   * 纯分析任务保持既有行为（`resolveUserActionSource` + 直接写验收）。
    * @param {string} taskId
-   * @param {{ actionId?: string, note?: string | null }} [options]
+   * @param {{ actionId?: string, note?: string | null, expectedBinding?: object,
+   *   expectedHubBinding?: object }} [options]
    */
-  async acceptResult(taskId, { actionId = null, note = null } = {}) {
+  async acceptResult(taskId, options = {}) {
     const id = requireTaskId(taskId)
+    if (options && typeof options === 'object' && (
+      Object.prototype.hasOwnProperty.call(options, 'resolver')
+      || Object.prototype.hasOwnProperty.call(options, 'resultAcceptanceResolver')
+      || Object.prototype.hasOwnProperty.call(options, 'userActionResolver')
+    )) {
+      throw new BadRequestError('acceptance/resolver-forbidden', '验收 resolver 只能由服务构造时注入，不能由调用参数提供', {
+        details: { field: 'resolver' },
+      })
+    }
+    const state = await this.store.read()
+    const task = requireTask(state, id)
+    if (isCodeTask(task)) return this.#acceptCodeTaskResult(id, options, state)
+
+    if (options?.expectedBinding || options?.expectedHubBinding) {
+      throw new BadRequestError('acceptance/binding-not-applicable', '纯分析任务不接受结果 binding', {
+        details: { taskId: id },
+      })
+    }
+    const { actionId = null, note = null } = options ?? {}
     const grantedBy = await resolveUserActionSource({
       actionId,
       taskId: id,
@@ -330,30 +361,27 @@ export class IntegrationCoordinator {
       code: 'acceptance-source-untrusted',
       message: '验收来源不可信',
     })
-    const state = await this.store.read()
-    const task = requireTask(state, id)
-    if (task.acceptance) {
-      return { outcome: 'already_accepted', taskId: id, acceptanceId: task.acceptance.id ?? null }
+    const currentState = await this.store.read()
+    const currentTask = requireTask(currentState, id)
+    if (currentTask.acceptance) {
+      return { outcome: 'already_accepted', taskId: id, acceptanceId: currentTask.acceptance.id ?? null }
     }
-    if (task.status !== 'reviewed') {
+    if (currentTask.status !== 'reviewed') {
       throw new ConflictError('task-not-reviewable', '只有独立审查通过的任务可以验收', {
-        details: { taskId: id, status: task.status },
+        details: { taskId: id, status: currentTask.status },
       })
     }
 
     const at = this.clock.now()
     const acceptanceId = this.#newId('acceptance', 'acceptance')
-    const acceptance = isCodeTask(task)
-      ? buildAcceptance({ id: acceptanceId, task, evidence: codeTaskAcceptanceEvidence(task), grantedBy, note, at })
-      : buildAcceptance({
-          id: acceptanceId,
-          task,
-          evidence: analysisAcceptanceEvidence(state, task),
-          grantedBy,
-          note,
-          at,
-        })
-    const codeTask = isCodeTask(task)
+    const acceptance = buildAcceptance({
+      id: acceptanceId,
+      task: currentTask,
+      evidence: analysisAcceptanceEvidence(currentState, currentTask),
+      grantedBy,
+      note,
+      at,
+    })
 
     const recorded = await this.store.mutate((draft) => {
       const current = requireTask(draft, id)
@@ -367,22 +395,18 @@ export class IntegrationCoordinator {
         kind: 'result-accepted',
         taskId: id,
         at,
-        summary: codeTask ? '用户验收代码任务结果；集成仍需单独批准' : '用户验收分析结果',
+        summary: '用户验收分析结果',
       })
-      if (!codeTask) {
-        current.status = 'completed'
-        current.completedAt = at
-        this.#notify(draft, {
-          taskId: id,
-          type: 'delivery',
-          kind: 'result-accepted',
-          title: current.title,
-          detail: acceptance.note,
-          at,
-        })
-      } else {
-        current.status = 'accepted'
-      }
+      current.status = 'completed'
+      current.completedAt = at
+      this.#notify(draft, {
+        taskId: id,
+        type: 'delivery',
+        kind: 'result-accepted',
+        title: current.title,
+        detail: acceptance.note,
+        at,
+      })
       return true
     })
     if (!recorded) {
@@ -390,7 +414,247 @@ export class IntegrationCoordinator {
       const next = await this.store.read()
       return { outcome: 'already_accepted', taskId: id, acceptanceId: next.tasks[id]?.acceptance?.id ?? null }
     }
-    return { outcome: codeTask ? 'accepted' : 'completed', taskId: id, acceptanceId }
+    return { outcome: 'completed', taskId: id, acceptanceId }
+  }
+
+  /**
+   * 代码任务验收：task-64 binding + task-65 本地单次确认。
+   * 消费前预检、消费后 mutate 内重派生；消费后写入失败必须显式失败。
+   */
+  async #acceptCodeTaskResult(id, options, state) {
+    const { actionId = null, note = null, expectedBinding = null, expectedHubBinding = null } = options ?? {}
+    if (
+      !expectedBinding
+      || typeof expectedBinding !== 'object'
+      || !expectedHubBinding
+      || typeof expectedHubBinding !== 'object'
+      || !nonEmptyString(expectedHubBinding.sessionId)
+    ) {
+      throw new ConflictError('acceptance/binding-required', '代码任务验收需要 task-64 结果 binding 与中枢绑定；不接受裸 actionId', {
+        details: { taskId: id },
+      })
+    }
+    if (!nonEmptyString(actionId)) {
+      throw new HubError('acceptance-source-untrusted', '验收来源不可信：缺少宿主记录的用户动作引用；模型文本不能作为授权', {
+        status: 403,
+        details: { reason: 'action-id-missing', taskId: id },
+      })
+    }
+    const resolver = this.resultAcceptanceResolver
+    if (!resolver || typeof resolver.consume !== 'function') {
+      throw new HubError('acceptance-capability-unavailable', '未注入本地 result-acceptance 确认能力；代码任务验收 fail closed', {
+        status: 403,
+        details: { reason: 'resolver-missing', taskId: id },
+      })
+    }
+
+    const task = requireTask(state, id)
+    if (task.acceptance) {
+      // 幂等快分支也必须使用与读回一致的精确归属：resultBinding/resultDigest +
+      // 已记录 hubBinding + 当前 hubBinding 全部精确匹配，才允许 already_accepted。
+      if (this.#acceptanceMatches(task.acceptance, expectedBinding, expectedHubBinding, state, id)) {
+        return { outcome: 'already_accepted', taskId: id, acceptanceId: task.acceptance.id ?? null }
+      }
+      if (this.#acceptanceResultMatches(task.acceptance, expectedBinding)) {
+        throw new ConflictError('hub/binding-changed', '任务已有该结果验收，但中枢绑定已变化；不重复验收', {
+          details: { taskId: id, acceptanceId: task.acceptance.id ?? null },
+        })
+      }
+      throw new ConflictError('acceptance/already-accepted-other-result', '任务已有另一份结果的验收记录；不覆盖', {
+        details: { taskId: id, acceptanceId: task.acceptance.id ?? null },
+      })
+    }
+    if (task.status !== 'reviewed') {
+      throw new ConflictError('task-not-reviewable', '只有独立审查通过的任务可以验收', {
+        details: { taskId: id, status: task.status },
+      })
+    }
+    const derived = deriveResultAcceptanceBinding(state, id)
+    if (!derived.ok) {
+      throw new ConflictError(derived.code, derived.message, { details: derived.details ?? { taskId: id } })
+    }
+    if (!isDeepStrictEqual(derived.binding, expectedBinding)) {
+      throw new ConflictError('acceptance/result-changed', '调用方确认的结果身份与当前持久化结果不一致', {
+        details: { taskId: id },
+      })
+    }
+    if (!sameHubBinding(hubBindingOf(state, id), expectedHubBinding)) {
+      throw new ConflictError('hub/binding-changed', '任务中枢绑定在确认后发生变化；需要重新确认', {
+        details: { taskId: id },
+      })
+    }
+    if (isStopFenced(task) || currentStopEpoch(task) !== expectedBinding.stopEpoch) {
+      throw new ConflictError('acceptance/stopped', '任务处于停止栅栏或停止代次已变化；不能验收', {
+        details: { taskId: id },
+      })
+    }
+
+    let consumed
+    try {
+      consumed = await resolver.consume({
+        actionId: actionId.trim(),
+        taskId: id,
+        kind: expectedBinding.kind,
+        binding: expectedBinding,
+        hubSessionId: expectedHubBinding.sessionId,
+        hubBinding: expectedHubBinding,
+      })
+    } catch (error) {
+      throw new HubError('acceptance-source-untrusted', '验收来源校验失败；未记录验收', {
+        status: 403,
+        details: { reason: 'resolver-failed', taskId: id, actionConsumed: false },
+      })
+    }
+    if (!consumed || consumed.ok !== true) {
+      throw new HubError('acceptance-source-untrusted', '验收来源不可信；未记录验收', {
+        status: 403,
+        details: { reason: consumed?.reason ?? 'not-trusted', taskId: id, actionConsumed: false },
+      })
+    }
+    if (consumed.binding && !isDeepStrictEqual(consumed.binding, expectedBinding)) {
+      throw new HubError('acceptance/source-binding-mismatch', '确认能力返回的结果身份与请求不一致；未记录验收', {
+        status: 403,
+        details: { taskId: id, actionConsumed: true },
+      })
+    }
+
+    const at = this.clock.now()
+    const acceptanceId = this.#newId('acceptance', 'acceptance')
+    let recorded = false
+    let mutateError = null
+    try {
+      recorded = await this.store.mutate((draft) => {
+        const current = requireTask(draft, id)
+        if (current.acceptance) return false
+        if (!isCodeTask(current) || current.status !== 'reviewed') return false
+        if (isStopFenced(current) || currentStopEpoch(current) !== expectedBinding.stopEpoch) return false
+        if (!sameHubBinding(hubBindingOf(draft, id), expectedHubBinding)) return false
+        // 同一 mutate 内重新派生当前结果；任何字段变化都不写验收。
+        const currentDerived = deriveResultAcceptanceBinding(draft, id)
+        if (!currentDerived.ok || !isDeepStrictEqual(currentDerived.binding, expectedBinding)) return false
+        const grantedBy = {
+          kind: 'user-action',
+          actionId: actionId.trim(),
+          actor: nonEmptyString(consumed.actor) ? consumed.actor.trim() : null,
+        }
+        const acceptance = buildAcceptance({
+          id: acceptanceId,
+          task: current,
+          evidence: {
+            executionAttemptId: expectedBinding.implementationAttemptId,
+            reviewAttemptId: expectedBinding.reviewAttemptId,
+            reviewId: expectedBinding.reviewId,
+            reviewRound: expectedBinding.reviewRound,
+          },
+          grantedBy,
+          note,
+          at,
+        })
+        // 额外保存冻结结果身份与确认时的 hubBinding，供重复验收/审计比较；不改 acceptance.js 既有字段。
+        acceptance.resultBinding = structuredClone(expectedBinding)
+        acceptance.resultDigest = expectedBinding.resultDigest
+        acceptance.hubBinding = structuredClone(expectedHubBinding)
+        current.acceptance = acceptance
+        current.decision = { kind: 'accepted', by: acceptance.by, note: acceptance.note, at }
+        current.attention = null
+        current.updatedAt = at
+        current.status = 'accepted'
+        this.#history(draft, {
+          kind: 'result-accepted',
+          taskId: id,
+          at,
+          summary: '用户验收代码任务结果；集成仍需单独批准',
+        })
+        return true
+      })
+    } catch (error) {
+      mutateError = error
+    }
+
+    if (mutateError) {
+      // mutate 抛错可能发生在落盘之后：不能推断“未登记”，只能读回同 binding 才能认定。
+      const recovered = await this.#readBackSameAcceptance(id, expectedBinding, expectedHubBinding)
+      if (recovered) {
+        return {
+          outcome: 'accepted',
+          taskId: id,
+          acceptanceId: recovered.id ?? null,
+          recoveredAfterWriteError: true,
+        }
+      }
+      throw new HubError('acceptance/outcome-unknown', '确认已消费，但验收写入结果未知；读回未发现同 binding 验收，需要人工核实，不自动重试', {
+        status: 500,
+        details: {
+          taskId: id,
+          actionConsumed: true,
+          needsVerification: true,
+          cause: String(mutateError?.message ?? mutateError),
+        },
+      })
+    }
+    if (!recorded) {
+      // mutate 内竞态：先读回；只有精确同 binding + 同 hubBinding 才可 already_accepted。
+      let next = null
+      try {
+        next = await this.store.read()
+      } catch {
+        next = null
+      }
+      const existing = next?.tasks?.[id]?.acceptance ?? null
+      if (existing) {
+        if (this.#acceptanceMatches(existing, expectedBinding, expectedHubBinding, next, id)) {
+          return { outcome: 'already_accepted', taskId: id, acceptanceId: existing.id ?? null }
+        }
+        if (this.#acceptanceResultMatches(existing, expectedBinding)) {
+          throw new ConflictError('hub/binding-changed', '任务已有该结果验收，但中枢绑定已变化；不重复验收', {
+            details: { taskId: id, acceptanceId: existing.id ?? null },
+          })
+        }
+        throw new ConflictError('acceptance/already-accepted-other-result', '任务已有另一份结果的验收记录；不覆盖', {
+          details: { taskId: id, acceptanceId: existing.id ?? null },
+        })
+      }
+      throw new HubError('acceptance/outcome-unknown', '确认已消费但写入未确认；读回未发现同 binding 验收，需要人工核实，不自动重试', {
+        status: 500,
+        details: { taskId: id, actionConsumed: true, needsVerification: true },
+      })
+    }
+    return { outcome: 'accepted', taskId: id, acceptanceId }
+  }
+
+  /** 验收记录是否精确对应同一结果身份（resultBinding + resultDigest）。 */
+  #acceptanceResultMatches(acceptance, expectedBinding) {
+    if (!acceptance || !expectedBinding) return false
+    if (acceptance.resultDigest !== expectedBinding.resultDigest) return false
+    if (!acceptance.resultBinding || !isDeepStrictEqual(acceptance.resultBinding, expectedBinding)) return false
+    return true
+  }
+
+  /**
+   * 幂等归属规则：结果身份、确认时记录的 hubBinding、当前任务 hubBinding 三者都精确一致，
+   * 才允许 already_accepted；任何一项变化都不得复用旧验收记录。
+   */
+  #acceptanceMatches(acceptance, expectedBinding, expectedHubBinding, state, id) {
+    if (!this.#acceptanceResultMatches(acceptance, expectedBinding)) return false
+    if (!acceptance.hubBinding || !sameHubBinding(acceptance.hubBinding, expectedHubBinding)) return false
+    return sameHubBinding(hubBindingOf(state, id), expectedHubBinding)
+  }
+
+  /**
+   * 读回验收事实：只有同一冻结 binding（含 resultBinding/resultDigest）与同一记录 hubBinding
+   * 才认定已登记；读失败或不存在/不一致都返回 null，由调用方按 unknown/needsVerification 处理。
+   */
+  async #readBackSameAcceptance(id, expectedBinding, expectedHubBinding) {
+    let state
+    try {
+      state = await this.store.read()
+    } catch {
+      return null
+    }
+    const acceptance = state.tasks?.[id]?.acceptance ?? null
+    if (!this.#acceptanceResultMatches(acceptance, expectedBinding)) return null
+    if (!acceptance.hubBinding || !sameHubBinding(acceptance.hubBinding, expectedHubBinding)) return null
+    return acceptance
   }
 
   // ---------------------------------------------------------------- 集成批准与会话

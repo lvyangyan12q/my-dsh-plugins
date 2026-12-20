@@ -10,8 +10,10 @@
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { actionBindingDigest, canonicalPlanBinding, recordPlan } from '../src/approval.js'
 import { registerRoutes } from '../src/routes.js'
 import { createFakeFetchRegistry } from './fake-routes.mjs'
+import { createUserActionResolver } from './fake-git.mjs'
 import { createHarness, createTempDir, driveToReviewed, promptText } from './helpers.mjs'
 
 const PLAN_VERSION = 'plan-1'
@@ -520,4 +522,256 @@ test('批准与实施路由把伪造来源、缺失批准映射为明确错误�
   assert.equal(noApproval.status, 409)
   assert.equal((await noApproval.json()).code, 'approval-required')
   assert.equal(h.git.operations().length, 0)
+})
+
+// ------------------------------------------------ task-6：单次消费 + 原子绑定校验
+
+function rejectsWithCode(promise, code, reason = undefined) {
+  return assert.rejects(promise, (error) => {
+    assert.equal(error.code, code)
+    if (reason !== undefined) assert.equal(error.details?.reason, reason)
+    return true
+  })
+}
+
+async function capabilityHarness(
+  t,
+  {
+    actionId = 'capability-action-1',
+    onConsume = null,
+    bindingTransform = null,
+    hubSessionId = null,
+    freezeHubSessionId = true,
+  } = {},
+) {
+  const resolver = createUserActionResolver({ capabilities: true, onConsume })
+  const h = createHarness(t, { userActionResolver: resolver })
+  const reviewed = await driveToReviewed(h)
+  if (hubSessionId !== null) {
+    await h.store.mutate((draft) => {
+      draft.hubBindings ??= {}
+      draft.hubBindings[reviewed.id] = { sessionId: hubSessionId, boundAt: '2026-01-01T00:00:00.000Z' }
+    })
+  }
+  const raw = (await h.store.read()).tasks[reviewed.id]
+  const base = canonicalPlanBinding(raw, { workspaces: [h.workspace], scopeSummary: SCOPE })
+  const binding = typeof bindingTransform === 'function' ? bindingTransform(base) : base
+  // 归属由可信能力单独冻结（runGranted），不混入业务绑定。
+  resolver.register(actionId, {
+    taskId: reviewed.id,
+    binding,
+    hubSessionId: freezeHubSessionId ? hubSessionId : null,
+  })
+  return { h, reviewed, resolver, binding, actionId }
+}
+
+const approveWith = (h, taskId, actionId) =>
+  h.service.approvePlan(taskId, { planVersion: PLAN_VERSION, scopeSummary: SCOPE, actionId })
+
+test('能力来源：批准写入宿主冻结绑定与单次消费审计字段', async (t) => {
+  const { h, reviewed, resolver, binding, actionId } = await capabilityHarness(t)
+  const result = await approveWith(h, reviewed.id, actionId)
+
+  assert.equal(result.outcome, 'approved')
+  const approval = result.task.approval
+  assert.equal(approval.taskId, reviewed.id)
+  assert.equal(approval.planVersion, PLAN_VERSION)
+  assert.deepEqual(approval.workspaces, [h.workspace])
+  assert.equal(approval.scopeSummary, SCOPE)
+  assert.equal(approval.source.kind, 'user-action')
+  assert.equal(approval.source.actionId, actionId)
+  assert.equal(approval.source.actor, 'user:test')
+  assert.equal(approval.source.consumption, 'capability')
+  assert.ok(approval.source.consumedAt, '审计需要消费时间')
+  assert.equal(approval.source.bindingDigest, actionBindingDigest(binding), '审计需要冻结绑定摘要')
+  assert.deepEqual(
+    approval.grantedBy,
+    { kind: 'user-action', actionId, actor: 'user:test' },
+    'grantedBy 保持既有三字段，审计字段只放 source',
+  )
+
+  const consumeCalls = resolver.calls.filter((call) => call.surface === 'consume')
+  assert.equal(consumeCalls.length, 1, '整个批准只消费一次')
+  assert.deepEqual(consumeCalls[0].binding, binding, '消费请求必须带本次候选绑定')
+  assert.equal(consumeCalls[0].kind, 'plan-approval')
+})
+
+test('TOCTOU：消费与写入之间方案推进 → 拒绝且零写入', async (t) => {
+  let ref = null
+  const creating = capabilityHarness(t, {
+    onConsume: async () => {
+      const { h, reviewed } = ref
+      await h.store.mutate((draft) => {
+        recordPlan(
+          draft.tasks[reviewed.id],
+          { id: 'report-v2', summary: '用户没看过的方案 v2', findings: [], evidence: [] },
+          '2026-01-01T00:00:05.000Z',
+        )
+      })
+    },
+  })
+  ref = await creating
+  const { h, reviewed, actionId } = ref
+
+  await rejectsWithCode(approveWith(h, reviewed.id, actionId), 'approval-binding-mismatch', 'state-changed-after-confirmation')
+
+  const state = await h.store.read()
+  assert.deepEqual(state.approvals, {}, '方案已变化，不得写入任何批准记录')
+  assert.equal(state.tasks[reviewed.id].status, 'reviewed', '任务状态不得被推进')
+  assert.equal(state.tasks[reviewed.id].approvedAt ?? null, null)
+})
+
+test('TOCTOU：消费与写入之间停止栅栏生效 → 拒绝且零写入', async (t) => {
+  let ref = null
+  const creating = capabilityHarness(t, {
+    onConsume: async () => {
+      const { h, reviewed } = ref
+      await h.store.mutate((draft) => {
+        draft.tasks[reviewed.id].stop = { fence: true, status: 'stopping' }
+      })
+    },
+  })
+  ref = await creating
+  const { h, reviewed, actionId } = ref
+
+  await rejectsWithCode(approveWith(h, reviewed.id, actionId), 'task-stopping')
+
+  const state = await h.store.read()
+  assert.deepEqual(state.approvals, {}, '停止期间不得写入批准')
+  assert.equal(state.tasks[reviewed.id].status, 'reviewed')
+})
+
+test('consume 成功但写盘失败：不写批准；同 actionId 重试被拒（不设原始 id 幂等捷径）', async (t) => {
+  const { h, reviewed, resolver, actionId } = await capabilityHarness(t)
+  const originalMutate = h.store.mutate.bind(h.store)
+  h.store.mutate = async () => {
+    throw new Error('planned persist failure')
+  }
+  await assert.rejects(approveWith(h, reviewed.id, actionId), /planned persist failure/)
+  h.store.mutate = originalMutate
+
+  const afterFailure = await h.store.read()
+  assert.deepEqual(afterFailure.approvals, {}, '写盘失败不得留下批准记录')
+  assert.equal(afterFailure.tasks[reviewed.id].status, 'reviewed', '内存状态不得发布')
+  assert.equal(resolver.calls.filter((call) => call.surface === 'consume').length, 1, '动作已消费')
+
+  await rejectsWithCode(approveWith(h, reviewed.id, actionId), 'approval-action-consumed', 'already-consumed')
+  assert.equal(Object.keys((await h.store.read()).approvals).length, 0, '重放不得产生批准')
+})
+
+test('宿主冻结 scope 与请求 scope 不一致：写前拒绝、零写入', async (t) => {
+  const { h, reviewed, actionId } = await capabilityHarness(t, {
+    bindingTransform: (binding) => ({ ...binding, scopeSummary: '用户没同意过的更大范围' }),
+  })
+  await rejectsWithCode(approveWith(h, reviewed.id, actionId), 'approval-source-untrusted', 'binding-mismatch')
+  const state = await h.store.read()
+  assert.deepEqual(state.approvals, {})
+  assert.equal(state.tasks[reviewed.id].status, 'reviewed')
+})
+
+test('能力成功但不返回冻结绑定时 fail closed、零写入', async (t) => {
+  const resolver = {
+    async consume() {
+      return { ok: true, actor: 'user:test' }
+    },
+    async resolve() {
+      return { ok: false, reason: 'permanently-rejected' }
+    },
+  }
+  const h = createHarness(t, { userActionResolver: resolver })
+  const reviewed = await driveToReviewed(h)
+  await rejectsWithCode(approveWith(h, reviewed.id, 'action-x'), 'approval-source-untrusted', 'binding-required')
+  const state = await h.store.read()
+  assert.deepEqual(state.approvals, {})
+  assert.equal(state.tasks[reviewed.id].status, 'reviewed')
+})
+
+test('legacy 测试 resolver：仍走兼容路径并在来源标记 legacy', async (t) => {
+  const h = createHarness(t)
+  const reviewed = await driveToReviewed(h)
+  h.userActionResolver.register('legacy-action-1', { taskId: reviewed.id })
+  const result = await h.service.approvePlan(reviewed.id, {
+    planVersion: PLAN_VERSION,
+    scopeSummary: SCOPE,
+    actionId: 'legacy-action-1',
+  })
+  assert.equal(result.task.approval.source.consumption, 'legacy')
+  assert.equal(result.task.approval.source.consumedAt, null)
+  assert.match(result.task.approval.source.bindingDigest, /^[0-9a-f]{64}$/)
+  assert.deepEqual(h.userActionResolver.calls.at(-1), {
+    actionId: 'legacy-action-1',
+    taskId: reviewed.id,
+    kind: 'plan-approval',
+  })
+})
+
+test('中枢会话归属：绑定冻结当前 hub owner，批准成功后可审计', async (t) => {
+  const { h, reviewed, resolver, binding, actionId } = await capabilityHarness(t, { hubSessionId: 'hub-A' })
+  const result = await approveWith(h, reviewed.id, actionId)
+  assert.equal(result.outcome, 'approved')
+  assert.equal('hubSessionId' in binding, false, '业务绑定不携带归属')
+  const consumeCalls = resolver.calls.filter((call) => call.surface === 'consume')
+  assert.equal(consumeCalls.length, 1)
+  assert.equal('hubSessionId' in consumeCalls[0].binding, false, '消费请求只带业务绑定')
+  assert.equal(
+    result.task.approval.source.hubSessionId,
+    'hub-A',
+    '宿主冻结的中枢归属进入 source 供审计/后续校验',
+  )
+})
+
+test('中枢会话归属被接管：consume→mutate 窗口内 owner 变化 → 拒绝且零写入', async (t) => {
+  let ref = null
+  const creating = capabilityHarness(t, {
+    hubSessionId: 'hub-A',
+    onConsume: async () => {
+      const { h, reviewed } = ref
+      await h.store.mutate((draft) => {
+        draft.hubBindings[reviewed.id] = { sessionId: 'hub-B', boundAt: '2026-01-01T00:00:09.000Z' }
+      })
+    },
+  })
+  ref = await creating
+  const { h, reviewed, actionId } = ref
+
+  await rejectsWithCode(approveWith(h, reviewed.id, actionId), 'approval-binding-mismatch', 'hub-owner-changed')
+  const state = await h.store.read()
+  assert.deepEqual(state.approvals, {}, '会话归属变化后不得写入批准')
+  assert.equal(state.tasks[reviewed.id].status, 'reviewed')
+})
+
+test('中枢会话归属：确认时无 owner、窗口内被绑定时同样拒绝（精确相等，不放行接管）', async (t) => {
+  let ref = null
+  const creating = capabilityHarness(t, {
+    onConsume: async () => {
+      const { h, reviewed } = ref
+      await h.store.mutate((draft) => {
+        draft.hubBindings ??= {}
+        draft.hubBindings[reviewed.id] = { sessionId: 'hub-B', boundAt: '2026-01-01T00:00:09.000Z' }
+      })
+    },
+  })
+  ref = await creating
+  const { h, reviewed, actionId } = ref
+
+  await rejectsWithCode(approveWith(h, reviewed.id, actionId), 'approval-binding-mismatch', 'hub-owner-changed')
+  assert.deepEqual((await h.store.read()).approvals, {})
+})
+
+test('中枢会话归属：owner 未变化时批准成功（同 owner 非空）', async (t) => {
+  const { h, reviewed, actionId } = await capabilityHarness(t, { hubSessionId: 'hub-A' })
+  const result = await approveWith(h, reviewed.id, actionId)
+  assert.equal(result.task.status, 'approved')
+  assert.equal((await h.store.read()).approvals[result.task.activeApprovalId].source.bindingDigest.length, 64)
+})
+
+test('中枢会话归属：能力未冻结归属但任务已有 owner → 拒绝（fail closed，不放行无归属批准）', async (t) => {
+  const { h, reviewed, actionId } = await capabilityHarness(t, {
+    hubSessionId: 'hub-A',
+    freezeHubSessionId: false,
+  })
+  await rejectsWithCode(approveWith(h, reviewed.id, actionId), 'approval-binding-mismatch', 'hub-owner-changed')
+  const state = await h.store.read()
+  assert.deepEqual(state.approvals, {})
+  assert.equal(state.tasks[reviewed.id].status, 'reviewed')
 })

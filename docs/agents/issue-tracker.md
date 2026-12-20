@@ -109,6 +109,9 @@ Worktable框架规格已按grill-with-docs首轮确认区分首阶段与后续�
 ## 中枢（central-agent）规格与票据（2026-11-17）
 
 - **规格、票 09–26 与 contracts 位于外部工作区** `F:\dsh-space\.scratch\central-agent-v01`：包含 `spec.md`、`issues/09-…` 到 `26-…` 的逐票文件与 `contracts/`。该目录是规划工作区，不在本仓库内。
+- **对话优先调整（票 27，进行中、未验收）**：[调整方案](<F:/dsh-space/.scratch/central-agent-v01/conversation-first-adjustment.md>) 与 [27-conversation-first-host-contract.md](<F:/dsh-space/.scratch/central-agent-v01/issues/27-conversation-first-host-contract.md>)。修复真实宿主注册契约，补专用中枢对话操作与可信用户确认；不以旧单测或面板可见替代真实闭环证据。
+- **真实对话验收（待执行）**：[入口证据与最小验收清单](<F:/dsh-space/.scratch/central-agent-v01/real-conversation-verification.md>)；现有浏览器连接超时，通用 headless 会话和带桩测试不替代真实中枢 preset 验收。
+- **开始实施的对话授权设计（未实施）**：[独立开始确认与原子重验](<F:/dsh-space/.scratch/central-agent-v01/start-implementation-confirmation.md>)；批准仅登记，单工作区 clean 基线为首期范围，接纳后失败必须如实保留副作用，不把方案稿当成可用功能。
 - **本仓库只保留实现与验收报告**：`plugins/central-agent/` 是实现；`plugins/central-agent/docs/acceptance-v0.1.md` 是 v0.1 隔离项目整体验收报告（逐条对照票 25 验收条件与 spec T01–T29）。
 - **为什么放在仓库外**：`.scratch/` 是本地忽略目录（见仓库 `.gitignore`），规划与实现分离，避免把工单、决策记录随插件仓库分发；同时规划工作区与用户的 Obsidian 知识库分离，不把知识库内容混入票据/实现仓库。票据位置**不是**“不存在”或“已完成”的证据：实现状态以仓库代码与验收报告为准，票据完成需逐条对照其验收证据，不能从提交或票据文件存在推断完成。
 - **变更流程**：实现与修复在本仓库分支上进行并跑 `node --test`；票据状态、决策与 Resolution 仍写外部工作区，不把 `.scratch` 内容复制进仓库。README 顶部与 `plugins/central-agent/README.md` 均注明该索引位置。

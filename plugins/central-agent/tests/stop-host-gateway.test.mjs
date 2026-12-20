@@ -165,6 +165,48 @@ test('waitForSessionIdle 映射宿主 wait 结果，超时不是停止证据', a
   assert.equal(idle.reason, 'idle')
 })
 
+test('inspectSession / waitForSessionIdle 按宿主契约传 AbortSignal（缺失即抛错的真实宿主）', async (t) => {
+  // 真实 StateController 的 state/wait 都要求 caller cancellation：
+  // state → readState 里 signal.throwIfAborted()；wait → deadline(signal, timeoutMs)。
+  const host = createFakeHost()
+  const rawController = host.get('sessionController')
+  const stateSignals = []
+  const waitSignals = []
+  host.setService('sessionController', {
+    ...rawController,
+    state(request, signal) {
+      assert.ok(signal instanceof AbortSignal, 'state(request, signal) 必须收到 AbortSignal')
+      signal.throwIfAborted()
+      stateSignals.push(signal)
+      return rawController.state(request)
+    },
+    wait(request, signal) {
+      assert.ok(signal instanceof AbortSignal, 'wait(request, signal) 必须收到 AbortSignal')
+      signal.throwIfAborted()
+      waitSignals.push(signal)
+      return rawController.wait(request)
+    },
+  })
+  const gateway = createHostGateway(host)
+  t.after(() => gateway.dispose())
+  const created = await createSession(host, gateway)
+
+  const live = await gateway.inspectSession({ sessionId: created.sessionId })
+  assert.equal(live.supported, true)
+  assert.equal(live.error, undefined, '缺 signal 的真实宿主会抛 TypeError；不能把可读状态降级成错误')
+  assert.equal(live.running, false)
+  assert.equal(stateSignals.length, 1)
+
+  const waited = await gateway.waitForSessionIdle({ sessionId: created.sessionId, timeoutMs: 1 })
+  assert.equal(waited.supported, true)
+  assert.equal(waited.code, undefined, 'wait 缺 signal 同样失败，不能伪装成超时结论')
+  assert.equal(waitSignals.length, 1)
+
+  gateway.dispose()
+  assert.equal(stateSignals[0].aborted, true, '卸载应取消在途读取')
+  assert.equal(waitSignals[0].aborted, true, '卸载应取消在途等待')
+})
+
 test('真实 Host 网关 + 中枢服务：取消后按宿主状态确认停止，并处置残留队列与后台任务', async (t) => {
   const host = createFakeHost()
   const gateway = createHostGateway(host)

@@ -24,7 +24,11 @@ test('插件包声明 Web 客户端入口与可选构建脚本，Host 侧仍是�
   assert.equal(pkg.scripts?.build, 'node build.mjs')
   assert.equal(pkg.scripts?.test, 'node --test "tests/*.test.mjs"')
   assert.equal(pkg.type, 'module')
-  assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml')
+  // task-4：bundle 现在同时应用宿主行与中枢 preset 两层 patch；字符串/数组形态都合法。
+  const patches = Array.isArray(pkg.dsh?.bundle?.patch)
+    ? pkg.dsh.bundle.patch
+    : [pkg.dsh?.bundle?.patch]
+  assert.deepEqual(patches, ['./cordis.patch.yml', './presets/central-hub.patch.yml'])
   assert.ok(existsSync(join(pluginDir, 'build.mjs')), '缺少客户端构建脚本 build.mjs')
   assert.ok(existsSync(join(pluginDir, 'src', 'index.js')), 'Host 入口必须存在')
   assert.ok(existsSync(join(pluginDir, 'src', 'client.js')), '缺少客户端源码入口 src/client.js')
@@ -38,6 +42,8 @@ test('客户端入口是薄注册层：只做 slots 注册并调用纯视图模�
   assert.match(source, /from '\.\/client-view\.js'/)
   assert.match(source, /from '\.\/client-data\.js'/)
   assert.match(source, /slots\.register/)
+  // UX 纠偏（task-15）：面板只做只读辅助，不再引入新建任务/跟进/回答的写入口。
+  assert.doesNotMatch(source, /buildSubmitRequest|buildFollowupRequest|buildAnswerRequest/)
   assert.doesNotMatch(source, /node:/, '客户端入口不得导入 Node 内置模块')
   assert.doesNotMatch(source, /from 'node:/)
 })

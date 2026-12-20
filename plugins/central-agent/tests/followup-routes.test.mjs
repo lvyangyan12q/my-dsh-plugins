@@ -145,3 +145,39 @@ test('非 JSON 内容类型被补充路由拒绝（415）', async (t) => {
   assert.equal(response.status, 415)
   assert.equal((await response.json()).code, 'unsupported-media-type')
 })
+
+test('HTTP 路由不传 expectedHubBinding：legacy 路径不启用 service guard，行为不变', async (t) => {
+  const h = createHarness(t)
+  const seen = []
+  const spy = new Proxy(h.service, {
+    get(target, prop) {
+      if (prop === 'addFollowup') {
+        return async (...args) => {
+          seen.push({ method: prop, argc: args.length, options: args[2] })
+          return Reflect.get(target, prop, target).call(target, ...args)
+        }
+      }
+      const value = Reflect.get(target, prop, target)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+  const registry = createFakeFetchRegistry()
+  const dispose = registerRoutes(registry, spy)
+  t.after(() => dispose())
+
+  const submitted = await registry.invoke('POST', '/api/central-agent/tasks', {
+    workspace: h.workspace,
+    description: '分析入口文件',
+  })
+  const task = (await submitted.json()).task
+  const response = await registry.invoke('POST', '/api/central-agent/follow-up', {
+    taskId: task.id,
+    messageId: 'legacy-route-followup',
+    content: '补充：HTTP 无 hub guard。',
+  })
+  assert.equal(response.status, 200)
+  assert.equal((await response.json()).outcome, 'admitted')
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].argc, 2, 'HTTP 路由只传 taskId/input，不传第三参')
+  assert.equal(seen[0].options, undefined, 'undefined = legacy，不启用 guard')
+})

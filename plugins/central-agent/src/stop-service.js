@@ -30,6 +30,7 @@ import {
   isStopFenced,
   stopRecord,
 } from './stop-epoch.js'
+import { assertExpectedHubBinding, normalizeExpectedHubBinding } from './hub-binding.js'
 
 const ACTIVE_ATTEMPT_STATUSES = new Set(['dispatching', 'running', 'processing'])
 const INSPECTED_ATTEMPT_STATUSES = new Set([
@@ -95,9 +96,15 @@ export class StopCoordinator {
    * 对已 `stopped` 的任务幂等返回，不推进代次。
    * @param {string} taskId
    * @param {{ reason?: string, by?: string, waitTimeoutMs?: number }} [input]
+   * @param {{ expectedHubBinding?: object | null }} [options] 中枢门面传入的绑定 guard
+   *   （命令接纳线性化点）。`options` 本身为 `null`/`undefined` 或未给 `expectedHubBinding`
+   *   均为 legacy/HTTP 路径（不启用 guard）；只有**显式** `expectedHubBinding: null`
+   *   或畸形值才 fail closed。
    */
-  async requestStop(taskId, input = {}) {
+  async requestStop(taskId, input = {}, options = {}) {
     const id = requireTaskId(taskId)
+    // 显式 null/畸形 expected 必须在任何 store/gateway 副作用之前 fail closed。
+    const expectedHubBinding = normalizeExpectedHubBinding(options?.expectedHubBinding)
     const reason = truncate(input.reason, MAX_REASON)
     const by = truncate(input.by, 120)
     const waitTimeoutMs =
@@ -117,6 +124,9 @@ export class StopCoordinator {
     const requestedAt = this.clock.now()
     let prepared = null
     await this.store.mutate((current) => {
+      // 绑定 guard 位于首写事务第一行：通过即命令接纳的线性化点；不一致时整个 mutate
+      // reject，不推进 stopEpoch、不写栅栏，也不会有任何 gateway 取消副作用。
+      assertExpectedHubBinding(current, id, expectedHubBinding)
       const target = current.tasks[id]
       if (!target) return
       if (target.status === 'completed') return
@@ -194,9 +204,15 @@ export class StopCoordinator {
    * 对 `stop_failed` 允许重试核实（宿主恢复后仍可确认停止）。`stopped` 幂等返回。
    * @param {string} taskId
    * @param {{ waitTimeoutMs?: number }} [input]
+   * @param {{ expectedHubBinding?: object | null }} [options] 中枢门面传入的绑定 guard；
+   *   `options` 本身为 `null`/`undefined` 或未给 `expectedHubBinding` 均为 legacy/HTTP
+   *   路径——此时**不做额外写**（不加 no-op mutate）；只有**显式**
+   *   `expectedHubBinding: null` 或畸形值才 fail closed。
    */
-  async verifyStop(taskId, input = {}) {
+  async verifyStop(taskId, input = {}, options = {}) {
     const id = requireTaskId(taskId)
+    // 显式 null/畸形 expected 必须在任何读写之前 fail closed。
+    const expectedHubBinding = normalizeExpectedHubBinding(options?.expectedHubBinding)
     const waitTimeoutMs =
       Number.isInteger(input.waitTimeoutMs) && input.waitTimeoutMs > 0 ? input.waitTimeoutMs : 0
     const state = await this.store.read()
@@ -227,6 +243,13 @@ export class StopCoordinator {
         sessionId: nonEmptyString(attempt.sessionId) ? attempt.sessionId : null,
         kind: attempt.kind ?? null,
         previousStatus: attempt.previousStatus ?? null,
+      })
+    }
+    // 仅中枢门面传入 guard 时做一次“guarded no-op mutate”：把绑定比较线性化到
+    // `#verifyAndFinalize` 的任何宿主调用之前；HTTP/legacy（undefined）不额外落盘。
+    if (expectedHubBinding !== undefined) {
+      await this.store.mutate((current) => {
+        assertExpectedHubBinding(current, id, expectedHubBinding)
       })
     }
     return this.#verifyAndFinalize(id, epoch, attempts, { waitTimeoutMs })

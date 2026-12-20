@@ -6,9 +6,15 @@
  * - `sessionController.create({ workspaceId, sessionId? })`：返回实际会话 ID；
  *   宿主返回值与请求值不同时以返回值为准（不重试、不静默替换）。
  * - `sessionController.rename/prompt`：prompt 用宿主返回的 sessionId 投递。
+ * - `sessionController.state(request, signal)` / `wait(request, signal)`：信号是必填的
+ *   caller cancellation（`packages/api/session-controller/src/state/controller.ts` 直接
+ *   `signal.throwIfAborted()`）；本适配器统一传网关生命周期信号。
+ * - `subagents.listDescendants(rootSessionId, signal?)`：可选取消信号，同样传生命周期信号。
  * - `sessionPersistence.stat/flush/open(id,'read')`：预检、落盘、权威重读。
  * - `sessions` / `sandboxPolicy`：写入 `sandbox/mode` 并核对 read-only 生效；
  *   无法核对时返回 `readOnlyEnforced:false`，由服务层 fail closed。
+ * - `session/event`：`'user/message'` 的事件体就是 `UserMessage` 本身（`{ role, content,
+ *   source }`），`source.rpcId` 是投递关联键；不存在 `event.data.message` 包装层。
  *
  * 安全说明：真实 sandbox 强制边界依赖宿主实现；本适配器只承诺“无法确认即未确认”，
  * 不把提示词当作权限边界。停止端口（票 13）：取消只返回“已请求”，会话状态、待处理
@@ -23,6 +29,42 @@ export const REQUIRED_HOST_SERVICES = ['sessionController', 'workspaceRegistry',
 export const OPTIONAL_HOST_SERVICES = ['sessions', 'sandboxPolicy', 'agentPresets', 'profileContext', 'jobs', 'subagents']
 
 const pendingKey = (sessionId, requestId) => `${sessionId}\u0000${requestId}`
+
+/**
+ * 已知、可核对的宿主上下文快照 source kinds（task-61）。
+ *
+ * 可信边界（核对 DSH 源码与 central-hub 预设）：
+ * - 用户 prompt 只能经 `sessionController.prompt` 构造 source：`{ kind: 'user'|'retry', rpcId }`
+ *   （packages/api/session-controller/src/index.ts:469-493）；客户端不能自报 source。
+ * - `time-context` 由预设内 `@deepseek-ai/dsh-time-context` 的 pre-step 产生：
+ *   `{ kind: 'time-context', form: 'snapshot', sections: [{ name, text }] }`
+ *   （packages/context/time-context/src/index.ts:232-240）。
+ * - `runtime-context` 由 core agent-loop 产生：
+ *   `{ kind: 'runtime-context', form: 'snapshot', sections: [{ name, text }] }`
+ *   （packages/core/agent-loop/src/runtime-context.ts:164-180）。
+ * - 两者都无 rpcId；形状由 `ContextFormed`（packages/llm/llm/src/message.ts:69-100）约束。
+ *
+ * 因此只有“无 rpcId + 上述 kind + form==='snapshot' + sections 形状合法”的 user/message
+ * 才可从歧义计数排除；其它 synthetic、未知来源、带 rpcId 或形状不符仍计歧义。
+ */
+const KNOWN_HOST_CONTEXT_SNAPSHOT_KINDS = Object.freeze(['time-context', 'runtime-context'])
+
+/** 是否为已知、形状可核对的宿主上下文快照（不是用户请求，也不是回答/报告）。 */
+function isKnownHostContextSnapshot(event) {
+  if (event?.type !== 'user/message') return false
+  const source = event.data?.source
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return false
+  if (!KNOWN_HOST_CONTEXT_SNAPSHOT_KINDS.includes(source.kind)) return false
+  if (source.form !== 'snapshot') return false
+  if (Object.prototype.hasOwnProperty.call(source, 'rpcId')) return false
+  if (!Array.isArray(source.sections)) return false
+  return source.sections.every(
+    (section) => section !== null
+      && typeof section === 'object'
+      && typeof section.name === 'string'
+      && typeof section.text === 'string',
+  )
+}
 
 /**
  * 当前上下文还缺哪些必需 Host 服务（没有 get 的假 ctx 视为全缺）。
@@ -41,22 +83,125 @@ function isPathInside(candidate, root) {
   return child === parent || child.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`)
 }
 
+/** 从单条 assistant/message 事件提取文本（不做任何跨事件回退）。 */
+function assistantTextOf(event) {
+  const content = event?.data?.message?.content ?? event?.data?.content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n')
+    .trim()
+}
+
 /** 从会话事件里取最后一条 assistant 文本（报告解析的唯一输入）。 */
 export function lastAssistantText(events) {
   if (!Array.isArray(events)) return ''
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index]
+    // 类型保护：只接受 assistant/message；user/tool 等其它事件即便带 message/content 也不得参与。
     if (event?.type !== 'assistant/message') continue
-    const content = event.data?.message?.content ?? event.data?.content
-    if (!Array.isArray(content)) continue
-    const text = content
-      .filter((block) => block?.type === 'text' && typeof block.text === 'string')
-      .map((block) => block.text)
-      .join('\n')
-      .trim()
+    const text = assistantTextOf(event)
     if (text !== '') return text
   }
   return ''
+}
+
+/**
+ * 构造 live 回答回合的 turn-scoped 文本证据（task-60）。
+ *
+ * **事件完整性前提**：调用方必须先在 `sessionPersistence.flush()` 之后通过持久化
+ * `open(id,'read')` 取得该会话的**连续 seq 完整日志**（DSH SessionPersistence read 契约）；
+ * 本函数只使用 `turn/start` 到 `turn/end` 的区间，不读取、不信任任何全局 assistant 文本。
+ *
+ * 只有下列条件全部满足才返回 `{ requestId, turn, finalText }`，否则返回 `null`
+ * （存在任何缺口宁可不给证据，绝不回退到全局 payload.finalText）：
+ * - 事件非空且 seq 连续；
+ * - 恰好一条 `user/message` 的 `source.rpcId === requestId` 且 `source.kind ∈ {user,retry}`；
+ * - 该消息之前最近一条 `turn/start` 的 turn 等于 expectedTurn，且两者之间无 `turn/end`；
+ * - 该回合区间内**恰好一条**实际用户请求 `user/message`；仅无 rpcId 且形状符合
+ *   已知宿主契约的上下文快照（time-context/runtime-context）可从歧义计数排除，
+ *   其它 synthetic、未知来源、带 rpcId 或形状不符仍计歧义；
+ * - 该消息之后第一条 `turn/end` 的 turn 等于 expectedTurn，且 reason.kind === 'completed'；
+ * - 区间内没有其它 `turn/start`，所有 `assistant/message` 的 turn 都等于 expectedTurn；
+ * - 取用户消息之后该回合**最后一条** assistant/message，其文本非空；不回退到更早步骤/回合。
+ *
+ * @param {unknown} events 持久化日志事件数组（seq 连续）
+ * @param {{ requestId?: string, turn?: number, reason?: { kind?: string } }} [options]
+ * @returns {{ requestId: string, turn: number, finalText: string } | null}
+ */
+export function buildFollowupTurnEvidence(events, { requestId, turn, reason } = {}) {
+  if (!Array.isArray(events) || events.length === 0) return null
+  if (!nonEmptyString(requestId)) return null
+  if (!Number.isSafeInteger(turn)) return null
+  if (reason?.kind !== 'completed') return null
+  // 完整性前提：连续 seq；任何缺口都视为日志不可归属。
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index]
+    if (!event || typeof event !== 'object' || !Number.isSafeInteger(event.seq)) return null
+    if (index > 0 && event.seq !== events[index - 1].seq + 1) return null
+  }
+
+  // 唯一 rpcId → 唯一 user/message；重复（含跨回合）一律歧义。
+  const matches = []
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index]
+    if (event.type !== 'user/message') continue
+    const source = event.data?.source
+    if ((source?.kind === 'user' || source?.kind === 'retry') && source?.rpcId === requestId) matches.push(index)
+  }
+  if (matches.length !== 1) return null
+  const userIndex = matches[0]
+
+  // 最近前驱 turn/start，且消息必须在该 turn 内（中间不能先结束）。
+  let startIndex = -1
+  for (let index = userIndex - 1; index >= 0; index -= 1) {
+    if (events[index]?.type === 'turn/start') {
+      startIndex = index
+      break
+    }
+  }
+  if (startIndex < 0) return null
+  if (events[startIndex].data?.turn !== turn) return null
+  for (let index = startIndex + 1; index < userIndex; index += 1) {
+    if (events[index]?.type === 'turn/end') return null
+  }
+
+  // 用户消息之后第一条 turn/end；之前不得再开新 turn。
+  let endIndex = -1
+  for (let index = userIndex + 1; index < events.length; index += 1) {
+    if (events[index]?.type === 'turn/start') return null
+    if (events[index]?.type === 'turn/end') {
+      endIndex = index
+      break
+    }
+  }
+  if (endIndex < 0) return null
+  if (events[endIndex].data?.turn !== turn) return null
+  if (events[endIndex].data?.reason?.kind !== 'completed') return null
+
+  // 本回合内恰好一条实际用户请求；已知宿主上下文快照（无 rpcId + 合法形状）不计歧义。
+  let actualUserMessageCount = 0
+  for (let index = startIndex + 1; index < endIndex; index += 1) {
+    const event = events[index]
+    if (event?.type !== 'user/message') continue
+    if (isKnownHostContextSnapshot(event)) continue
+    actualUserMessageCount += 1
+  }
+  if (actualUserMessageCount !== 1) return null
+
+  // 该回合用户消息之后最后一条 assistant/message；任何 turn 不符都视为乱序/缺损。
+  let assistantIndex = -1
+  for (let index = userIndex + 1; index < endIndex; index += 1) {
+    const event = events[index]
+    if (event?.type !== 'assistant/message') continue
+    if (event.data?.turn !== turn) return null
+    assistantIndex = index
+  }
+  if (assistantIndex < 0) return null
+  const finalText = assistantTextOf(events[assistantIndex])
+  if (finalText === '') return null
+  return { requestId, turn, finalText }
 }
 
 export class HostSessionGateway {
@@ -96,6 +241,12 @@ export class HostSessionGateway {
     this.inflight = new Set()
     this.disposers = []
     this.disposed = false
+    /**
+     * 网关生命周期信号。宿主读端口（`state`/`wait`/`listDescendants`）的签名都要求
+     * caller cancellation：传 `undefined` 会在真实宿主里抛错（`StateController.readState`
+     * 直接 `signal.throwIfAborted()`），网关卸载后更需要取消在途读取。
+     */
+    this.lifetime = new AbortController()
     this.#subscribe()
   }
 
@@ -289,6 +440,7 @@ export class HostSessionGateway {
   /**
    * 读取宿主被动状态：是否仍在运行、队列里还有哪些待处理输入、是否有待处理的宿主请求。
    * 冷会话返回 `available:false`（没有活动 Agent，也就没有正在运行的回合）。
+   * 宿主签名是 `state(request, signal)`：信号用于取消读取，缺失会抛错（不是可选参数）。
    * @param {{ sessionId: string }} request
    */
   async inspectSession({ sessionId } = {}) {
@@ -298,7 +450,7 @@ export class HostSessionGateway {
     }
     if (typeof this.sessionController.state !== 'function') return { supported: false }
     try {
-      const state = await this.sessionController.state({ sessionId })
+      const state = await this.sessionController.state({ sessionId }, this.lifetime.signal)
       // 没有活动 Agent 的冷会话：没有正在运行的回合，也没有可读的运行态队列。
       if (state?.active === false) {
         return {
@@ -370,6 +522,8 @@ export class HostSessionGateway {
 
   /**
    * 等待会话空闲，用于“取消后短时间内收敛”的可选核实加速；超时不是停止证据。
+   * 宿主签名是 `wait(request, signal)`；宿主自身处理 `timeoutMs`，信号只负责取消这次等待
+   * （网关卸载时），不会取消会话执行。
    * @param {{ sessionId: string, timeoutMs?: number }} request
    */
   async waitForSessionIdle({ sessionId, timeoutMs = 0 } = {}) {
@@ -381,6 +535,7 @@ export class HostSessionGateway {
     try {
       const value = await this.sessionController.wait(
         timeoutMs > 0 ? { sessionId, timeoutMs } : { sessionId },
+        this.lifetime.signal,
       )
       return { supported: true, reason: value?.reason ?? 'timeout', state: value?.state ?? null }
     } catch (error) {
@@ -425,7 +580,7 @@ export class HostSessionGateway {
     }
     if (result.supported.subagents) {
       try {
-        const rows = await subagentsPort.listDescendants(sessionId)
+        const rows = await subagentsPort.listDescendants(sessionId, this.lifetime.signal)
         result.subagents = (Array.isArray(rows) ? rows : [])
           .filter((row) => row?.kind === 'child' && row.activity === 'running')
           .map((row) => ({
@@ -476,7 +631,7 @@ export class HostSessionGateway {
     }
     if (subagentsPort && typeof subagentsPort.interrupt === 'function' && typeof subagentsPort.listDescendants === 'function') {
       try {
-        const rows = (await subagentsPort.listDescendants(sessionId)).filter(
+        const rows = (await subagentsPort.listDescendants(sessionId, this.lifetime.signal)).filter(
           (row) => row?.kind === 'child' && row.activity === 'running',
         )
         for (const row of rows) {
@@ -504,6 +659,8 @@ export class HostSessionGateway {
         // 卸载清理失败不影响插件退出
       }
     }
+    // 取消仍在途的宿主读取（state/wait/listDescendants），避免卸载后继续占用宿主观测。
+    this.lifetime.abort()
     this.pending.clear()
     this.currentTurn.clear()
   }
@@ -572,11 +729,13 @@ export class HostSessionGateway {
     }
     if (event.type === 'user/message') {
       // 用户消息进入会话即“模型可见”证据：交给服务层判断它是否命中某条补充消息。
+      // 真实契约里 `'user/message'` 的事件体就是 `UserMessage` 本身（含 `source.rpcId`），
+      // 不是 `{ message, source }` 包装；原实现取 `event.data.message` 会把消息体丢成 null。
       const rpcId = event.data?.source?.rpcId
       if (nonEmptyString(rpcId)) {
         this.#notifySessionEvent(sessionId, {
           type: 'user/message',
-          data: { message: event.data?.message ?? null, source: { rpcId }, turn: this.currentTurn.get(sessionId) ?? null },
+          data: { message: event.data ?? null, source: { rpcId }, turn: this.currentTurn.get(sessionId) ?? null },
         })
         const pending = this.pending.get(pendingKey(sessionId, rpcId))
         if (pending) {
@@ -623,10 +782,33 @@ export class HostSessionGateway {
   async #finish(sessionId, pending, liveTurnEnd) {
     try {
       // 事件只是触发：先落盘，再按持久化日志取权威结论。
+      // 事件完整性前提：flush 后读取的是该会话连续 seq 的完整日志；buildFollowupTurnEvidence
+      // 只在该前提下按 turn 归属，任何缺口都返回 null（不给证据），不回退全局文本。
       await this.sessionPersistence.flush()
       const events = await this.#readEvents(sessionId)
       const finalText = lastAssistantText(events)
-      await this.#emit(sessionId, pending.requestId, liveTurnEnd?.reason ?? { kind: 'unknown' }, finalText)
+      const liveTurn = Number.isSafeInteger(liveTurnEnd?.turn) ? liveTurnEnd.turn : null
+      // 确认 live end.turn 与 pending.turn 一致；不一致/缺失一律不给证据。
+      // 证据构造失败只影响该附加字段，不得改变既有 finalText/reason 路径。
+      let followupTurnEvidence = null
+      if (liveTurn !== null && liveTurn === pending.turn) {
+        try {
+          followupTurnEvidence = buildFollowupTurnEvidence(events, {
+            requestId: pending.requestId,
+            turn: liveTurn,
+            reason: liveTurnEnd?.reason ?? { kind: 'unknown' },
+          })
+        } catch {
+          followupTurnEvidence = null
+        }
+      }
+      await this.#emit(
+        sessionId,
+        pending.requestId,
+        liveTurnEnd?.reason ?? { kind: 'unknown' },
+        finalText,
+        followupTurnEvidence === null ? {} : { followupTurnEvidence },
+      )
     } catch (error) {
       await this.#emit(sessionId, pending.requestId, { kind: 'interrupted' }, '', {
         error: String(error?.message ?? error),

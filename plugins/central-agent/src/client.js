@@ -1,15 +1,16 @@
 /**
- * 中枢客户端面板入口（票 26）——DSH Web 的薄 React 层。
+ * 客户端面板入口（票 26；2026-11-17 起降级为**辅助面板**，对话为主入口）。
  *
- * 只做三件事：
- * 1. 在 DSH 客户端槽位注册「中枢」主面板与侧栏入口；
- * 2. 用 `src/client-data.js` 的传输层调用 Host 已有 `/api/central-agent/*` 路由；
- * 3. 把所有「服务端数据 → 界面状态」的判断交给纯视图模型 `src/client-view.js`。
+ * 定位：
+ * 1. 在 DSH 客户端槽位注册「任务面板（辅助）」与侧栏入口；
+ * 2. 用 `src/client-data.js` 的传输层做任务/证据的**辅助查看**（GET 查询）；
+ * 3. 仅保留服务端已实现的停止/停止核实动作；不提供新建任务、批准、实施入口。
+ * 新建任务与方案批准在「中枢」预设的对话中完成；开始实施与验收也经对话独立确认卡；集成尚未接通。
  *
- * 本文件不包含业务规则：四态消息、待决策计数、审批动作白名单、证据按需展开都在视图模型里，
+ * 本文件不包含业务规则：消息状态、待决策计数、证据按需展开都在纯视图模型里，
  * 由 `node --test` 直接覆盖。面板不写 Vault、不读取执行日志正文、不显示模拟数据。
  *
- * 构建：`node build.mjs`（esbuild）产出 `lib/client.js`；本票未安装、未构建产物入库。
+ * 构建：`node build.mjs`（esbuild）产出 `lib/client.js`。
  */
 import {
   createElement,
@@ -25,72 +26,81 @@ import {
   applyEvidenceError,
   applyEvidenceResult,
   attachEvidenceTask,
-  buildAnswerRequest,
-  buildFollowupRequest,
   buildSidebar,
-  buildSubmitRequest,
   collapseEvidence,
   createEvidenceDrawer,
   describeApiError,
   evidenceSectionView,
   expandEvidence,
-  followupOutcomeView,
   mainAreaView,
-  submitOutcomeView,
-  workspaceOptions,
 } from './client-view.js'
 
 export const inject = ['slots', 'layout']
 
 export const panelId = 'central-agent.hub'
-export const panelLabel = '中枢'
+export const panelLabel = '任务面板（辅助）'
 
 const h = createElement
 
 const TASKS_PATH = '/api/central-agent/tasks'
 const TASK_PATH = '/api/central-agent/task'
-const FOLLOWUP_PATH = '/api/central-agent/follow-up'
 
 const styles = {
   root: {
     display: 'flex',
     flexDirection: 'column',
-    gap: '10px',
+    gap: '14px',
     height: '100%',
     minHeight: 0,
-    padding: '12px',
-    fontSize: '13px',
+    padding: '20px 24px',
+    fontSize: 'var(--dsh-content-font-size, 14px)',
     lineHeight: 1.45,
-    color: 'var(--dsh-text-primary, #1f2328)',
-    background: 'var(--dsh-bg-primary, #ffffff)',
+    color: 'var(--dsw-alias-label-primary)',
+    background: 'var(--dsw-alias-bg-base)',
+    fontFamily: 'inherit',
+    boxSizing: 'border-box',
   },
-  banner: { border: '1px solid #d0d7de', borderRadius: '8px', padding: '8px 10px', background: '#f6f8fa' },
-  bannerError: { borderColor: '#cf222e', background: '#ffebe9' },
+  banner: { border: '1px solid var(--dsw-alias-border-l2)', borderRadius: '12px', padding: '8px 10px', background: 'var(--dsw-alias-bg-layer-1)' },
+  bannerError: { borderColor: 'var(--dsw-alias-state-error-primary)', background: 'var(--dsw-alias-bg-layer-2)' },
   header: { display: 'flex', alignItems: 'center', gap: '8px' },
-  title: { fontSize: '15px', fontWeight: 600, margin: 0 },
+  title: { fontSize: '18px', fontWeight: 600, margin: 0 },
   grow: { flex: 1, minWidth: 0 },
-  columns: { display: 'flex', gap: '10px', flex: 1, minHeight: 0 },
-  main: { display: 'flex', flexDirection: 'column', gap: '8px', flex: 1, minWidth: 0, overflow: 'auto' },
-  sidebar: { width: '300px', minWidth: '240px', overflow: 'auto', borderLeft: '1px solid #d8dee4', paddingLeft: '10px' },
-  evidence: { width: '340px', minWidth: '260px', overflow: 'auto', borderLeft: '1px solid #d8dee4', paddingLeft: '10px' },
-  card: { border: '1px solid #d8dee4', borderRadius: '8px', padding: '8px 10px', background: 'var(--dsh-bg-secondary, #fbfcfd)' },
+  columns: { display: 'flex', gap: '14px', flex: 1, minHeight: 0 },
+  main: { display: 'flex', flexDirection: 'column', gap: '12px', flex: 1, minWidth: 0, maxWidth: '880px', overflow: 'auto' },
+  sidebar: { width: '288px', minWidth: '232px', overflow: 'auto', background: 'var(--dsw-alias-bg-layer-1)', borderRadius: '12px', padding: '12px' },
+  evidence: { width: '340px', minWidth: '260px', overflow: 'auto', background: 'var(--dsw-alias-bg-layer-1)', borderRadius: '12px', padding: '12px' },
+  card: { border: '1px solid var(--dsw-alias-border-l1)', borderRadius: '12px', padding: '12px 14px', background: 'var(--dsw-alias-card-fill)', boxShadow: 'var(--dsw-elevation-soft)' },
   row: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' },
-  muted: { color: '#57606a', fontSize: '12px' },
-  input: { border: '1px solid #d0d7de', borderRadius: '6px', padding: '4px 6px', fontSize: '13px', minWidth: 0 },
-  textarea: { border: '1px solid #d0d7de', borderRadius: '6px', padding: '4px 6px', fontSize: '13px', width: '100%', boxSizing: 'border-box', minHeight: '48px' },
-  button: { border: '1px solid #d0d7de', borderRadius: '6px', padding: '3px 10px', background: '#f6f8fa', cursor: 'pointer', fontSize: '12px' },
-  buttonPrimary: { borderColor: '#0969da', background: '#0969da', color: '#ffffff' },
+  muted: { color: 'var(--dsw-alias-label-secondary)', fontSize: '12.5px' },
+  input: { border: '1px solid var(--dsw-alias-border-l2)', borderRadius: '8px', padding: '7px 9px', fontSize: 'var(--dsh-content-font-size, 14px)', minWidth: 0 },
+  textarea: { border: '1px solid var(--dsw-alias-border-l2)', borderRadius: '8px', padding: '8px 9px', fontSize: 'var(--dsh-content-font-size, 14px)', width: '100%', boxSizing: 'border-box', minHeight: '48px' },
+  button: { border: '1px solid var(--dsw-alias-border-l2)', borderRadius: '8px', padding: '6px 12px', background: 'var(--dsw-alias-bg-layer-1)', cursor: 'pointer', fontSize: '12.5px' },
+  buttonPrimary: { borderColor: 'var(--dsw-alias-state-business-primary)', background: 'var(--dsw-alias-state-business-primary)', color: 'var(--dsw-alias-label-on-color)', fontWeight: 600 },
   buttonDisabled: { cursor: 'not-allowed', opacity: 0.55 },
-  badge: { display: 'inline-block', minWidth: '18px', padding: '0 5px', borderRadius: '9px', background: '#0969da', color: '#fff', fontSize: '11px', textAlign: 'center' },
-  badgeAttention: { background: '#cf222e' },
-  taskRow: { display: 'block', width: '100%', textAlign: 'left', border: '1px solid transparent', borderRadius: '6px', padding: '5px 6px', background: 'transparent', cursor: 'pointer', fontSize: '12px' },
-  taskRowActive: { borderColor: '#0969da', background: '#ddf4ff' },
+  badge: { display: 'inline-block', minWidth: '18px', padding: '0 5px', borderRadius: '9px', background: 'var(--dsw-alias-state-business-primary)', color: 'var(--dsw-alias-label-on-color)', fontSize: '11px', textAlign: 'center' },
+  badgeAttention: { background: 'var(--dsw-alias-state-error-primary)' },
+  taskRow: { display: 'block', width: '100%', textAlign: 'left', border: '1px solid transparent', borderRadius: '8px', padding: '7px 8px', background: 'transparent', cursor: 'pointer', fontSize: '12.5px' },
+  taskRowActive: { borderColor: 'var(--dsw-alias-button-primary-fill)', background: 'var(--dsw-alias-interactive-bg-active)' },
   list: { margin: 0, paddingLeft: '18px' },
-  sectionTitle: { fontSize: '12px', fontWeight: 600, margin: '4px 0' },
-  pre: { margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '12px' },
+  sectionTitle: { fontSize: '13px', fontWeight: 600, margin: '2px 0 6px' },
+  pre: { margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '12.5px' },
 }
 
 const errorStyle = { ...styles.banner, ...styles.bannerError }
+
+/** Panel-scoped polish: hover/focus/scrollbar use host theme tokens, so light and dark both hold. */
+const PANEL_CSS = `
+section[aria-label="任务面板（辅助）"] { box-sizing: border-box; }
+section[aria-label="任务面板（辅助）"] button { color: var(--dsw-alias-label-primary); transition: background 120ms ease, border-color 120ms ease; }
+section[aria-label="任务面板（辅助）"] button:not(:disabled):hover { background: var(--dsw-alias-interactive-bg-hover); border-color: var(--dsw-alias-border-l3); }
+section[aria-label="任务面板（辅助）"] button:not(:disabled):active { background: var(--dsw-alias-interactive-bg-active); }
+section[aria-label="任务面板（辅助）"] button:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--dsw-alias-state-business-primary); }
+section[aria-label="任务面板（辅助）"] input { background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); border-color: var(--dsw-alias-border-l2); }
+section[aria-label="任务面板（辅助）"] input:focus { outline: none; border-color: var(--dsw-alias-border-selected); }
+section[aria-label="任务面板（辅助）"] ::-webkit-scrollbar { width: 8px; height: 8px; }
+section[aria-label="任务面板（辅助）"] ::-webkit-scrollbar-thumb { background: var(--dsw-alias-scrollbar-hover-l1); border-radius: 8px; }
+section[aria-label="任务面板（辅助）"] ::-webkit-scrollbar-track { background: transparent; }
+`
 
 function Btn({ disabled, primary, onClick, children, title }) {
   const style = {
@@ -117,7 +127,7 @@ function GapList({ gaps }) {
   if (!Array.isArray(gaps) || gaps.length === 0) return null
   return h(
     'ul',
-    { style: { ...styles.list, color: '#9a6700', fontSize: '12px' } },
+    { style: { ...styles.list, color: 'var(--dsw-alias-label-secondary)', fontSize: '12.5px' } },
     gaps.map((gap, index) => h('li', { key: `${gap.code ?? 'gap'}-${index}` }, `${gap.code ?? '缺口'}：${gap.message ?? ''}`)),
   )
 }
@@ -151,7 +161,7 @@ function MessageTimeline({ messages }) {
                 key: step.key,
                 style: {
                   ...styles.muted,
-                  color: step.done ? '#1a7f37' : '#8c959f',
+                  color: step.done ? 'var(--dsw-alias-state-done-primary)' : 'var(--dsw-alias-label-tertiary)',
                   textDecoration: step.done ? 'none' : 'none',
                 },
                 title: step.at ?? '',
@@ -161,43 +171,20 @@ function MessageTimeline({ messages }) {
           ),
         ),
         message.statusView.detail ? h('p', { style: styles.muted }, message.statusView.detail) : null,
-        message.error ? h('p', { style: { ...styles.muted, color: '#cf222e' } }, `${message.error.code ?? '错误'}：${message.error.message ?? ''}`) : null,
+        message.error ? h('p', { style: { ...styles.muted, color: 'var(--dsw-alias-state-error-primary)' } }, `${message.error.code ?? '错误'}：${message.error.message ?? ''}`) : null,
       ),
     ),
   )
 }
 
-function QuestionCard({ card, answerText, onAnswerText, onAnswer, busy }) {
+function QuestionCard({ card }) {
   const isPending = card.cardStatus === 'pending'
   return h(
     'div',
     { style: styles.card },
     h('div', { style: styles.row }, h('strong', null, card.question ?? '（问题内容缺失）'), h('span', { style: styles.muted }, card.statusView.label)),
     isPending
-      ? h(
-          'div',
-          null,
-          card.options.length > 0
-            ? h(
-                'div',
-                { style: styles.row },
-                card.options.map((option) =>
-                  h(Btn, { key: option, onClick: () => onAnswerText(option) }, option),
-                ),
-              )
-            : null,
-          h('textarea', {
-            style: styles.textarea,
-            value: answerText,
-            placeholder: '回答该问题（绑定原任务与 questionId）',
-            onChange: (event) => onAnswerText(event.target.value),
-          }),
-          h(
-            'div',
-            { style: styles.row },
-            h(Btn, { primary: true, disabled: busy || answerText.trim() === '', onClick: onAnswer }, '提交回答'),
-          ),
-        )
+      ? h('p', { style: styles.muted }, '请在「中枢」对话中回答该问题；本页仅只读展示该问题，不提供回答入口。')
       : h(
           'p',
           { style: styles.muted },
@@ -206,29 +193,40 @@ function QuestionCard({ card, answerText, onAnswerText, onAnswer, busy }) {
   )
 }
 
+/** 辅助面板只保留安全动作：停止与停止核实；其余日常动作在「中枢」对话中完成。 */
+const SAFE_ACTION_IDS = new Set(['stop', 'verify-stop'])
+
 function ActionArea({ actions, actionContext, onContextChange, onRun, busy }) {
-  if (!Array.isArray(actions) || actions.length === 0) return null
+  const safeActions = Array.isArray(actions)
+    ? actions.filter((action) => SAFE_ACTION_IDS.has(action.id))
+    : []
+  if (safeActions.length === 0) return null
   return h(
     'div',
     { style: styles.card },
-    h('div', { style: styles.sectionTitle }, '审批与动作'),
+    h('div', { style: styles.sectionTitle }, '安全动作'),
     h(
-      'details',
-      null,
-      h('summary', { style: styles.muted }, '宿主动作引用（批准/集成需要；模型文本不构成授权）'),
-      h(
-        'div',
-        { style: { ...styles.row, marginTop: '4px' } },
-        h(Field, { label: 'actionId' }, h('input', { style: styles.input, value: actionContext.actionId, onChange: (e) => onContextChange({ ...actionContext, actionId: e.target.value }) })),
-        h(Field, { label: '目标分支' }, h('input', { style: styles.input, value: actionContext.targetBranch, onChange: (e) => onContextChange({ ...actionContext, targetBranch: e.target.value }) })),
-        h(Field, { label: '目标提交' }, h('input', { style: styles.input, value: actionContext.targetCommit, onChange: (e) => onContextChange({ ...actionContext, targetCommit: e.target.value }) })),
-        h(Field, { label: '范围摘要' }, h('input', { style: styles.input, value: actionContext.scopeSummary, onChange: (e) => onContextChange({ ...actionContext, scopeSummary: e.target.value }) })),
-      ),
+      'p',
+      { style: styles.muted },
+      '仅保留停止与停止核实。新建、方案批准、开始实施与验收请使用「中枢」对话（开始实施与验收均需独立确认卡）；集成尚未接通。本页面不提供这些入口，也不接受 actionId。',
     ),
     h(
       'div',
       { style: { ...styles.row, marginTop: '6px' } },
-      actions.map((action) =>
+      h(Field, {
+        label: '停止原因（可选）',
+        children: h('input', {
+          style: styles.input,
+          value: actionContext.stopReason,
+          placeholder: '例如：先停一下，保留现状',
+          onChange: (event) => onContextChange({ ...actionContext, stopReason: event.target.value }),
+        }),
+      }),
+    ),
+    h(
+      'div',
+      { style: { ...styles.row, marginTop: '6px' } },
+      safeActions.map((action) =>
         h(
           'span',
           { key: action.id, style: { display: 'inline-flex', flexDirection: 'column', gap: '2px', alignItems: 'flex-start' } },
@@ -244,7 +242,7 @@ function ActionArea({ actions, actionContext, onContextChange, onRun, busy }) {
           ),
           action.enabled
             ? h('span', { style: styles.muted }, action.description)
-            : h('span', { style: { ...styles.muted, color: '#9a6700', maxWidth: '220px' } }, `不可用：${action.reason}`),
+            : h('span', { style: { ...styles.muted, color: 'var(--dsw-alias-label-secondary)', maxWidth: '220px' } }, `不可用：${action.reason}`),
         ),
       ),
     ),
@@ -267,7 +265,7 @@ function EvidenceDrawer({ evidence, onToggle }) {
           { key: sectionId, style: styles.card },
           h('div', { style: styles.row }, h('strong', null, section.label), h(Btn, { onClick: () => onToggle(sectionId) }, expanded ? '折叠' : '展开')),
           section.status === 'loading' ? h('p', { style: styles.muted }, '正在按需读取…') : null,
-          section.status === 'error' ? h('p', { role: 'alert', style: { ...styles.muted, color: '#cf222e' } }, `${section.error.title}：${section.error.message}`) : null,
+          section.status === 'error' ? h('p', { role: 'alert', style: { ...styles.muted, color: 'var(--dsw-alias-state-error-primary)' } }, `${section.error.title}：${section.error.message}`) : null,
           section.status === 'ready' ? h(EvidenceBody, { section }) : null,
         )
       }),
@@ -336,10 +334,7 @@ export function CentralAgentPanel({ transport }) {
   const [evidence, setEvidence] = useState(() => createEvidenceDrawer(null))
   const [notice, setNotice] = useState(null)
   const [busy, setBusy] = useState(false)
-  const [form, setForm] = useState({ workspace: '', description: '' })
-  const [followupText, setFollowupText] = useState('')
-  const [answerTexts, setAnswerTexts] = useState({})
-  const [actionContext, setActionContext] = useState({ actionId: '', targetBranch: '', targetCommit: '', scopeSummary: '', stopReason: '', preservedRefs: [] })
+  const [actionContext, setActionContext] = useState({ stopReason: '' })
 
   const refreshTasks = useCallback(async () => {
     setTasksState({ status: 'loading' })
@@ -379,8 +374,6 @@ export function CentralAgentPanel({ transport }) {
   const selectTask = useCallback(
     (taskId) => {
       setActiveTaskId(taskId)
-      setFollowupText('')
-      setAnswerTexts({})
       void loadTask(taskId)
     },
     [loadTask],
@@ -396,99 +389,6 @@ export function CentralAgentPanel({ transport }) {
       void refreshTasks()
     },
     [refreshTasks],
-  )
-
-  const runSubmit = useCallback(
-    async (prepared) => {
-      setBusy(true)
-      setNotice(null)
-      try {
-        const reply = await send(prepared.request)
-        if (!alive.current) return
-        if (!reply.ok) {
-          setNotice({ level: 'error', error: describeApiError(reply) })
-          return
-        }
-        const outcome = submitOutcomeView(reply.body)
-        if (outcome.notice) setNotice(outcome.notice)
-        else if (outcome.kind === 'clarification') setNotice({ level: 'info', message: outcome.clarification.message })
-        if (outcome.task?.id) {
-          applyTaskFromBody({ task: outcome.task })
-        } else {
-          void refreshTasks()
-        }
-      } finally {
-        if (alive.current) setBusy(false)
-      }
-    },
-    [applyTaskFromBody, refreshTasks, send],
-  )
-
-  const onSubmitAnalysis = useCallback(() => {
-    const prepared = buildSubmitRequest(form)
-    if (!prepared.ok) {
-      setNotice({ level: 'error', message: prepared.errors.map((error) => error.message).join('；') })
-      return
-    }
-    void runSubmit(prepared)
-  }, [form, runSubmit])
-
-  const onClarificationCandidate = useCallback(
-    (candidate) => {
-      if (!candidate.request) {
-        setNotice({ level: 'error', message: '该候选工作区无法生成重新提交请求；请手动输入绝对路径。' })
-        return
-      }
-      void runSubmit({ request: candidate.request })
-    },
-    [runSubmit],
-  )
-
-  const runFollowupRequest = useCallback(
-    async (prepared) => {
-      setBusy(true)
-      setNotice(null)
-      try {
-        const reply = await send(prepared.request)
-        if (!alive.current) return
-        if (!reply.ok) {
-          setNotice({ level: 'error', error: describeApiError(reply) })
-          return
-        }
-        const outcome = followupOutcomeView(reply.body)
-        if (outcome.notice) setNotice(outcome.notice)
-        else if (outcome.gap) setNotice({ level: 'error', message: outcome.gap.message })
-        if (reply.body?.task?.id) applyTaskFromBody({ task: reply.body.task })
-      } finally {
-        if (alive.current) setBusy(false)
-      }
-    },
-    [applyTaskFromBody, send],
-  )
-
-  const onSendFollowup = useCallback(() => {
-    const prepared = buildFollowupRequest({ taskId: activeTaskId, content: followupText })
-    if (!prepared.ok) {
-      setNotice({ level: 'error', message: prepared.errors.map((error) => error.message).join('；') })
-      return
-    }
-    void runFollowupRequest(prepared).then(() => {
-      if (alive.current) setFollowupText('')
-    })
-  }, [activeTaskId, followupText, runFollowupRequest])
-
-  const onAnswer = useCallback(
-    (questionId) => {
-      const prepared = buildAnswerRequest({ taskId: activeTaskId, questionId, content: answerTexts[questionId] ?? '' })
-      if (!prepared.ok) {
-        setNotice({ level: 'error', message: prepared.errors.map((error) => error.message).join('；') })
-        return
-      }
-      void runFollowupRequest(prepared).then(() => {
-        if (alive.current) setAnswerTexts((previous) => ({ ...previous, [questionId]: '' }))
-      })
-    },
-    [activeTaskId, answerTexts, runFollowupRequest],
   )
 
   const onRunAction = useCallback(
@@ -539,7 +439,6 @@ export function CentralAgentPanel({ transport }) {
     activeTaskId,
     error: tasksState.status === 'error' ? tasksState.reply : null,
   })
-  const workspaces = workspaceOptions(sidebarTasks)
   const task = taskState.status === 'ready' ? taskState.task : null
   const main = mainAreaView({
     taskId: activeTaskId,
@@ -553,14 +452,21 @@ export function CentralAgentPanel({ transport }) {
 
   return h(
     'section',
-    { style: styles.root, 'aria-label': '中枢面板' },
+    { style: styles.root, 'aria-label': '任务面板（辅助）' },
+    h('style', null, PANEL_CSS),
     h(
       'header',
       { style: styles.header },
-      h('h2', { style: styles.title }, '中枢'),
-      activeTaskId ? h('span', { style: styles.muted }, `当前任务：${activeTaskId}${stageLabel ? ` · ${stageLabel}` : ''}`) : h('span', { style: styles.muted }, '选择一个任务，或提交新的只读分析请求'),
+      h('h2', { style: styles.title }, '任务面板（辅助）'),
+      activeTaskId ? h('span', { style: styles.muted }, `当前任务：${activeTaskId}${stageLabel ? ` · ${stageLabel}` : ''}`) : h('span', { style: styles.muted }, '辅助查看任务与证据；日常在「中枢」对话操作，本页仅保留停止与停止核实'),
       h('span', { style: styles.grow }),
       h(Btn, { disabled: busy, onClick: () => void refreshTasks() }, '刷新任务'),
+    ),
+    h(
+      'div',
+      { role: 'note', style: { ...styles.banner, borderColor: 'var(--dsw-alias-state-business-primary)' } },
+      h('strong', null, '日常请在「中枢」对话中操作。'),
+      h('span', { style: styles.muted }, ' 任务与证据辅助查看；仅保留停止与停止核实，不提供新建、批准或实施入口。新建会话时在工作区旁选择「中枢」预设，在对话中提需求、查进度或请求方案批准。'),
     ),
     h(Notice, { notice }),
     h(
@@ -569,44 +475,21 @@ export function CentralAgentPanel({ transport }) {
       h(
         'main',
         { style: styles.main },
-        h(
-          'div',
-          { style: styles.card },
-          h('div', { style: styles.sectionTitle }, '提交只读分析请求'),
-          h(
-            'div',
-            { style: styles.row },
-            h(
-              Field,
-              { label: '工作区（绝对路径）' },
-              h('input', {
-                style: styles.input,
-                value: form.workspace,
-                list: 'central-agent-workspaces',
-                placeholder: 'F:/path/to/project',
-                onChange: (event) => setForm({ ...form, workspace: event.target.value }),
-              }),
-            ),
-            h(
-              Field,
-              { label: '分析需求' },
-              h('input', {
-                style: styles.input,
-                value: form.description,
-                placeholder: '只读分析入口与配置读取方式',
-                onChange: (event) => setForm({ ...form, description: event.target.value }),
-              }),
-            ),
-            h(Btn, { primary: true, disabled: busy, onClick: onSubmitAnalysis }, '提交分析'),
-          ),
-          h(
-            'datalist',
-            { id: 'central-agent-workspaces' },
-            workspaces.options.map((option) => h('option', { key: option.path, value: option.path })),
-          ),
-          h(GapList, { gaps: workspaces.gaps }),
-        ),
-        main.mode === 'idle' ? h('p', { style: styles.muted }, main.message) : null,
+        main.mode === 'idle'
+          ? h(
+              'div',
+              { style: styles.card },
+              h('div', { style: styles.sectionTitle }, '还没有选中任务'),
+              h('p', { style: styles.muted }, main.message),
+              h(
+                'ul',
+                { style: { ...styles.list, marginTop: '6px' } },
+                h('li', { style: styles.muted }, '日常操作请新建会话并在工作区旁选择「中枢」预设，在对话中提需求、查进度、停止任务或请求方案批准。'),
+                h('li', { style: styles.muted }, '本页面用于辅助查看任务阶段、待决策项、结果摘要与按需展开的证据；仅保留停止与停止核实。'),
+                h('li', { style: styles.muted }, '新建、方案批准、开始实施与验收请使用「中枢」对话（开始实施与验收均需独立确认卡）；集成尚未接通。'),
+              ),
+            )
+          : null,
         main.mode === 'loading' ? h('p', { role: 'status', style: styles.muted }, main.message) : null,
         main.mode === 'error'
           ? h('div', { role: 'alert', style: errorStyle }, h('strong', null, main.error.title), h('p', { style: styles.pre }, main.error.message), main.gap ? h('p', { style: styles.muted }, `缺口：${main.gap.code}`) : null)
@@ -630,48 +513,20 @@ export function CentralAgentPanel({ transport }) {
                   ? h('div', null, h('p', { style: styles.pre }, main.result.summary ?? ''), h('p', { style: styles.muted }, `发现 ${main.result.findingsCount} 条 · 证据 ${main.result.evidenceCount} 条 · 审查 ${main.result.reviewVerdict ?? '无结论'}`))
                   : h('div', null, h('p', { style: styles.muted }, '没有可用摘要。'), h(GapList, { gaps: main.result.gaps })),
               ),
-              main.clarification.required
-                ? h(
-                    'div',
-                    { style: errorStyle },
-                    h('strong', null, '需要确认工作区归属'),
-                    h('p', null, main.clarification.message),
-                    h(
-                      'div',
-                      { style: styles.row },
-                      main.clarification.candidates.map((candidate) => h(Btn, { key: candidate.path, disabled: busy, onClick: () => onClarificationCandidate(candidate) }, candidate.path)),
-                    ),
-                    h(GapList, { gaps: main.clarification.gaps }),
-                  )
-                : null,
               main.questions.length > 0
                 ? h(
                     'div',
                     { style: styles.card },
                     h('div', { style: styles.sectionTitle }, '执行会话提问'),
                     main.questions.map((card) =>
-                      h(QuestionCard, {
-                        key: card.id,
-                        card,
-                        answerText: answerTexts[card.id] ?? '',
-                        busy,
-                        onAnswerText: (value) => setAnswerTexts((previous) => ({ ...previous, [card.id]: value })),
-                        onAnswer: () => onAnswer(card.id),
-                      }),
+                      h(QuestionCard, { key: card.id, card }),
                     ),
                   )
                 : null,
               h(
                 'div',
                 { style: styles.card },
-                h('div', { style: styles.sectionTitle }, '补充要求'),
-                h('textarea', {
-                  style: styles.textarea,
-                  value: followupText,
-                  placeholder: '对原任务补充约束或纠正方向；重复提交同一 messageId 不会产生第二条',
-                  onChange: (event) => setFollowupText(event.target.value),
-                }),
-                h('div', { style: styles.row }, h(Btn, { primary: true, disabled: busy || followupText.trim() === '', onClick: onSendFollowup }, '发送补充')),
+                h('div', { style: styles.sectionTitle }, '消息与证据（只读）'),
                 h(MessageTimeline, { messages: main.messages }),
               ),
               h(ActionArea, { actions, actionContext, busy, onContextChange: setActionContext, onRun: (action) => void onRunAction(action) }),
@@ -683,7 +538,7 @@ export function CentralAgentPanel({ transport }) {
         { style: styles.sidebar, 'aria-label': '任务侧栏' },
         h('div', { style: styles.row }, h('h3', { style: styles.title }, '任务'), sidebar.totals ? h('span', { style: styles.muted }, `${sidebar.totals.taskCount} 个 · 待决策 ${sidebar.totals.decisionCount}`) : null),
         sidebar.status === 'loading' ? h('p', { role: 'status', style: styles.muted }, sidebar.message) : null,
-        sidebar.status === 'error' ? h('div', { role: 'alert', style: errorStyle }, h('strong', null, sidebar.error.title), h('p', { style: styles.pre }, sidebar.error.message)) : null,
+        sidebar.status === 'error' ? h('p', { role: 'alert', style: styles.muted }, '无法读取任务列表：' + sidebar.error.message) : null,
         sidebar.status === 'ready' && sidebar.empty ? h('p', { style: styles.muted }, sidebar.emptyMessage) : null,
         sidebar.status === 'ready'
           ? sidebar.groups.map((group) =>
@@ -709,7 +564,7 @@ export function CentralAgentPanel({ transport }) {
           : null,
         h(GapList, { gaps: sidebar.gaps }),
       ),
-      h(EvidenceDrawer, { evidence, onToggle: (sectionId) => void onToggleEvidence(sectionId) }),
+      task ? h(EvidenceDrawer, { evidence, onToggle: (sectionId) => void onToggleEvidence(sectionId) }) : null,
     ),
   )
 }

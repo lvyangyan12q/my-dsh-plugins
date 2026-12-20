@@ -2,8 +2,11 @@
  * HTTP 薄适配层：把 `/api/central-agent/*` 的 Request 映射到中枢服务。
  * 鉴权、Cookie 与 Origin 由宿主连接层负责；这里只做 JSON 形状与错误码映射。
  *
- * 路由注册契约是宿主注入的 `connection.fetch.register({ path, methods, fetch })`，
- * 测试用 fake registry 直接调用 spec.fetch(Request)。
+ * 注册契约（与真实宿主一致）：宿主 exact Fetch 路由以 **path** 为键，同一路径第二次注册
+ * 直接抛错，`methods` 只是该路由声明可处理的方法集合；浏览器 `/api` 前缀桥接层按 pathname
+ * 命中路由，再按请求方法调用同一个 `fetch`。因此本模块按 path 聚合 ROUTES 的方法，
+ * 在一条路由内按请求方法派发——不能把同路径的不同方法拆成多次 `register`。
+ * 参见 DSH `packages/client/connection/src/rpc-host.ts`（`fetchRoutes.has(route.path)` 抛错）。
  */
 import { BadRequestError, HubError, NotFoundError } from './errors.js'
 
@@ -338,8 +341,47 @@ export async function handleRoute(name, service, request, unavailableReason = nu
 }
 
 /**
- * 注册全部路由并返回注销函数。service 可以是实例或无参解析函数
- * （真实宿主适配在插件加载后才就绪；未就绪时返回 503 而不是 404）。
+ * 按 path 聚合路由：真实注册表以 path 为键，同路径多方法必须合并。
+ * 重复声明同一 path+method 视为编程错误，直接抛错。
+ * @param {Array<{ name: string, method: string, path: string }>} [routes]
+ * @returns {Array<{ path: string, methods: string[], byMethod: Map<string, { name: string, method: string, path: string }> }>}
+ */
+function groupRoutesByPath(routes = ROUTES) {
+  const groups = new Map()
+  for (const route of routes) {
+    const group = groups.get(route.path) ?? { path: route.path, methods: [], byMethod: new Map() }
+    if (group.byMethod.has(route.method)) {
+      throw new Error(`路由重复声明：${route.method} ${route.path}`)
+    }
+    group.methods.push(route.method)
+    group.byMethod.set(route.method, route)
+    groups.set(route.path, group)
+  }
+  return [...groups.values()]
+}
+
+/** 尽力注销：一个 disposer 失败不阻塞其余；返回 Promise 的失败也不产生未处理拒绝。 */
+function disposeAll(disposers) {
+  for (const dispose of disposers) {
+    if (typeof dispose !== 'function') continue
+    try {
+      const result = dispose()
+      if (result && typeof result.catch === 'function') result.catch(() => {})
+    } catch {
+      // 注销失败不改变主流程结果；注册失败时也优先保留原错误。
+    }
+  }
+}
+
+/**
+ * 注册全部路由并返回注销函数（service 可为实例或无参解析函数：真实宿主适配在插件加载后
+ * 才就绪，未就绪时返回 503 而不是 404）。
+ *
+ * 契约要点：
+ * - 按 path 聚合 methods，一条路径只 `register` 一次（真实宿主 path 唯一）；
+ * - `fetch` 内按请求方法派发到对应 handler，未声明的方法返回 405；
+ * - 任一注册失败时回滚本次已注册的全部路由再抛出，避免宿主里残留半套路由或留下
+ *   无法重载的重复注册。
  * @param {{ register: (spec: object) => (() => void) | void }} registry 宿主的 connection.fetch
  * @param {object | null | (() => object | null)} service
  * @param {string | null | (() => string | null)} [unavailableReason]
@@ -350,19 +392,32 @@ export function registerRoutes(registry, service, unavailableReason = null) {
   }
   const resolveService = typeof service === 'function' ? service : () => service
   const resolveReason = typeof unavailableReason === 'function' ? unavailableReason : () => unavailableReason
-  const disposers = ROUTES.map(({ name, method, path }) => {
-    const spec = {
-      path,
-      methods: [method],
-      fetch: (request) => handleRoute(name, resolveService(), request, resolveReason()),
+  const disposers = []
+  try {
+    for (const group of groupRoutesByPath(ROUTES)) {
+      const spec = {
+        path: group.path,
+        methods: [...group.methods],
+        fetch: (request) => {
+          const method = String(request?.method ?? 'GET').toUpperCase()
+          const route = group.byMethod.get(method)
+          if (!route) {
+            // 宿主只会把声明过的方法投到 fetch；这里显式拒绝，避免调度放宽后静默串到别的 handler。
+            return Response.json(
+              { code: 'method-not-allowed', message: `只支持 ${group.methods.join('/')}` },
+              { status: 405 },
+            )
+          }
+          return handleRoute(route.name, resolveService(), request, resolveReason())
+        },
+      }
+      // 真实契约里 requestBody 必填：桥接层按它决定是否套用 JSON 体积上限。
+      if (group.byMethod.has('POST')) spec.requestBody = 'buffered'
+      disposers.push(registry.register(spec))
     }
-    if (method === 'POST') spec.requestBody = 'buffered'
-    const dispose = registry.register(spec)
-    return typeof dispose === 'function' ? dispose : null
-  })
-  return () => {
-    for (const dispose of disposers) {
-      if (dispose) dispose()
-    }
+  } catch (error) {
+    disposeAll(disposers)
+    throw error
   }
+  return () => disposeAll(disposers)
 }

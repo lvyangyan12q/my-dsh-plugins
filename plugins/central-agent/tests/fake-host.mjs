@@ -257,7 +257,12 @@ export function createFakeHost({ profileDir = null } = {}) {
       const turn = ++turnSeq
       stateOf(sessionId).running = false
       host.emit(sessionId, 'turn/start', { turn })
-      host.emit(sessionId, 'user/message', { message: { role: 'user', content: [] }, source: { rpcId: requestId } })
+      // 真实契约：'user/message' 的事件体就是 UserMessage 本身（source 在顶层）。
+      host.emit(sessionId, 'user/message', {
+        role: 'user',
+        content: [],
+        source: { rpcId: requestId },
+      })
       if (finalText !== '') {
         host.emit(sessionId, 'assistant/message', {
           turn,

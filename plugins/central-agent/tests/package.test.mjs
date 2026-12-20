@@ -12,7 +12,15 @@ test('插件包声明无构建的 ESM Host 插件形态（客户端构建是可�
   const pkg = JSON.parse(await readFile(join(pluginDir, 'package.json'), 'utf8'))
 
   assert.equal(pkg.type, 'module')
-  assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml')
+  // task-4：bundle 现在同时应用宿主行（cordis.patch.yml）与中枢 preset（presets/*.patch.yml）。
+  // 字符串与数组两种 manifest 形态都合法；这里校验实际声明的每一层都存在。
+  const patches = Array.isArray(pkg.dsh?.bundle?.patch)
+    ? pkg.dsh.bundle.patch
+    : [pkg.dsh?.bundle?.patch]
+  assert.deepEqual(patches, ['./cordis.patch.yml', './presets/central-hub.patch.yml'])
+  for (const patchPath of patches) {
+    assert.ok(existsSync(join(pluginDir, patchPath)), `bundle patch 必须存在：${patchPath}`)
+  }
   assert.match(pkg.engines?.dsh ?? '', />=0\.2\.2-rc\.1/)
   assert.match(pkg.engines?.dsh ?? '', /<0\.3\.0-0/)
   // Host 入口仍是直接可加载的 ESM；build 只用于可选的 Web 客户端 bundle（产物不入库）。

@@ -8,6 +8,7 @@
  * - 批准只表示「允许在范围内实施」，不表示验收、集成、推送或部署许可；
  * - 计划版本或范围变化即失效，`startImplementation` 前重新校验。
  */
+import { createHash } from 'node:crypto'
 import { nonEmptyString } from './util/strings.js'
 import { pathKey } from './workspace.js'
 import { BadRequestError, ConflictError, HubError } from './errors.js'
@@ -108,6 +109,259 @@ export async function resolveUserActionSource({
   }
 }
 
+// ------------------------------------------------------------------ 冻结绑定与单次消费（task-6）
+
+/** 稳定序列化：对象键排序、数组保序；只用于摘要，不用于展示。 */
+function stableStringify(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`
+  const keys = Object.keys(value).sort()
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(',')}}`
+}
+
+function sha256(text) {
+  return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
+/** 方案内容摘要：版本字符串之外再冻结内容，防止版本别名或内容替换。 */
+export function planContentDigest(task) {
+  const plan = task?.plan ?? null
+  if (!plan) return null
+  return sha256(
+    stableStringify({
+      version: plan.version ?? null,
+      sequence: Number.isInteger(plan.sequence) ? plan.sequence : null,
+      reportId: plan.reportId ?? null,
+      summary: plan.summary ?? '',
+      findings: Array.isArray(plan.findings) ? plan.findings : [],
+      evidence: Array.isArray(plan.evidence) ? plan.evidence : [],
+    }),
+  )
+}
+
+/** 集合规范化：去重 + 稳定排序，仅用于绑定的精确比较与摘要。 */
+function canonicalSet(list) {
+  return [...new Set((Array.isArray(list) ? list : []).map((item) => String(item)))].sort()
+}
+
+function canonicalBindingFields(binding) {
+  return {
+    kind: binding?.kind ?? null,
+    taskId: binding?.taskId ?? null,
+    planVersion: binding?.planVersion ?? null,
+    planDigest: binding?.planDigest ?? null,
+    workspaces: canonicalSet(binding?.workspaces),
+    subtaskIds: canonicalSet(binding?.subtaskIds),
+    scopeSummary: typeof binding?.scopeSummary === 'string' ? binding.scopeSummary : null,
+  }
+}
+
+/**
+ * 由**任务状态**派生的 canonical 方案批准绑定（不接受请求体覆盖）。
+ *
+ * 字段：`kind`（固定 `'plan-approval'`）、`taskId`、当前 `planVersion`、`planDigest`、
+ * 精确工作区集合（排序）、子任务集合（跨工作区，排序）、范围摘要（规范化后文本）。
+ * 业务在“消费来源前”和“store.mutate 内”各算一次：前者作为候选绑定交给宿主能力冻结，
+ * 后者与宿主返回的冻结绑定做**精确相等**比较（集合语义同集合、不得子集/超集）。
+ *
+ * @param {object} task 任务记录（存储快照或 mutate 草稿）
+ * @param {{ workspaces?: string[] | null, scopeSummary?: string | null }} [request]
+ *   只接受**业务字段**。中枢会话归属（owner）是可信能力单独冻结的约束，不进业务绑定，
+ *   由宿主在消费时作为 `source.hubSessionId` 单独返回。
+ * @returns {{ kind: string, taskId: string, planVersion: string, planDigest: string,
+ *   workspaces: string[], subtaskIds: string[], scopeSummary: string }}
+ */
+export function canonicalPlanBinding(task, { workspaces = null, scopeSummary = null } = {}) {
+  if (!nonEmptyString(task?.id)) {
+    throw new BadRequestError('task-id-required', '批准绑定需要任务身份', { details: { field: 'taskId' } })
+  }
+  const planVersion = currentPlanVersion(task)
+  if (!planVersion) {
+    throw new ConflictError('plan-not-ready', '任务还没有可批准的具体方案版本', { details: { taskId: task.id } })
+  }
+  const normalizedWorkspaces = normalizeApprovalWorkspaces(task, workspaces)
+  const crossWorkspace = task.kind === 'cross-workspace'
+  const subtaskIds = crossWorkspace
+    ? (task.unifiedPlan?.subtasks ?? [])
+        .filter(
+          (entry) =>
+            entry.status === 'reported' &&
+            normalizedWorkspaces.some((path) => pathKey(path) === pathKey(entry.workspace)),
+        )
+        .map((entry) => entry.subtaskId)
+    : []
+  return {
+    kind: APPROVAL_KIND,
+    taskId: task.id.trim(),
+    planVersion,
+    planDigest: planContentDigest(task),
+    workspaces: canonicalSet(normalizedWorkspaces),
+    subtaskIds: canonicalSet(subtaskIds),
+    scopeSummary: normalizeScopeSummary(scopeSummary),
+  }
+}
+
+/** 绑定的精确比较：全部冻结字段相等；集合按集合语义比较，长度必须一致。 */
+export function bindingMatches(expected, actual) {
+  if (!expected || !actual) return false
+  const left = canonicalBindingFields(expected)
+  const right = canonicalBindingFields(actual)
+  if (left.kind !== right.kind) return false
+  if (left.taskId !== right.taskId) return false
+  if (left.planVersion !== right.planVersion) return false
+  if (left.planDigest !== right.planDigest) return false
+  if (left.scopeSummary !== right.scopeSummary) return false
+  const sameSet = (a, b) => a.length === b.length && a.every((item) => b.includes(item))
+  return sameSet(left.workspaces, right.workspaces) && sameSet(left.subtaskIds, right.subtaskIds)
+}
+
+/** 绑定摘要：写入 approval.source.bindingDigest 的初版审计指纹。 */
+export function actionBindingDigest(binding) {
+  return sha256(stableStringify(canonicalBindingFields(binding)))
+}
+
+/** 解析宿主的单次消费端口：优先扁平 `resolver.consume`（当前 Host 模块形状），兼容 `resolver.capabilities.consume`。 */
+function resolveConsumeCapability(resolver) {
+  if (!resolver || typeof resolver !== 'object') return null
+  if (typeof resolver.consume === 'function') return resolver
+  const capabilities = resolver.capabilities
+  if (capabilities && typeof capabilities.consume === 'function') return capabilities
+  return null
+}
+
+function assertBindingShape(binding) {
+  if (
+    !binding ||
+    typeof binding !== 'object' ||
+    binding.kind !== APPROVAL_KIND ||
+    !nonEmptyString(binding.taskId) ||
+    !nonEmptyString(binding.planVersion) ||
+    !nonEmptyString(binding.planDigest) ||
+    !Array.isArray(binding.workspaces) ||
+    !Array.isArray(binding.subtaskIds) ||
+    typeof binding.scopeSummary !== 'string'
+  ) {
+    throw new HubError('approval-binding-required', '批准来源必须携带完整的冻结绑定；当前绑定不完整', {
+      status: 403,
+      details: { reason: 'binding-required', kind: APPROVAL_KIND },
+    })
+  }
+}
+
+/**
+ * 校验并**单次消费**宿主记录的用户动作，同时核对冻结绑定。
+ *
+ * 真实宿主形状（task-6 契约）：`resolver.consume({ actionId, taskId, kind, binding })`
+ * 在短生命能力内校验身份与**业务绑定**、同步单次消费，返回
+ * `{ ok:true, actor?, binding:<frozen 业务绑定>, consumedAt, hubSessionId? }`；`resolve` 永久拒绝。
+ * `hubSessionId` 是能力单独冻结的中枢会话归属（可信字段），不进业务 binding，也不来自模型输入；
+ * 缺省归一为 null，由业务层按精确相等决定是否拒绝。
+ * 兼容 `resolver.capabilities.consume` 同形接口。
+ *
+ * legacy 测试路径：仅当 resolver 显式带 `legacyTestOnly:true` 时退回 `resolve`
+ * （真实 Host 不提供该标记；退回时绑定取候选值、归属为 null，仍由 mutate 内 CAS 防状态漂移）。
+ *
+ * @param {{ actionId?: string, taskId: string, kind?: string, binding: object, resolver?: object | null,
+ *   code?: string, message?: string }} input
+ * @returns {Promise<{ kind: string, actionId: string, actor: string | null, binding: object,
+ *   bindingDigest: string, consumedAt: string | null, consumption: 'capability' | 'legacy',
+ *   hubSessionId: string | null }>}
+ */
+export async function consumeUserActionSource({
+  actionId,
+  taskId,
+  kind = APPROVAL_KIND,
+  binding,
+  resolver = null,
+  code = 'approval-source-untrusted',
+  message = '批准来源不可信',
+}) {
+  const reject = (reason, details = {}) => {
+    throw new HubError(code, `${message}：${reason}`, {
+      status: 403,
+      details: { reason, kind, actionId: actionId ?? null, ...details },
+    })
+  }
+  if (!nonEmptyString(actionId)) reject('action-id-missing')
+  if (!nonEmptyString(taskId)) reject('task-id-required')
+  if (!binding || typeof binding !== 'object') reject('binding-required')
+  assertBindingShape(binding)
+  const normalized = actionId.trim()
+
+  const capability = resolveConsumeCapability(resolver)
+  if (capability) {
+    // Phase 1 只允许方案批准；宿主未声明 kinds 时同样只认 plan-approval。
+    const kinds = Array.isArray(capability.kinds) ? capability.kinds : [APPROVAL_KIND]
+    if (!kinds.includes(kind)) reject('kind-unsupported')
+    let result
+    try {
+      result = await capability.consume({ actionId: normalized, taskId, kind, binding })
+    } catch (error) {
+      throw new HubError(code, `${message}：消费用户动作失败：${String(error?.message ?? error)}`, {
+        status: 403,
+        details: { reason: 'capability-failed', kind, actionId: normalized },
+      })
+    }
+    if (!result || result.ok !== true) {
+      const reason = nonEmptyString(result?.reason) ? result.reason.trim() : 'not-trusted'
+      if (reason === 'already-consumed') {
+        throw new HubError('approval-action-consumed', '该用户动作已被消费；批准需要重新确认', {
+          status: 403,
+          details: { reason, kind, actionId: normalized },
+        })
+      }
+      reject(reason, { actionId: normalized })
+    }
+    if (!result.binding || typeof result.binding !== 'object') {
+      reject('binding-required', { actionId: normalized })
+    }
+    if (!bindingMatches(result.binding, binding)) {
+      reject('binding-mismatch', {
+        actionId: normalized,
+        expectedPlanVersion: binding.planVersion,
+        frozenPlanVersion: result.binding?.planVersion ?? null,
+      })
+    }
+    return {
+      kind: TRUSTED_SOURCE_KIND,
+      actionId: normalized,
+      actor: nonEmptyString(result.actor) ? result.actor.trim() : null,
+      binding: canonicalBindingFields(result.binding),
+      bindingDigest: actionBindingDigest(result.binding),
+      consumedAt: nonEmptyString(result.consumedAt) ? result.consumedAt.trim() : null,
+      consumption: 'capability',
+      // 可信能力单独冻结的中枢会话归属；不来自业务绑定与模型输入。
+      hubSessionId: nonEmptyString(result.hubSessionId) ? result.hubSessionId.trim() : null,
+    }
+  }
+
+  // legacy：只兼容显式标记的测试 resolver；真实 Host 的 resolve 永久拒绝，且不带该标记。
+  if (resolver?.legacyTestOnly === true && typeof resolver.resolve === 'function') {
+    let resolved
+    try {
+      resolved = await resolver.resolve({ actionId: normalized, taskId, kind })
+    } catch (error) {
+      reject('resolver-failed')
+    }
+    if (!(resolved === true || resolved?.ok === true)) {
+      reject(nonEmptyString(resolved?.reason) ? resolved.reason.trim() : 'not-trusted')
+    }
+    return {
+      kind: TRUSTED_SOURCE_KIND,
+      actionId: normalized,
+      actor: nonEmptyString(resolved?.actor) ? resolved.actor.trim() : null,
+      binding: canonicalBindingFields(binding),
+      bindingDigest: actionBindingDigest(binding),
+      consumedAt: null,
+      consumption: 'legacy',
+      // legacy 测试路径没有可信能力冻结归属；业务按“无归属”精确比较（真实 Host 不会走这里）。
+      hubSessionId: null,
+    }
+  }
+
+  reject('resolver-capability-missing')
+}
+
 /**
  * 校验一份已记录批准在当前时刻是否仍可用。
  * 顺序有意义：先确认来源可信，再确认没有过期（计划版本推进），最后才是本次请求的
@@ -171,6 +425,16 @@ export function assertApprovalUsable(approval, request = {}) {
  * @param {{ id: string, planVersion: string, workspaces: string[], subtaskIds?: string[], scopeSummary: string, source: object, at: string }} input
  */
 export function buildApproval({ id, task, planVersion, workspaces, scopeSummary, source, at, subtaskIds = [] }) {
+  // 审计字段只放 source（grantedBy 保持既有三字段契约）：消费方式、单次消费时间与冻结绑定摘要。
+  const auditSource = {
+    kind: source.kind,
+    actionId: source.actionId,
+    actor: source.actor ?? null,
+    consumption: nonEmptyString(source.consumption) ? source.consumption : null,
+    consumedAt: nonEmptyString(source.consumedAt) ? source.consumedAt : null,
+    bindingDigest: nonEmptyString(source.bindingDigest) ? source.bindingDigest : null,
+    hubSessionId: nonEmptyString(source.hubSessionId) ? source.hubSessionId : null,
+  }
   return {
     id,
     taskId: task.id,
@@ -179,7 +443,7 @@ export function buildApproval({ id, task, planVersion, workspaces, scopeSummary,
     workspaces: [...workspaces],
     scopeSummary,
     grantedBy: { kind: source.kind, actionId: source.actionId, actor: source.actor ?? null },
-    source: { kind: source.kind, actionId: source.actionId, actor: source.actor ?? null },
+    source: auditSource,
     grantedAt: at,
     // 契约 §3：版本或范围变化即失效；实际校验在 assertApprovalUsable 中执行。
     expiresWhen: {

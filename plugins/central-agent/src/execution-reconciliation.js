@@ -335,6 +335,25 @@ async function inspectOpenAttempt({ state, attempt, at, gateway, git, resumeTurn
     }
   }
 
+  // task-72：修订分析及其复审禁止自动 resumeTurn，即使宿主能提供最终文本。
+  // 没有直接回合归属证据时，旧恢复路径不得替新版本定报告/审查结论；保持可查询待核实。
+  if (attempt.revisionId || attempt.revisionOfReportId) {
+    return {
+      entry: {
+        ...base,
+        disposition: 'needs_attention',
+        code: 'analysis-revision-turn-resume-disabled',
+        detail: '修订分析/复审不自动续接回合；保持待人工核实，不重投、不自动生成报告或审查结论',
+        evidence: {
+          attemptStatus: attempt.status,
+          revisionId: attempt.revisionId ?? null,
+          revisionOfReportId: attempt.revisionOfReportId ?? null,
+          reportId: attempt.reportId ?? null,
+        },
+      },
+    }
+  }
+
   if (ownership.kind === 'stale') {
     const detail = `旧执行尝试（${ownership.reason}）：迟到结果只进历史，不覆盖当前任务状态、不触发审查/复盘`
     return {

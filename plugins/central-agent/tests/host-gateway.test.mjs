@@ -91,6 +91,89 @@ test('prompt 用宿主返回身份投递，turn/end 把最后一条 assistant �
   assert.equal(reports[0].payload.finalText, finalText)
 })
 
+test('inspectSession 按宿主契约传 AbortSignal，卸载时取消在途读取', async (t) => {
+  // 真实 StateController.state(request, signal) 在 readState 里直接 signal.throwIfAborted()：
+  // 传 undefined 会抛 TypeError，而不是返回状态。用严格替身固定这条契约。
+  const host = createFakeHost()
+  const rawController = host.get('sessionController')
+  const signals = []
+  host.setService('sessionController', {
+    ...rawController,
+    state(request, signal) {
+      assert.ok(signal instanceof AbortSignal, 'sessionController.state(request, signal) 必须收到 AbortSignal')
+      signal.throwIfAborted()
+      signals.push(signal)
+      return rawController.state(request)
+    },
+  })
+  const gateway = createHostGateway(host)
+  t.after(() => gateway.dispose())
+
+  const cold = await gateway.inspectSession({ sessionId: 'cold-session' })
+  assert.equal(cold.supported, true)
+  assert.equal(cold.error, undefined, '缺 signal 的真实宿主会抛错；网关不能把可读状态降级成错误')
+  assert.equal(cold.cold, true)
+  assert.equal(signals.length, 1)
+  assert.equal(signals[0].aborted, false, '调用时不应预取消')
+
+  gateway.dispose()
+  assert.equal(signals[0].aborted, true, '网关卸载应取消在途/后续宿主读取')
+})
+
+test('session/event 按真实事件体转发用户消息，并在 turn/end 关联回报', async (t) => {
+  const workspace = createTempDir(t)
+  const host = createFakeHost()
+  const notifications = []
+  const reports = []
+  const gateway = createHostGateway(host, {
+    onSessionEvent: (sessionId, payload) => { notifications.push({ sessionId, payload }) },
+    onTurnEnd: (sessionId, payload) => { reports.push({ sessionId, payload }) },
+  })
+  t.after(() => gateway.dispose())
+
+  const created = await gateway.createSession({
+    cwd: workspace,
+    sessionId: 'requested-1',
+    title: '分析',
+    sandboxMode: 'read-only',
+  })
+  const requestId = 'task-1:analysis:1'
+  await gateway.prompt({
+    sessionId: created.sessionId,
+    requestId,
+    mode: 'queue',
+    content: [{ type: 'text', text: '分析入口文件' }],
+  })
+
+  // 真实契约：事件体是 UserMessage（{ role, content, source }），没有 { message, source } 包装。
+  const userMessage = {
+    role: 'user',
+    content: [{ type: 'text', text: '分析入口文件' }],
+    source: { kind: 'user', rpcId: requestId },
+  }
+  const finalText = '```json\n{"kind":"analysis","summary":"入口是 index.js","evidence":[]}\n```'
+  host.emit(created.sessionId, 'turn/start', { turn: 1 })
+  host.emit(created.sessionId, 'user/message', userMessage)
+  host.emit(created.sessionId, 'assistant/message', {
+    turn: 1,
+    message: { role: 'assistant', content: [{ type: 'text', text: finalText }], source: { kind: 'model' } },
+  })
+  host.emit(created.sessionId, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await gateway.whenIdle()
+
+  assert.equal(notifications.length, 1)
+  const { payload } = notifications[0]
+  assert.deepEqual(payload.data.message, userMessage, '真实 user/message 事件体就是 UserMessage 本身')
+  assert.deepEqual(payload.data.source, { rpcId: requestId })
+  assert.equal(payload.data.turn, 1)
+
+  assert.equal(reports.length, 1)
+  assert.equal(reports[0].sessionId, created.sessionId)
+  assert.equal(reports[0].payload.requestId, requestId)
+  assert.deepEqual(reports[0].payload.reason, { kind: 'completed' })
+  assert.equal(reports[0].payload.finalText, finalText)
+})
+
 test('inspectDelivery 从会话持久化日志核对投递是否到达/可见/回合结束', async (t) => {
   const workspace = createTempDir(t)
   const host = createFakeHost()
@@ -110,10 +193,8 @@ test('inspectDelivery 从会话持久化日志核对投递是否到达/可见/�
 
   // 请求已入会话（模型可见），回合未结束。
   host.emit(sessionId, 'turn/start', { turn: 1 })
-  host.emit(sessionId, 'user/message', {
-    message: { role: 'user', content: [] },
-    source: { rpcId: requestId },
-  })
+  // 真实契约：'user/message' 的事件体就是 UserMessage 本身（source 在顶层）。
+  host.emit(sessionId, 'user/message', { role: 'user', content: [], source: { rpcId: requestId } })
   evidence = await gateway.inspectDelivery({ sessionId, requestId })
   assert.equal(evidence.requestPresent, true)
   assert.equal(evidence.userMessageSeen, true)

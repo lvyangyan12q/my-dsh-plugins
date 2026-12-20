@@ -24,6 +24,13 @@ import { CentralAgentService } from './hub-service.js'
 import { systemClock } from './clock.js'
 import { createIdFactory } from './ids.js'
 import { registerRoutes } from './routes.js'
+import { createHubFacade } from './hub-facade.js'
+import { createHubConfirmation, createHubAdoptionConfirmation } from './hub-confirmation.js'
+import { createHubStartImplementationConfirmation } from './start-confirmation.js'
+import { createHubResultAcceptanceConfirmation } from './result-acceptance-confirmation.js'
+import { createHubAnalysisRevisionConfirmation } from './analysis-revision-confirmation.js'
+import { createAnalysisRevisionCapability } from './analysis-revision.js'
+import { createUserActionCapabilities, createResultAcceptanceCapability } from './user-action-capability.js'
 import { createGitWorktreePort } from './worktree.js'
 import { createFileKnowledgeSource } from './knowledge-source.js'
 import { createFileKnowledgeWriter } from './knowledge-writer.js'
@@ -38,6 +45,28 @@ import {
 export { REQUIRED_HOST_SERVICES }
 export { missingHostServices }
 export { createHostGateway }
+
+/**
+ * 每次调用都从宿主同步权威注册表动态读取 live Agent（不缓存、不回退 async）。
+ *
+ * 数据源与宿主 `ApiSessionAgentController` 判断 live 的来源一致：`ctx.agents.get(sessionId)`。
+ * 缺 `agents` 服务、`get` 不是函数、get 抛错或返回 undefined → null（调用方 failclosed）。
+ * 注意：这里只返回“调用时刻仍在注册表中的 Agent 实例”；不得把结果长期缓存为 live。
+ * @param {any} host Cordis 上下文（真实宿主或注入 scope）
+ * @returns {(sessionId: string) => any | null}
+ */
+export function createLiveAgentLookup(host) {
+  return function lookupLiveAgent(sessionId) {
+    try {
+      if (!host || typeof host.get !== 'function') return null
+      const registry = host.get('agents')
+      if (!registry || typeof registry.get !== 'function') return null
+      return registry.get(sessionId) ?? null
+    } catch {
+      return null
+    }
+  }
+}
 export { CentralAgentService }
 export { createTaskStore }
 export { registerRoutes }
@@ -198,6 +227,8 @@ function assembleService({ config = {}, deps = {}, store, gateway, defaultGit = 
     git: deps.git ?? config.git ?? defaultGit,
     worktreeRoot: deps.worktreeRoot ?? config.worktreeRoot ?? defaultWorktreeRoot,
     userActionResolver: deps.userActionResolver ?? config.userActionResolver ?? null,
+    resultAcceptanceResolver: deps.resultAcceptanceResolver ?? config.resultAcceptanceResolver ?? null,
+    analysisRevisionResolver: deps.analysisRevisionResolver ?? config.analysisRevisionResolver ?? null,
     implementationSandboxMode: deps.implementationSandboxMode ?? config.implementationSandboxMode ?? null,
     // 集成协调器可注入替代实现（测试/宿主）；两条装配路径都必须透传（否则配置面分叉）。
     integrationService: deps.integrationService ?? config.integrationService ?? null,
@@ -317,6 +348,87 @@ export function apply(ctx, config = {}) {
   if (!ctx || typeof ctx.inject !== 'function') {
     throw new Error('central-agent apply 需要 cordis 上下文')
   }
+  const capabilities = createUserActionCapabilities()
+  const resultAcceptanceCapability = createResultAcceptanceCapability()
+  const analysisRevisionCapability = createAnalysisRevisionCapability()
+  const confirmationLifetime = new AbortController()
+  ctx.effect(() => () => {
+    confirmationLifetime.abort()
+    capabilities.dispose()
+    resultAcceptanceCapability.dispose()
+    analysisRevisionCapability.dispose()
+  })
+  let activeService = null
+  let resolveLiveAgent = async () => null
+  // 开始实施确认模块要求同步 resolver：每次动态读宿主 agents.get，不缓存、不回退 async。
+  let resolveLiveAgentSync = () => null
+  let askQuestion = null
+  // 用户确认桥：单点合并插件生命周期 signal，方案批准与接管确认共用。
+  const askBridge = (request) => {
+    if (!askQuestion) {
+      throw Object.assign(new Error('用户确认服务尚未就绪'), { code: 'confirmation-unavailable' })
+    }
+    return askQuestion({
+      ...request,
+      signal: AbortSignal.any([confirmationLifetime.signal, ...(request.signal ? [request.signal] : [])]),
+    })
+  }
+  const confirmation = createHubConfirmation({
+    resolveService: () => activeService,
+    resolveAgent: (id) => resolveLiveAgent(id),
+    ask: askBridge,
+    capabilities,
+  })
+  // 接管确认独立于方案批准能力：只确认“归属转移”，不产生 capability、不 approvePlan。
+  const adoption = createHubAdoptionConfirmation({
+    resolveService: () => activeService,
+    resolveAgent: (id) => resolveLiveAgent(id),
+    ask: askBridge,
+  })
+  // 独立开始实施确认卡：同步 resolver 只读宿主 agents 注册表；缺端口/异常 failclosed。
+  const startConfirmation = createHubStartImplementationConfirmation({
+    resolveService: () => activeService,
+    resolveAgent: (id) => resolveLiveAgentSync(id),
+    ask: askBridge,
+    capabilities,
+  })
+  // 独立结果验收确认卡：只读派生 task-64 binding，确认后使用 task-65 独立能力消费。
+  const resultAcceptanceConfirmation = createHubResultAcceptanceConfirmation({
+    resolveService: () => activeService,
+    resolveAgent: (id) => resolveLiveAgent(id),
+    ask: askBridge,
+    capabilities: resultAcceptanceCapability,
+  })
+  // 独立只读修订确认卡：同一预检快照展示来源报告/阻断/版本，确认后消费修订能力。
+  const analysisRevisionConfirmation = createHubAnalysisRevisionConfirmation({
+    resolveService: () => activeService,
+    resolveAgent: (id) => resolveLiveAgent(id),
+    ask: askBridge,
+    capabilities: analysisRevisionCapability,
+  })
+  const facade = createHubFacade({
+    resolveService: () => activeService,
+    resolveAgent: (id) => resolveLiveAgent(id),
+    requestPlanApproval: confirmation,
+    requestAdoption: adoption,
+    requestImplementationStart: startConfirmation,
+    requestResultAcceptance: resultAcceptanceConfirmation,
+    requestAnalysisRevision: analysisRevisionConfirmation,
+    // 同步身份探测：供 binding mutate 内 beforeCommit guard 使用（必须同步、不能 await）。
+    isCurrentService: (service) => activeService === service,
+    // 接管确认回调与最终 CAS 共用同一插件生命周期 signal。
+    lifetimeSignal: confirmationLifetime.signal,
+  })
+  // Synchronous stable provider: preset tools may activate before Host dependencies are ready.
+  ctx.provide?.('centralAgent', facade)
+  ctx.inject(['userQuestions'], (scope) => {
+    scope.effect(() => {
+      askQuestion = (request) => scope.userQuestions.ask(request)
+      return () => { askQuestion = null }
+    })
+  })
+  // 宿主插件依赖：`connection.fetch` 才是面向浏览器的 `/api` 桥接来源，
+  // 由 connection 自己注册 webServer `/api` 前缀路由；本插件只注册 exact Fetch 路由。
   ctx.inject(['connection'], (child) => {
     /** 路由先注册：服务未就绪时返回 503，而不是 404。 */
     const holder = {
@@ -326,14 +438,31 @@ export function apply(ctx, config = {}) {
     }
 
     const registry = child.connection?.fetch
+    let routesReady = false
     if (registry && typeof registry.register === 'function') {
-      child.effect(
-        () => registerRoutes(registry, () => holder.service, () => holder.reason),
-        'central-agent fetch routes',
-      )
+      try {
+        child.effect(
+          () => registerRoutes(registry, () => holder.service, () => holder.reason),
+          'central-agent fetch routes',
+        )
+        routesReady = true
+      } catch (error) {
+        // 注册失败时 registerRoutes 已回滚本次已注册项；这里降级为明确原因，
+        // 不让插件 fiber 整体失败（否则连日志之外没有任何可诊断状态）。
+        holder.reason = `中枢路由注册失败：${String(error?.message ?? error)}`
+        child.logger?.warn?.(`central-agent: ${holder.reason}`)
+      }
     } else {
       holder.reason = '缺少 connection.fetch，无法注册中枢路由'
       child.logger?.warn?.(`central-agent: ${holder.reason}`)
+    }
+
+    // 没有任何 HTTP 入口时不装配 Host 网关、也不跑启动对账/复盘：
+    // 否则会话订阅、恢复对账和后台复盘会在用户既看不见、也无法通过面板停止的情况下继续
+    // 改写任务事实；等路由契约修好并重载后再恢复正常装配。
+    if (!routesReady) {
+      child.logger?.warn?.('central-agent: 中枢路由未注册，跳过 Host 服务装配以避免不可见的后台副作用')
+      return
     }
 
     if (holder.service) return
@@ -349,7 +478,17 @@ export function apply(ctx, config = {}) {
     const attach = (host) => {
       host.effect(() => {
         try {
-          const built = createHostService(host, config)
+          // Production authorization cannot be replaced by a legacy resolver from config.
+          const built = createHostService(host, {
+            ...config,
+            userActionResolver: capabilities.resolver,
+            resultAcceptanceResolver: resultAcceptanceCapability.resolver,
+            analysisRevisionResolver: analysisRevisionCapability.resolver,
+          })
+          activeService = built.service
+          resolveLiveAgent = async (id) => (await host.sessionController.resolveAgent(id))?.agent ?? null
+          // 同步身份桥：动态读 host.get('agents')；attach 时 host 是已注入依赖的 scope。
+          resolveLiveAgentSync = createLiveAgentLookup(host)
           holder.service = built.service
           holder.gateway = built.gateway
           holder.reason = null
@@ -358,6 +497,9 @@ export function apply(ctx, config = {}) {
           child.logger?.warn?.(`central-agent: ${holder.reason}`)
         }
         return () => {
+          activeService = null
+          resolveLiveAgent = async () => null
+          resolveLiveAgentSync = () => null
           holder.gateway?.dispose?.()
           holder.gateway = null
           holder.service = null
@@ -367,14 +509,12 @@ export function apply(ctx, config = {}) {
     }
 
     const missing = missingHostServices(child)
-    if (missing.length === 0) {
-      attach(child)
-    } else {
-      holder.reason = `缺少 Host 服务：${missing.join(', ')}`
-      child.inject(REQUIRED_HOST_SERVICES, (host) => {
-        if (missingHostServices(host).length > 0) return
-        attach(host)
-      })
-    }
+    if (missing.length > 0) holder.reason = `缺少 Host 服务：${missing.join(', ')}`
+    // Always enter the declared dependency scope, including when services are already active.
+    // Presence via get() does not authorize direct Cordis service property access.
+    child.inject(REQUIRED_HOST_SERVICES, (host) => {
+      if (missingHostServices(host).length > 0) return
+      attach(host)
+    })
   })
 }

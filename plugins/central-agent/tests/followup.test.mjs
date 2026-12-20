@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
-import { analysisReportText, createHarness, promptText, reviewVerdictText } from './helpers.mjs'
+import { analysisReportText, createFakeGateway, createHarness, promptText, reviewVerdictText } from './helpers.mjs'
 
 const followupRequestId = (taskId, messageId) => `${taskId}:followup:${messageId}`
 
@@ -349,4 +349,86 @@ test('补充内容只保存摘要与元数据，不把长正文/执行日志写�
   const message = (await h.service.getTask(task.id)).followups[0]
   assert.ok(message.summary.length <= 200, '中枢只保留摘要')
   assert.equal(message.contentLength, content.length)
+})
+
+test('expectedHubBinding：匹配才接纳；不一致/显式 null/畸形 fail closed 且零 gateway 副作用', async (t) => {
+  const { h, task } = await dispatchedHarness(t)
+  await h.store.mutate((state) => {
+    state.hubBindings ??= {}
+    state.hubBindings[task.id] = { sessionId: 'hub-A', boundAt: 'b1' }
+  })
+  const prompts = h.gateway.calls.prompt.length
+
+  // 1) 匹配：正常接纳（guard 是命令接纳线性化点）。
+  const admitted = await h.service.addFollowup(
+    task.id,
+    { messageId: 'f-guard-ok', content: '补充：guard 匹配。' },
+    { expectedHubBinding: { sessionId: 'hub-A', boundAt: 'b1' } },
+  )
+  assert.equal(admitted.outcome, 'admitted')
+  assert.equal(h.gateway.calls.prompt.length, prompts + 1)
+
+  // 2) 不一致：首写事务内拒绝——不建消息、不写 task.messageIds、不调用 gateway。
+  const before = await h.store.read()
+  await assert.rejects(
+    h.service.addFollowup(
+      task.id,
+      { messageId: 'f-guard-race', content: '补充：绑定已变。' },
+      { expectedHubBinding: { sessionId: 'hub-A', boundAt: 'b2' } },
+    ),
+    (error) => error?.code === 'hub/binding-changed',
+  )
+  const after = await h.store.read()
+  assert.equal(after.messages['f-guard-race'], undefined, 'guard 拒绝时不落消息')
+  assert.deepEqual(after.tasks[task.id].messageIds, before.tasks[task.id].messageIds)
+  assert.equal(h.gateway.calls.prompt.length, prompts + 1, 'guard 拒绝时零 gateway 副作用')
+
+  // 3) 显式 null / 畸形 expected：fail closed（不是 no-op），也不产生副作用。
+  await assert.rejects(
+    h.service.addFollowup(task.id, { messageId: 'f-guard-null', content: 'x' }, { expectedHubBinding: null }),
+    (error) => error?.code === 'hub/binding-expected-invalid',
+  )
+  await assert.rejects(
+    h.service.addFollowup(task.id, { messageId: 'f-guard-shape', content: 'x' }, { expectedHubBinding: { sessionId: '' } }),
+    (error) => error?.code === 'hub/binding-expected-invalid',
+  )
+  assert.equal(h.gateway.calls.prompt.length, prompts + 1)
+
+  // 约定澄清：fail closed 只针对**显式** expectedHubBinding:null；options 本身为 null/undefined 是 legacy（不启用 guard）。
+  const legacyOptions = await h.service.addFollowup(
+    task.id,
+    { messageId: 'f-guard-legacy-options', content: 'legacy options' },
+    null,
+  )
+  assert.equal(legacyOptions.outcome, 'admitted')
+  assert.equal(h.gateway.calls.prompt.length, prompts + 2)
+})
+
+test('guard 通过后被接管：已接纳命令不撤销，延续事实（admitted）照常落盘', async (t) => {
+  const gateway = createFakeGateway()
+  const h = createHarness(t, { gateway })
+  const submitted = await h.service.submit({ workspace: h.workspace, description: '分析入口' })
+  const task = submitted.task
+  await h.store.mutate((state) => {
+    state.hubBindings ??= {}
+    state.hubBindings[task.id] = { sessionId: 'hub-A', boundAt: 'b1' }
+  })
+  // 宿主投递期间另一会话接管绑定：已接纳命令不能回滚，延续事实必须落盘。
+  const realPrompt = gateway.prompt.bind(gateway)
+  gateway.prompt = async (request) => {
+    await h.store.mutate((state) => {
+      state.hubBindings[task.id] = { sessionId: 'hub-B', boundAt: 'b2' }
+    })
+    return realPrompt(request)
+  }
+
+  const result = await h.service.addFollowup(
+    task.id,
+    { messageId: 'f-guard-continue', content: '补充：接管后仍应落盘。' },
+    { expectedHubBinding: { sessionId: 'hub-A', boundAt: 'b1' } },
+  )
+  assert.equal(result.outcome, 'admitted')
+  const state = await h.store.read()
+  assert.equal(state.messages['f-guard-continue'].status, 'admitted', '延续事实必须落盘')
+  assert.equal(state.hubBindings[task.id].sessionId, 'hub-B', '不覆盖接管方绑定')
 })

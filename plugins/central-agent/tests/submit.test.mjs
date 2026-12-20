@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createHarness, createTempDir } from './helpers.mjs'
+import { createFakeGateway, createHarness, createTempDir } from './helpers.mjs'
 
 test('submit 创建独立只读分析会话，并持久化宿主实际返回的会话 ID', async (t) => {
   const h = createHarness(t)
@@ -168,4 +168,99 @@ test('宿主无法确认 read-only 生效时 fail closed：不投递分析请求
   // 宿主返回的会话身份已持久化，但没有投递任何请求。
   assert.equal(result.task.analysis.sessionId, 'host-session-1')
   assert.equal(h.gateway.calls.prompt.length, 0)
+})
+
+test('既有任务 submit 绑定 guard：requireBound 后改 owner，零 attempt/零 gateway、澄清路径零状态修改', async (t) => {
+  const h = createHarness(t)
+  // 1) 待澄清任务 → #dispatch 首写 guard。
+  const clarified = await h.service.submit({ description: '先记录待澄清需求' })
+  assert.equal(clarified.outcome, 'clarification_required')
+  const clarifyTaskId = clarified.task.id
+  await h.store.mutate((state) => {
+    state.hubBindings ??= {}
+    state.hubBindings[clarifyTaskId] = { sessionId: 'hub-A', boundAt: 'b1' }
+  })
+  const beforeDispatch = await h.store.read()
+  const creates = h.gateway.calls.create.length
+  await assert.rejects(
+    h.service.submit(
+      { taskId: clarifyTaskId, description: '澄清后派发', workspace: h.workspace },
+      { expectedHubBinding: { sessionId: 'hub-A', boundAt: 'changed' } },
+    ),
+    (error) => error?.code === 'hub/binding-changed',
+  )
+  const afterDispatch = await h.store.read()
+  assert.deepEqual(afterDispatch.tasks[clarifyTaskId], beforeDispatch.tasks[clarifyTaskId], 'dispatch guard 拒绝时任务零状态修改')
+  assert.deepEqual(afterDispatch.attempts, beforeDispatch.attempts, 'dispatch guard 拒绝时零 attempt')
+  assert.equal(h.gateway.calls.create.length, creates, 'dispatch guard 拒绝时零 gateway')
+
+  // 2) 已派发任务指向其他工作区 → #clarify 首写 guard（跨工作区分支必须同样受控）。
+  const dispatched = await h.service.submit({ workspace: h.workspace, description: '分析入口' })
+  const dispatchedId = dispatched.task.id
+  await h.store.mutate((state) => {
+    state.hubBindings[dispatchedId] = { sessionId: 'hub-A', boundAt: 'b1' }
+  })
+  const other = createTempDir(t)
+  const beforeCross = await h.store.read()
+  const notificationsBefore = beforeCross.notifications?.length ?? 0
+  await assert.rejects(
+    h.service.submit(
+      { taskId: dispatchedId, description: '改指向其他工作区', workspace: other },
+      { expectedHubBinding: { sessionId: 'hub-A', boundAt: 'b2' } },
+    ),
+    (error) => error?.code === 'hub/binding-changed',
+  )
+  const afterCross = await h.store.read()
+  assert.deepEqual(afterCross.tasks[dispatchedId], beforeCross.tasks[dispatchedId], '跨工作区 clarify guard 拒绝时零状态修改')
+  assert.equal(afterCross.notifications?.length ?? 0, notificationsBefore, '跨工作区 clarify guard 拒绝时零通知')
+
+  // 3) 显式 null/畸形 expected 在任何读写前 fail closed。
+  const createsBeforeInvalid = h.gateway.calls.create.length
+  await assert.rejects(
+    h.service.submit({ taskId: clarifyTaskId, description: 'x', workspace: h.workspace }, { expectedHubBinding: null }),
+    (error) => error?.code === 'hub/binding-expected-invalid',
+  )
+  await assert.rejects(
+    h.service.submit({ taskId: clarifyTaskId, description: 'x', workspace: h.workspace }, { expectedHubBinding: { sessionId: '' } }),
+    (error) => error?.code === 'hub/binding-expected-invalid',
+  )
+  assert.equal(h.gateway.calls.create.length, createsBeforeInvalid, '非法 expected 零 gateway')
+
+  // 4) 匹配 guard：正常派发。
+  const createsBeforeDispatch = h.gateway.calls.create.length
+  const ok = await h.service.submit(
+    { taskId: clarifyTaskId, description: '澄清后派发', workspace: h.workspace },
+    { expectedHubBinding: { sessionId: 'hub-A', boundAt: 'b1' } },
+  )
+  assert.equal(ok.outcome, 'dispatched')
+  assert.equal(ok.task.id, clarifyTaskId)
+  assert.equal(h.gateway.calls.create.length, createsBeforeDispatch + 1)
+})
+
+test('既有任务 submit guard 通过后被接管：派发延续事实照常落盘，不覆盖接管方绑定', async (t) => {
+  const gateway = createFakeGateway()
+  const h = createHarness(t, { gateway })
+  const clarified = await h.service.submit({ description: '先记录待澄清需求' })
+  const taskId = clarified.task.id
+  await h.store.mutate((state) => {
+    state.hubBindings ??= {}
+    state.hubBindings[taskId] = { sessionId: 'hub-A', boundAt: 'b1' }
+  })
+  const realCreate = gateway.createSession.bind(gateway)
+  gateway.createSession = async (request) => {
+    await h.store.mutate((state) => {
+      state.hubBindings[taskId] = { sessionId: 'hub-B', boundAt: 'b2' }
+    })
+    return realCreate(request)
+  }
+  const result = await h.service.submit(
+    { taskId, description: '澄清后派发', workspace: h.workspace },
+    { expectedHubBinding: { sessionId: 'hub-A', boundAt: 'b1' } },
+  )
+  assert.equal(result.outcome, 'dispatched')
+  const state = await h.store.read()
+  assert.equal(state.tasks[taskId].status, 'analysis_running', '派发延续事实必须落盘')
+  const attempts = Object.values(state.attempts).filter((attempt) => attempt.taskId === taskId)
+  assert.equal(attempts.length, 1, '分析 attempt 落盘')
+  assert.equal(state.hubBindings[taskId].sessionId, 'hub-B', '不覆盖接管方绑定')
 })

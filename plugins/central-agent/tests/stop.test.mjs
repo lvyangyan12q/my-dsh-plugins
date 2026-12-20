@@ -532,3 +532,96 @@ test('停止落在投递在途时：任务不会被留成运行中，已投递�
     assert.equal(message.status, 'superseded', '停止后已投递的分析请求标记为已取代')
   }
 })
+
+test('expectedHubBinding 入口 guard：requestStop 不匹配/显式 null/畸形均 fail closed 且零宿主副作用', async (t) => {
+  const h = createHarness(t)
+  const { task } = await runningAnalysis(h)
+  await h.store.mutate((state) => {
+    state.hubBindings ??= {}
+    state.hubBindings[task.id] = { sessionId: 'hub-A', boundAt: 'b1' }
+  })
+  const cancels = h.gateway.calls.cancel.length
+  const before = await h.store.read()
+
+  await assert.rejects(
+    h.service.stopTask(task.id, { reason: '并发接管' }, { expectedHubBinding: { sessionId: 'hub-A', boundAt: 'b2' } }),
+    (error) => error?.code === 'hub/binding-changed',
+  )
+  const after = await h.store.read()
+  assert.equal(after.tasks[task.id].status, before.tasks[task.id].status, '拒绝时不推进任务状态')
+  assert.equal(after.tasks[task.id].stopEpoch ?? 0, before.tasks[task.id].stopEpoch ?? 0, '拒绝时不推进 stopEpoch')
+  assert.equal(after.tasks[task.id].stop ?? null, null, '拒绝时不写 stopping 栅栏')
+  assert.equal(h.gateway.calls.cancel.length, cancels, '入口 guard 拒绝不得调用取消')
+
+  await assert.rejects(
+    h.service.stopTask(task.id, {}, { expectedHubBinding: null }),
+    (error) => error?.code === 'hub/binding-expected-invalid',
+  )
+  await assert.rejects(
+    h.service.stopTask(task.id, {}, { expectedHubBinding: { sessionId: '' } }),
+    (error) => error?.code === 'hub/binding-expected-invalid',
+  )
+  assert.equal(h.gateway.calls.cancel.length, cancels)
+
+  // 约定澄清：fail closed 只针对**显式** expectedHubBinding:null；options 本身为 null/undefined 是 legacy（不启用 guard）。
+  const legacyOptions = await h.service.stopTask(task.id, { reason: 'legacy options' }, null)
+  assert.ok(['stopped', 'stopping', 'stop_failed'].includes(legacyOptions.outcome))
+})
+
+test('verifyStop 仅在传入 guard 时做 no-op 校验：不匹配 fail closed 且不执行宿主核实；HTTP 路径不启用 guard', async (t) => {
+  const h = createHarness(t)
+  h.gateway.behavior.cancelLeavesRunning = true
+  const { task } = await runningAnalysis(h)
+  await h.store.mutate((state) => {
+    state.hubBindings ??= {}
+    state.hubBindings[task.id] = { sessionId: 'hub-A', boundAt: 'b1' }
+  })
+  const stopped = await h.service.stopTask(
+    task.id,
+    { reason: '用户停止' },
+    { expectedHubBinding: { sessionId: 'hub-A', boundAt: 'b1' } },
+  )
+  assert.equal(stopped.outcome, 'stopping')
+
+  const inspects = h.gateway.calls.inspect.length
+  const cancels = h.gateway.calls.cancel.length
+  await h.store.mutate((state) => {
+    state.hubBindings[task.id] = { sessionId: 'hub-B', boundAt: 'b2' }
+  })
+  await assert.rejects(
+    h.service.verifyStop(task.id, {}, { expectedHubBinding: { sessionId: 'hub-A', boundAt: 'b1' } }),
+    (error) => error?.code === 'hub/binding-changed',
+  )
+  assert.equal(h.gateway.calls.inspect.length, inspects, 'guard 拒绝前不得调用宿主核实')
+  assert.equal(h.gateway.calls.cancel.length, cancels, 'guard 拒绝前不得再次取消')
+
+  // HTTP/面板（第三参 undefined）不启用 guard、也不额外落盘：仍按 legacy 语义核实。
+  const legacy = await h.service.verifyStop(task.id, {})
+  assert.ok(['stopped', 'stopping', 'stop_failed'].includes(legacy.outcome))
+})
+
+test('guard 通过后被接管：requestStop 的取消与停止结果照常落盘（不撤销已接纳命令）', async (t) => {
+  const h = createHarness(t)
+  const { task } = await runningAnalysis(h)
+  await h.store.mutate((state) => {
+    state.hubBindings ??= {}
+    state.hubBindings[task.id] = { sessionId: 'hub-A', boundAt: 'b1' }
+  })
+  const realCancel = h.gateway.cancelSession.bind(h.gateway)
+  h.gateway.cancelSession = async (request) => {
+    await h.store.mutate((state) => {
+      state.hubBindings[task.id] = { sessionId: 'hub-B', boundAt: 'b2' }
+    })
+    return realCancel(request)
+  }
+
+  const result = await h.service.stopTask(
+    task.id,
+    { reason: '用户停止' },
+    { expectedHubBinding: { sessionId: 'hub-A', boundAt: 'b1' } },
+  )
+  assert.ok(['stopped', 'stopping', 'stop_failed'].includes(result.outcome))
+  const state = await h.store.read()
+  assert.equal(state.tasks[task.id].status, result.outcome, '停止结果延续事实必须落盘')
+  assert.equal(state.hubBindings[task.id].sessionId, 'hub-B', '不覆盖接管方绑定')
+})

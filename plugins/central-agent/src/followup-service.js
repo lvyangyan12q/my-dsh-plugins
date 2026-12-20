@@ -26,6 +26,7 @@ import { appendHistory } from './history.js'
 import { parseExecutionQuestion, parseFollowupAck } from './followup-parser.js'
 import { buildFollowupPrompt } from './prompts.js'
 import { assertDispatchAllowed } from './stop-epoch.js'
+import { assertExpectedHubBinding, normalizeExpectedHubBinding } from './hub-binding.js'
 
 export const FOLLOWUP_KINDS = Object.freeze(['supplement', 'correction', 'answer'])
 
@@ -144,10 +145,16 @@ export function createFollowupService({
   /**
    * 提交对已有任务的补充/纠正/回答。
    * @param {{ taskId: string, messageId?: string, content: string, kind?: string, questionId?: string }} input
+   * @param {{ expectedHubBinding?: object | null }} [options] 中枢门面传入的绑定 guard
+   *   （命令接纳线性化点）。`options` 本身为 `null`/`undefined` 或未给 `expectedHubBinding`
+   *   均为 legacy/HTTP 路径（不启用 guard）；只有**显式** `expectedHubBinding: null`
+   *   或畸形值才 fail closed。
    * @returns {Promise<{ outcome: 'admitted'|'duplicate'|'delivery_failed', message: object, taskId: string,
    *   duplicateReason?: string, error?: object }>}
    */
-  async function submitFollowup(input = {}) {
+  async function submitFollowup(input = {}, options = {}) {
+    // 显式 null/畸形 expected 必须 fail closed，且要在任何 store/gateway 副作用之前。
+    const expectedHubBinding = normalizeExpectedHubBinding(options?.expectedHubBinding)
     if (!nonEmptyString(input.taskId)) {
       throw new BadRequestError('task-id-required', '补充要求需要 taskId', { details: { field: 'taskId' } })
     }
@@ -181,7 +188,10 @@ export function createFollowupService({
     const summary = summarize(content)
 
     // 原子认领：去重、状态校验与 saved 落盘都在同一串行化写事务内完成。
+    // 绑定 guard 位于该事务第一行：guard 通过即“命令接纳”的线性化点；不一致时整个
+    // mutate reject，不写消息、不产生 deliveryClaim，也不会触发任何 gateway 副作用。
     const claim = await store.mutate((state) => {
+      assertExpectedHubBinding(state, taskId, expectedHubBinding)
       const task = state.tasks[taskId]
       if (!task) throw new NotFoundError('task-not-found', `未知任务：${taskId}`, { details: { taskId } })
 
@@ -531,83 +541,126 @@ export function createFollowupService({
    * 解析执行会话输出中的 `followup-ack`，把已见消息推进到 processed。
    * 没有 seen 证据的回执只进历史，不跳过证据链。
    */
-  async function recordAcknowledgements(attempt, finalText) {
+  /**
+   * 在调用方已有的 store.mutate 草稿内推进 ack（不自行开事务/不重复写）。
+   * 只接受与本 attempt/task 绑定、且已 seen 的消息；ack 是消息自身证据，不用于归属回合。
+   * @param {object} state store 草稿
+   * @param {object} attempt
+   * @param {string} finalText
+   * @param {string} at
+   * @returns {{ advanced: string[], ignored: object[] }}
+   */
+  function applyAcknowledgements(state, attempt, finalText, at) {
     const ack = parseFollowupAck(finalText)
-    if (!ack) return { advanced: [], ignored: [] }
-    const at = clock.now()
     const advanced = []
     const ignored = []
-    await store.mutate((state) => {
-      for (const messageId of ack.handled) {
-        const message = state.messages[messageId]
-        if (
-          !isGradedMessage(message) ||
-          message.taskId !== attempt.taskId ||
-          message.attemptId !== attempt.id
-        ) {
-          ignored.push({ id: messageId, reason: 'unknown-message' })
-          appendHistory(
-            state,
-            historyEntry({
-              kind: 'ack-unknown-message',
-              taskId: attempt.taskId,
-              attemptId: attempt.id,
-              sessionId: attempt.sessionId,
-              at,
-              summary: messageId,
-            }),
-          )
-          continue
-        }
-        if (message.status === MESSAGE_STATES.PROCESSED) continue
-        if (message.status === MESSAGE_STATES.SEEN) {
-          advanceMessageRecord(message, MESSAGE_STATES.PROCESSED, {
-            at,
-            by: 'execution-session',
-            evidence: { kind: 'followup-ack' },
-          })
-          advanced.push(messageId)
-          continue
-        }
-        ignored.push({ id: messageId, reason: 'evidence-missing', status: message.status })
+    if (!ack) return { advanced, ignored }
+    for (const messageId of ack.handled) {
+      const message = state.messages?.[messageId]
+      if (
+        !isGradedMessage(message) ||
+        message.taskId !== attempt.taskId ||
+        message.attemptId !== attempt.id
+      ) {
+        ignored.push({ id: messageId, reason: 'unknown-message' })
         appendHistory(
           state,
           historyEntry({
-            kind: 'ack-without-seen',
+            kind: 'ack-unknown-message',
             taskId: attempt.taskId,
             attemptId: attempt.id,
             sessionId: attempt.sessionId,
-            requestId: message.requestId,
             at,
-            summary: message.summary,
+            summary: messageId,
           }),
         )
+        continue
       }
-      const task = state.tasks[attempt.taskId]
-      if (task) task.updatedAt = at
-    })
+      if (message.status === MESSAGE_STATES.PROCESSED) continue
+      if (message.status === MESSAGE_STATES.SEEN) {
+        advanceMessageRecord(message, MESSAGE_STATES.PROCESSED, {
+          at,
+          by: 'execution-session',
+          evidence: { kind: 'followup-ack' },
+        })
+        advanced.push(messageId)
+        continue
+      }
+      ignored.push({ id: messageId, reason: 'evidence-missing', status: message.status })
+      appendHistory(
+        state,
+        historyEntry({
+          kind: 'ack-without-seen',
+          taskId: attempt.taskId,
+          attemptId: attempt.id,
+          sessionId: attempt.sessionId,
+          requestId: message.requestId,
+          at,
+          summary: message.summary,
+        }),
+      )
+    }
+    const task = state.tasks?.[attempt.taskId]
+    if (task) task.updatedAt = at
+    return { advanced, ignored }
+  }
+
+  /**
+   * 解析执行会话输出中的 `followup-ack`，把已见消息推进到 processed。
+   * 没有 seen 证据的回执只进历史，不跳过证据链；无 ack 时不写盘。
+   */
+  async function recordAcknowledgements(attempt, finalText) {
+    if (!parseFollowupAck(finalText)) return { advanced: [], ignored: [] }
+    const at = clock.now()
+    const acknowledged = await store.mutate((state) => applyAcknowledgements(state, attempt, finalText, at))
     const state = await store.read()
     return {
-      advanced,
-      ignored,
-      messages: advanced.map((id) => followupMessageView(state.messages[id])).filter(Boolean),
+      ...acknowledged,
+      messages: acknowledged.advanced.map((id) => followupMessageView(state.messages[id])).filter(Boolean),
     }
   }
 
   /**
    * 执行会话在回合结束时提出问题：记录待回答问题，保持执行尝试运行，等待用户回复。
-   * @returns {Promise<{ questionId: string, taskId: string } | null>}
+   *
+   * 事件身份：宿主每次回合结束都带 `requestId`（host-gateway 的 `#emit`），恢复流程也用
+   * `attempt.requestId` 重放同一回合事实（execution-reconciliation 的 `resumeTurn`）。
+   * 因此 `(attemptId, requestId)` 是“同一提问事件”的可靠身份：同身份重放不重复记录问题
+   * （也不重复挂起/通知），并把回合认领状态复位为 running（否则用户无法回答）；不同
+   * requestId 视为新事件，正常记录。缺少 requestId 时无法证明是同一事件，此时**不按问题
+   * 文本合并**，保持原有记录行为（已知缺口，见交付报告）。
+   * @param {object} attempt
+   * @param {string} finalText
+   * @param {{ requestId?: string | null }} [identity]
+   * @returns {Promise<{ questionId: string, taskId: string, duplicate: boolean } | null>}
    */
-  async function recordQuestionFromText(attempt, finalText) {
+  async function recordQuestionFromText(attempt, finalText, identity = {}) {
     const question = parseExecutionQuestion(finalText)
     if (!question) return null
+    const requestId = nonEmptyString(identity?.requestId) ? identity.requestId.trim() : null
     const at = clock.now()
     const questionId = typeof ids?.question === 'function' ? ids.question() : `question-${Date.now()}-${Math.random()}`
-    await store.mutate((state) => {
+    const created = await store.mutate((state) => {
+      // 同一 attempt + 同一 requestId 的提问事件重放：命中即视为重复事实，不再新增问题。
+      // 注意：调用方在认领回合时已把 attempt 置 processing；这里必须复位为 running，
+      // 否则重复问题虽消失，用户回答会被 attempt-not-accepting 拒绝。
+      if (requestId !== null) {
+        const replay = Object.values(state.questions ?? {}).find(
+          (record) => record
+            && record.taskId === attempt.taskId
+            && record.attemptId === attempt.id
+            && record.requestId === requestId,
+        )
+        if (replay) {
+          const replayAttempt = state.attempts[attempt.id]
+          if (replayAttempt && replayAttempt.status === 'processing') replayAttempt.status = 'running'
+          return { duplicate: true, questionId: replay.id }
+        }
+      }
       const currentAttempt = state.attempts[attempt.id]
       if (currentAttempt && currentAttempt.status === 'processing') currentAttempt.status = 'running'
       const task = state.tasks[attempt.taskId]
-      if (!task) return
+      if (!task) return { duplicate: false, questionId: null }
       if (!Array.isArray(task.questionIds)) task.questionIds = []
       task.questionIds.push(questionId)
       task.status = 'question_pending'
@@ -618,6 +671,7 @@ export function createFollowupService({
         taskId: attempt.taskId,
         attemptId: attempt.id,
         sessionId: attempt.sessionId,
+        requestId,
         question: question.question,
         options: question.options,
         status: 'pending',
@@ -626,11 +680,20 @@ export function createFollowupService({
         answerMessageId: null,
         answerSummary: null,
       }
+      return { duplicate: false, questionId }
     })
-    return { questionId, taskId: attempt.taskId }
+    if (!created.questionId) return null
+    return { questionId: created.questionId, taskId: attempt.taskId, duplicate: created.duplicate === true }
   }
 
-  return { submitFollowup, onSessionEvent, onTurnEnd, recordAcknowledgements, recordQuestionFromText }
+  return {
+    submitFollowup,
+    onSessionEvent,
+    onTurnEnd,
+    applyAcknowledgements,
+    recordAcknowledgements,
+    recordQuestionFromText,
+  }
 }
 
 function findMessageByRequest(state, requestId) {
@@ -689,6 +752,8 @@ export function questionView(record) {
     sessionId: record.sessionId ?? null,
     question: record.question,
     options: record.options ?? [],
+    // 事件身份：同一 (attemptId, requestId) 的重放不会重复挂起问题（旧记录可能为 null）。
+    requestId: record.requestId ?? null,
     status: record.status,
     createdAt: record.createdAt ?? null,
     answeredAt: record.answeredAt ?? null,

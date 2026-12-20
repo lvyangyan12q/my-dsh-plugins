@@ -220,15 +220,40 @@ export function createFakeVerifier({
 /**
  * 宿主侧“真实用户动作”注册表 fake。
  * 未注册的 actionId 一律返回 not ok；注册项可绑定 taskId / kind 以防跨任务复用。
+ *
+ * 两种模式（task-6）：
+ * - 默认 `capabilities:false`：legacy 测试路径，仅实现 `resolve`，并显式标记
+ *   `legacyTestOnly:true`（生产 resolver 不提供 `resolve`，审核层不会把 host 当 legacy 放行）。
+ * - `capabilities:true`：模拟真实 Host 的 `capabilities.consume`：注册时可冻结 binding，
+ *   消费要求与请求 binding 精确相等（顺序无关、集合不得子集/超集），单次消费。
+ * `onConsume` 钩子用于在“已通过来源校验、尚未标记消费/返回”之间注入并发变化（TOCTOU 用例）。
  */
-export function createUserActionResolver({ actor = 'user:test' } = {}) {
+export function createUserActionResolver({ actor = 'user:test', capabilities = false, onConsume = null } = {}) {
   const actions = new Map()
   const calls = []
-  return {
+  const consumed = new Set()
+  const sameSet = (left, right) =>
+    Array.isArray(left) &&
+    Array.isArray(right) &&
+    left.length === right.length &&
+    left.every((item) => right.includes(item))
+  const sameBinding = (left, right) =>
+    Boolean(left) &&
+    Boolean(right) &&
+    left.kind === right.kind &&
+    left.taskId === right.taskId &&
+    left.planVersion === right.planVersion &&
+    left.planDigest === right.planDigest &&
+    left.scopeSummary === right.scopeSummary &&
+    sameSet(left.workspaces, right.workspaces) &&
+    sameSet(left.subtaskIds ?? [], right.subtaskIds ?? [])
+  const resolver = {
     actions,
     calls,
-    register(actionId, { taskId = null, kind = 'plan-approval' } = {}) {
-      actions.set(actionId, { actionId, taskId, kind })
+    consumedActions: consumed,
+    legacyTestOnly: true,
+    register(actionId, { taskId = null, kind = 'plan-approval', binding = null, hubSessionId = null } = {}) {
+      actions.set(actionId, { actionId, taskId, kind, binding, hubSessionId })
       return actionId
     },
     async resolve(request) {
@@ -240,4 +265,30 @@ export function createUserActionResolver({ actor = 'user:test' } = {}) {
       return { ok: true, actor, actionId: request.actionId }
     },
   }
+  if (capabilities) {
+    resolver.capabilities = {
+      kinds: ['plan-approval'],
+      async consume(request) {
+        calls.push({ surface: 'consume', ...clone(request) })
+        const found = actions.get(request?.actionId)
+        if (!found) return { ok: false, reason: 'unknown-action' }
+        if (consumed.has(request.actionId)) return { ok: false, reason: 'already-consumed' }
+        if (found.taskId && found.taskId !== request.taskId) return { ok: false, reason: 'task-mismatch' }
+        if (found.kind && found.kind !== request.kind) return { ok: false, reason: 'kind-mismatch' }
+        if (typeof onConsume === 'function') await onConsume(request)
+        const frozen = found.binding ?? request.binding
+        if (!sameBinding(frozen, request.binding)) return { ok: false, reason: 'binding-mismatch' }
+        consumed.add(request.actionId)
+        return {
+          ok: true,
+          actor,
+          binding: clone(frozen),
+          consumedAt: new Date().toISOString(),
+          // 归属是可信能力单独冻结的字段，不混入业务 binding。
+          hubSessionId: found.hubSessionId ?? null,
+        }
+      },
+    }
+  }
+  return resolver
 }

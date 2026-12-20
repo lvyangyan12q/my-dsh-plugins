@@ -25,9 +25,11 @@ import { createFakeVerifier, createUserActionResolver } from './fake-git.mjs'
 import { commitAll, git, gitAvailable, makeRepo } from './fixtures.mjs'
 import {
   analysisReportText,
+  createAcceptanceToolkit,
   createFakeClock,
   createFakeGateway,
   createFakeIds,
+  createResultAcceptanceCapability,
   implementationReportText,
   promptText,
   reopenService,
@@ -86,7 +88,8 @@ function samePath(a, b) {
 
 /**
  * 验收 harness：真实 git 端口 + fake 会话网关/时钟/标识/用户动作 + 临时数据目录。
- * 与 tests/helpers.mjs 的 createHarness 同构，但工作区由调用方提供的真实仓库决定。
+ * 与 tests/helpers.mjs 的 createHarness 同构，但工作区由调用方提供的真实仓库决定；
+ * 验收辅助（结果 binding 派生 + 本地单次确认能力）复用 helpers 的 createAcceptanceToolkit。
  */
 function createAcceptanceHarness(t, { verification = null, gateway = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ca-accept-data-'))
@@ -95,6 +98,7 @@ function createAcceptanceHarness(t, { verification = null, gateway = null } = {}
     rmSync(dir, { recursive: true, force: true })
     rmSync(worktreeRoot, { recursive: true, force: true })
   })
+  const resultAcceptanceCapability = createResultAcceptanceCapability()
   const deps = {
     store: createTaskStore({ dir }),
     gateway: gateway ?? createFakeGateway(),
@@ -103,22 +107,14 @@ function createAcceptanceHarness(t, { verification = null, gateway = null } = {}
     git: createGitWorktreeProxy(t),
     worktreeRoot,
     userActionResolver: createUserActionResolver(),
+    resultAcceptanceResolver: resultAcceptanceCapability.resolver,
     implementationSandboxMode: 'workspace-write',
     integrationVerification: verification,
     notificationMergeWindowMs: 0,
   }
   const service = new CentralAgentService(deps)
-  let actionSeq = 0
-  const registerAction = (kind, taskId, actionId = `${kind}-action-${++actionSeq}`) => {
-    deps.userActionResolver.register(actionId, { taskId, kind })
-    return actionId
-  }
-  // 模拟用户点击「验收」：登记 `kind:'acceptance'` 的可信动作后再调用服务。
-  const accept = (taskId, { note = null, actionId = null } = {}) => {
-    const id = actionId ?? registerAction('acceptance', taskId)
-    return service.acceptResult(taskId, { actionId: id, note })
-  }
-  return { ...deps, dir, worktreeRoot, service, registerAction, accept }
+  const acceptance = createAcceptanceToolkit({ service, deps, capability: resultAcceptanceCapability })
+  return { ...deps, dir, worktreeRoot, service, resultAcceptanceCapability, ...acceptance }
 }
 
 /**

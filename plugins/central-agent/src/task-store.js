@@ -110,9 +110,14 @@ export function createTaskStore({ dir } = {}) {
     return loading
   }
 
-  async function persistNow() {
+  /**
+   * 把一份状态快照原子写入 `state.json`（tmp + rename）。调用方传入要落盘的快照，
+   * 而不是读取模块级 `data`：提交语义要求“落盘成功才发布内存状态”。
+   * @param {object} snapshot 要持久化的完整状态快照
+   */
+  async function persistNow(snapshot) {
     await mkdir(root, { recursive: true })
-    const body = JSON.stringify(data, null, 2)
+    const body = JSON.stringify(snapshot, null, 2)
     const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`
     try {
       await writeFile(tmp, body, 'utf8')
@@ -129,8 +134,14 @@ export function createTaskStore({ dir } = {}) {
   }
 
   /**
-   * 串行化的读-改-写：mutator 在状态草稿上同步修改，成功后才原子落盘。
-   * mutator 抛错时状态不变。
+   * 串行化的读-改-写：mutator 在状态草稿上同步修改，草稿原子落盘（rename）成功后
+   * 才发布为内存状态。
+   *
+   * 提交语义：
+   * - mutate resolve ⇒ 本次修改已持久化（`read()` 立即返回它）；
+   * - 写盘失败 ⇒ mutate reject 且内存状态不变（失败草稿被丢弃，`read()` 仍是最后一次
+   *   成功落盘的快照）；后续 mutate 从该快照继续，不会携带失败草稿；
+   * - mutator 必须同步：返回值原样透传，失败后写入链继续可用。
    * @template T
    * @param {(draft: object) => T} mutator
    * @returns {Promise<T>}
@@ -140,8 +151,10 @@ export function createTaskStore({ dir } = {}) {
       await ready()
       const draft = clone(data)
       const result = mutator(draft)
+      // 先落盘、后发布：旧实现先 `data = draft` 再持久化，写盘 reject 时内存已变更，
+      // 会让 read() 看到失败的草稿并被后续成功写入静默持久化。
+      await persistNow(draft)
       data = draft
-      await persistNow()
       return result
     })
     // 一次失败不能让后续写入永久失败。

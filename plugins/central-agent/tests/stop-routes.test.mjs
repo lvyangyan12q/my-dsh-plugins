@@ -84,3 +84,40 @@ test('未处于停止状态的任务恢复请求返回 409 task-not-stopped', as
   assert.equal(response.status, 409)
   assert.equal((await response.json()).code, 'task-not-stopped')
 })
+
+test('HTTP 路由不传 expectedHubBinding：stop/stop-verify 走 legacy 路径（无额外写、无 guard）', async (t) => {
+  const h = createHarness(t)
+  const seen = []
+  const spy = new Proxy(h.service, {
+    get(target, prop) {
+      if (prop === 'stopTask' || prop === 'verifyStop') {
+        return async (...args) => {
+          seen.push({ method: prop, argc: args.length, options: args[2] })
+          return Reflect.get(target, prop, target).call(target, ...args)
+        }
+      }
+      const value = Reflect.get(target, prop, target)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+  const registry = createFakeFetchRegistry()
+  const dispose = registerRoutes(registry, spy)
+  t.after(() => dispose())
+  const submitted = await h.service.submit({ workspace: h.workspace, description: '分析入口文件' })
+  const task = submitted.task
+
+  const stopResponse = await registry.invoke('POST', '/api/central-agent/stop', {
+    taskId: task.id,
+    reason: '用户要求停止',
+  })
+  assert.equal(stopResponse.status, 200)
+  assert.equal((await stopResponse.json()).outcome, 'stopped')
+  const verifyResponse = await registry.invoke('POST', '/api/central-agent/stop-verify', { taskId: task.id })
+  assert.equal(verifyResponse.status, 200)
+
+  assert.deepEqual(seen.map((call) => call.method), ['stopTask', 'verifyStop'])
+  for (const call of seen) {
+    assert.equal(call.argc, 2, 'HTTP 路由只传 taskId/input，不传第三参')
+    assert.equal(call.options, undefined, 'undefined = legacy，不启用 guard、不额外落盘')
+  }
+})

@@ -45,7 +45,15 @@ import { buildKnowledgeContext } from './context-pack.js'
 import { buildKnowledgeUsage, knowledgeUsageView } from './knowledge-usage.js'
 import { KnowledgeReuseCoordinator } from './reuse-verification.js'
 import { collectTaskKnowledgeEffects } from './knowledge-effect.js'
+import { assertExpectedHubBinding, normalizeExpectedHubBinding } from './hub-binding.js'
+import {
+  analysisRevisionRequestId,
+  deriveAnalysisRevisionSource,
+  isAnalysisRevisionAttempt,
+  sameAnalysisRevisionBinding,
+} from './analysis-revision.js'
 import { parseAnalysisReport, parseReviewVerdict } from './report-parser.js'
+import { parseExecutionQuestion } from './followup-parser.js'
 import {
   collectTaskFollowups,
   createFollowupService,
@@ -127,6 +135,222 @@ export function resolveSessionAttempt(state, sessionId) {
   return current ?? candidates.at(-1)
 }
 
+/**
+ * 严格解析网关提供的“本回合补充回执证据”（task-60 网关负责生成 followupTurnEvidence）。
+ *
+ * 只信这个字段里的文本/身份；payload.finalText 可能来自全局 lastAssistantText，未与
+ * 本 request/turn 绑定，不得用于解析报告、提问或回执。任何形状不符、身份不符、
+ * 与已记录的 seen turn 冲突都返回 null（fail closed，不消费任何业务产物）。
+ * @param {object | null} message `followup.onTurnEnd` 返回的消息视图
+ * @param {object} payload 回合结束 payload
+ * @returns {{ requestId: string, turn: number, finalText: string } | null}
+ */
+function resolveFollowupTurnEvidence(message, payload) {
+  const evidence = payload?.followupTurnEvidence
+  if (evidence === null || typeof evidence !== 'object' || Array.isArray(evidence)) return null
+  if (!nonEmptyString(evidence.requestId)) return null
+  if (!Number.isSafeInteger(evidence.turn) || evidence.turn < 0) return null
+  if (typeof evidence.finalText !== 'string') return null
+  // 消息必须处于宿主可见/已处理状态；失败态消息不获得完成回合处理权。
+  if (!message || !['admitted', 'seen', 'processed'].includes(message.status)) return null
+  // 证据必须指向本回合找到的补充消息；外来的 requestId 不是授权。
+  if (message.requestId !== evidence.requestId) return null
+  if (nonEmptyString(payload.requestId) && payload.requestId !== evidence.requestId) return null
+  // 与已记录的用户消息可见 turn 冲突：拒绝（避免把上一回合/后续回合文本当本回合）。
+  const seenTurn = seenTurnOf(message)
+  if (seenTurn !== null && seenTurn !== evidence.turn) return null
+  return { requestId: evidence.requestId, turn: evidence.turn, finalText: evidence.finalText }
+}
+
+/** 消息记录里宿主写入的 seen turn（无/非整数 → null）。 */
+function seenTurnOf(message) {
+  const transitions = Array.isArray(message?.transitions) ? message.transitions : []
+  for (let index = transitions.length - 1; index >= 0; index -= 1) {
+    const entry = transitions[index]
+    if (entry?.to !== 'seen') continue
+    const turn = entry?.evidence?.turn
+    return Number.isSafeInteger(turn) ? turn : null
+  }
+  return null
+}
+
+const REVIEW_QA_MAX_ITEMS = 8
+const REVIEW_QA_MAX_QUESTION_CHARS = 300
+const REVIEW_QA_MAX_ANSWER_CHARS = 300
+const REVIEW_QA_MAX_BUDGET_CHARS = 2400
+
+/** 截短问答摘录：只用于审查包预算，不改变“非全文”的定性。 */
+function clipReviewQaText(value, maxChars) {
+  const text = typeof value === 'string' ? value : ''
+  if (text.length <= maxChars) return { text, clipped: false }
+  return { text: `${text.slice(0, maxChars - 1)}…`, clipped: true }
+}
+
+/** 时间可用时明确问答先后；缺失/不可解析/顺序矛盾都如实降级，不据此断言。 */
+function reviewQaChronology(question, message) {
+  const points = [
+    ['提问记录', question.createdAt],
+    ['回答消息创建', message.createdAt],
+    ['问题标记已回答', question.answeredAt],
+    ['回答消息可见', message.seenAt],
+    ['回答消息已处理', message.processedAt],
+  ].filter(([, value]) => nonEmptyString(value))
+  if (points.length < 2) return '时间记录不足，无法确认先后'
+  const parsed = points.map(([label, value]) => ({ label, value, ms: Date.parse(value) }))
+  if (parsed.some((point) => Number.isNaN(point.ms))) {
+    return `可用时间记录：${points.map(([label, value]) => `${label}=${value}`).join('；')}；存在无法解析的时间，未据此判定先后`
+  }
+  const ordered = parsed.every((point, index) => index === 0 || parsed[index - 1].ms <= point.ms)
+  if (!ordered) {
+    return `时间记录顺序不一致：${parsed.map((point) => `${point.label}=${point.value}`).join('；')}；不据此确认先后`
+  }
+  return `可确认先后：${parsed.map((point) => `${point.label}(${point.value})`).join(' → ')}`
+}
+
+/**
+ * 回答是否在“报告登记”之前：只有回答消息处理时间与报告登记时间都存在、可解析，
+ * 且处理时间严格早于登记时间时，才给出可确认结论；同毫秒无法证明严格先后，
+ * 只能明确“无法区分”；晚于登记或时间缺失均如实表述。该时间不是用户提交时间。
+ */
+function reviewQaReportRelation(processedAt, reportCreatedAt) {
+  const label = '回答消息处理时间（不是用户提交时间）'
+  const processed = nonEmptyString(processedAt) ? Date.parse(processedAt) : Number.NaN
+  const report = nonEmptyString(reportCreatedAt) ? Date.parse(reportCreatedAt) : Number.NaN
+  if (Number.isNaN(processed) || Number.isNaN(report)) {
+    return `未知：缺少可解析的${label}或报告登记时间，无法判断回答是否在报告登记前`
+  }
+  if (processed < report) {
+    return `可确认：${label}(${processedAt}) 早于报告登记时间(${reportCreatedAt})，回答在报告登记前`
+  }
+  if (processed === report) {
+    return `无法区分先后：${label}(${processedAt}) 与报告登记时间(${reportCreatedAt}) 为同一时刻，不能证明严格先后；不称回答在报告登记前`
+  }
+  return `不能确认：${label}(${processedAt}) 晚于报告登记时间(${reportCreatedAt})，未知是否在报告登记前`
+}
+
+/**
+ * 默认分析审查包的“已答问题关联证据”有界白名单投影（task-62）。
+ *
+ * 只收：同一 task、同一 analysis attempt、问题 answered、回答消息 processed，
+ * 且 question.answerMessageId ↔ message.questionId 双向一致。只读面向 `getTask`
+ * 的持久化视图（摘要与状态），不读 outbox 全文、不读恢复记录、不扩自定义 scheduler。
+ * 两端身份（question.taskId / message.taskId / attemptId）缺失或冲突一律不展示并计数；
+ * 任何缺口都计数并在审查包中标注；投影缺失不代表用户没问过，也不保证审查通过。
+ *
+ * @param {{ followups?: {messages: object[], questions: object[]} | null, taskId?: string | null,
+ *   analysisAttemptId?: string | null, reportCreatedAt?: string | null }} [input]
+ * @returns {object} 有界投影（items/labels/limits/omitted/truncated）
+ */
+export function buildReviewQaEvidence({
+  followups = null,
+  taskId = null,
+  analysisAttemptId = null,
+  reportCreatedAt = null,
+} = {}) {
+  const messages = Array.isArray(followups?.messages) ? followups.messages : []
+  const questions = Array.isArray(followups?.questions) ? followups.questions : []
+  const messagesById = new Map(messages.map((message) => [message.id, message]))
+  const items = []
+  let missingAnswerEvidence = 0
+  let otherAttemptQuestions = 0
+  let identityMismatch = 0
+  for (const question of questions) {
+    if (!question || question.status !== 'answered') continue
+    // 两端身份缺失/冲突：不展示。question.taskId 与 taskId 必须都非空且相等。
+    if (!nonEmptyString(question.taskId) || question.taskId !== taskId) {
+      identityMismatch += 1
+      continue
+    }
+    if (!nonEmptyString(question.attemptId)) {
+      identityMismatch += 1
+      continue
+    }
+    if (question.attemptId !== analysisAttemptId) {
+      otherAttemptQuestions += 1
+      continue
+    }
+    const message = question.answerMessageId ? messagesById.get(question.answerMessageId) : null
+    if (!message) {
+      missingAnswerEvidence += 1
+      continue
+    }
+    // 回答端身份同样必须与问题端一致；缺失/冲突一律不展示。
+    if (
+      !nonEmptyString(message.taskId)
+      || message.taskId !== taskId
+      || !nonEmptyString(message.attemptId)
+      || message.attemptId !== analysisAttemptId
+    ) {
+      identityMismatch += 1
+      continue
+    }
+    const linked = Boolean(
+      message.messageKind === 'answer'
+        && message.questionId === question.id
+        && message.status === 'processed',
+    )
+    if (!linked) {
+      missingAnswerEvidence += 1
+      continue
+    }
+    const questionClip = clipReviewQaText(question.question, REVIEW_QA_MAX_QUESTION_CHARS)
+    const answerClip = clipReviewQaText(message.summary ?? question.answerSummary, REVIEW_QA_MAX_ANSWER_CHARS)
+    items.push({
+      questionId: question.id,
+      status: question.status,
+      askedAt: question.createdAt ?? null,
+      answeredAt: question.answeredAt ?? null,
+      questionText: questionClip.text,
+      questionClipped: questionClip.clipped,
+      answerMessageId: message.id,
+      answerStatus: message.status,
+      answerSummary: answerClip.text,
+      answerClipped: answerClip.clipped,
+      messageCreatedAt: message.createdAt ?? null,
+      seenAt: message.seenAt ?? null,
+      processedAt: message.processedAt ?? null,
+      chronologyText: reviewQaChronology(question, message),
+      reportRelationText: reviewQaReportRelation(message.processedAt ?? null, reportCreatedAt),
+    })
+  }
+  items.sort((left, right) => {
+    const leftAt = left.askedAt ?? ''
+    const rightAt = right.askedAt ?? ''
+    return leftAt === rightAt
+      ? String(left.questionId).localeCompare(String(right.questionId))
+      : String(leftAt).localeCompare(String(rightAt))
+  })
+  const shown = []
+  let usedChars = 0
+  let overLimit = 0
+  let overBudget = 0
+  for (const item of items) {
+    if (shown.length >= REVIEW_QA_MAX_ITEMS) {
+      overLimit += 1
+      continue
+    }
+    const size = item.questionText.length + item.answerSummary.length + 200
+    if (shown.length > 0 && usedChars + size > REVIEW_QA_MAX_BUDGET_CHARS) {
+      overBudget += 1
+      continue
+    }
+    shown.push(item)
+    usedChars += size
+  }
+  return {
+    items: shown,
+    count: items.length,
+    truncated: shown.length < items.length,
+    limits: {
+      maxItems: REVIEW_QA_MAX_ITEMS,
+      maxQuestionChars: REVIEW_QA_MAX_QUESTION_CHARS,
+      maxAnswerChars: REVIEW_QA_MAX_ANSWER_CHARS,
+      maxBudgetChars: REVIEW_QA_MAX_BUDGET_CHARS,
+    },
+    omitted: { otherAttemptQuestions, missingAnswerEvidence, identityMismatch, overLimit, overBudget },
+  }
+}
+
 export function taskTitle(description) {
   const firstLine = String(description ?? '')
     .split(/\r?\n/)[0]
@@ -134,7 +358,6 @@ export function taskTitle(description) {
   if (firstLine === '') return '未命名分析任务'
   return firstLine.length > 60 ? `${firstLine.slice(0, 60)}…` : firstLine
 }
-
 function reviewTitle(title) {
   const text = `审查：${String(title ?? '')}`.trim()
   return text.length > 60 ? `${text.slice(0, 60)}…` : text
@@ -172,6 +395,8 @@ export class CentralAgentService {
     git = null,
     worktreeRoot = null,
     userActionResolver = null,
+    resultAcceptanceResolver = null,
+    analysisRevisionResolver = null,
     implementationSandboxMode = null,
     implementationService = null,
     implementationReviewService = null,
@@ -206,6 +431,10 @@ export class CentralAgentService {
     this.inspector = inspector
     // 宿主真实用户动作校验端口：验收/知识维护等安全边界直接按它 fail closed。
     this.userActionResolver = userActionResolver
+    // task-66：结果验收的本地单次确认能力，只能由服务构造注入，不能由调用参数提供。
+    this.resultAcceptanceResolver = resultAcceptanceResolver
+    // task-72：修订动作的进程内单次授权；缺省 fail closed，调用参数不能提供。
+    this.analysisRevisionResolver = analysisRevisionResolver
     // 知识接入（票 21）：source 缺省时背景包降级为“无知识依据”，不阻塞任务派发。
     this.knowledge = normalizeKnowledgeConfig(knowledge)
     // 通知合并窗口：同一任务同一事件类型在窗口内合并，不逐条唤醒中枢。
@@ -321,6 +550,7 @@ export class CentralAgentService {
         git,
         verification: integrationVerification,
         userActionResolver,
+        resultAcceptanceResolver,
         queue: serialQueue,
         notify: (draft, event) => this.#notify(draft, event),
       })
@@ -422,8 +652,14 @@ export class CentralAgentService {
    * - `clarification_required`：目标/归属歧义，已记录待澄清问题，未派发；
    * - `attention_required`：派发过程中宿主端口失败或只读边界无法确认，未继续投递。
    * @param {{ workspace?: string, workspaces?: string[], description?: string, title?: string, taskId?: string, intent?: string }} input
+   * @param {{ expectedHubBinding?: object | null }} [options] 中枢门面传入的既有任务绑定 guard
+   *   （命令接纳线性化点）。`options` 本身为 `null`/`undefined` 或未给 `expectedHubBinding`
+   *   均为 legacy/HTTP 路径（不启用 guard）；只有显式 `expectedHubBinding: null`
+   *   或畸形值才 fail closed。新任务创建前无绑定，不受 guard 影响。
    */
-  async submit(input = {}) {
+  async submit(input = {}, options = {}) {
+    // 显式 null/畸形 expected 在任何读写之前 fail closed；undefined = legacy/新任务。
+    const expectedHubBinding = normalizeExpectedHubBinding(options?.expectedHubBinding)
     const description = nonEmptyString(input.description) ? input.description.trim() : ''
     if (description === '') {
       throw new BadRequestError('description-required', '分析需求不能为空', { details: { field: 'description' } })
@@ -454,7 +690,7 @@ export class CentralAgentService {
           details: { taskId: task.id, status: task.status },
         })
       }
-      return this.#clarify({ task, description, title: input.title, intent, reason: 'workspace-required', message: '请指定要分析的工作区（绝对路径）' })
+      return this.#clarify({ task, description, title: input.title, intent, reason: 'workspace-required', message: '请指定要分析的工作区（绝对路径）', expectedHubBinding: task ? expectedHubBinding : undefined })
     }
 
     const inspected = candidates.map((candidate) => this.inspector(candidate))
@@ -478,6 +714,7 @@ export class CentralAgentService {
           message: '该任务已绑定单一工作区；多工作区需求应作为新任务提交（跨工作区总任务）',
           candidates: unique.map((item) => item.canonical),
           keepStatus: true,
+          expectedHubBinding,
         })
       }
       // 票 19：一次提交多个工作区 → 总任务 + 每工作区子任务，各自独立只读分析会话。
@@ -506,6 +743,7 @@ export class CentralAgentService {
         message: `任务 ${task.id} 属于工作区 ${task.workspace.path}，但本次请求指向 ${target.canonical}；请确认归属后再派发`,
         candidates: [task.workspace.path, target.canonical],
         keepStatus: true,
+        expectedHubBinding,
       })
     }
     if (task && task.status !== 'clarification_required') {
@@ -514,7 +752,15 @@ export class CentralAgentService {
       })
     }
 
-    return this.#dispatch({ task, description, title: input.title, intent, target, topic: input.topic })
+    return this.#dispatch({
+      task,
+      description,
+      title: input.title,
+      intent,
+      target,
+      topic: input.topic,
+      expectedHubBinding: task ? expectedHubBinding : undefined,
+    })
   }
 
   /** 查询单个任务视图；不存在返回 null。 */
@@ -578,17 +824,39 @@ export class CentralAgentService {
    * - 验收来源必须是宿主记录的真实用户动作（`kind:'acceptance'`）；`actionId` 之外
    *   调用方自报的 `by` 不构成授权依据，验收人由可信动作的 actor 派生。
    * @param {string} taskId
-   * @param {{ actionId?: string, note?: string }} [options]
+   * @param {{ actionId?: string, note?: string, expectedBinding?: object,
+   *   expectedHubBinding?: object }} [options]
    */
-  async acceptResult(taskId, { actionId = null, note = null } = {}) {
+  async acceptResult(taskId, options = {}) {
+    if (options && typeof options === 'object' && (
+      Object.prototype.hasOwnProperty.call(options, 'resolver')
+      || Object.prototype.hasOwnProperty.call(options, 'resultAcceptanceResolver')
+      || Object.prototype.hasOwnProperty.call(options, 'userActionResolver')
+    )) {
+      throw new BadRequestError('acceptance/resolver-forbidden', '验收 resolver 只能由服务构造时注入，不能由调用参数提供', {
+        details: { field: 'resolver' },
+      })
+    }
+    const { actionId = null, note = null, expectedBinding = null, expectedHubBinding = null } = options ?? {}
     const current = nonEmptyString(taskId) ? (await this.store.read()).tasks?.[taskId.trim()] ?? null : null
     if (current?.kind === 'cross-workspace') {
+      // 跨工作区验收沿用既有受支持路径；新单工作区 binding 不适用于跨域契约。
+      if (expectedBinding || expectedHubBinding) {
+        throw new ConflictError('acceptance/binding-unsupported-cross-workspace', '跨工作区验收不使用单工作区结果 binding；沿用既有受支持路径', {
+          details: { taskId: String(taskId).trim() },
+        })
+      }
       const result = await this.crossWorkspace.acceptResult(taskId, { actionId, note })
       const state = await this.store.read()
       const task = this.#taskView(state, result.taskId ?? String(taskId).trim())
       return task
     }
-    const result = await this.integration.acceptResult(taskId, { actionId, note })
+    const result = await this.integration.acceptResult(taskId, {
+      actionId,
+      note,
+      expectedBinding,
+      expectedHubBinding,
+    })
     // 票 22：纯分析任务验收后只登记复盘待派发（幂等、同步、不阻塞结果回传）。
     // 代码任务验收只进入 `accepted`，仍需独立集成批准与验证，这里不生成复盘。
     if (result.outcome === 'completed') {
@@ -656,9 +924,11 @@ export class CentralAgentService {
    * `stopped` / `stopping` / `stop_failed`。不自动回滚。
    * @param {string} taskId
    * @param {{ reason?: string, by?: string, waitTimeoutMs?: number }} [input]
+   * @param {{ expectedHubBinding?: object | null }} [options] 中枢门面传入的绑定 guard；
+   *   `undefined` 表示 legacy/HTTP 路径（不启用 guard）。
    */
-  async stopTask(taskId, input = {}) {
-    const result = await this.stop.requestStop(taskId, input)
+  async stopTask(taskId, input = {}, options = {}) {
+    const result = await this.stop.requestStop(taskId, input, options)
     const state = await this.store.read()
     return { ...result, task: this.#taskView(state, result.taskId) }
   }
@@ -668,9 +938,10 @@ export class CentralAgentService {
    * `stop_failed` 也允许在宿主恢复后重试核实。`stopped` 幂等返回。
    * @param {string} taskId
    * @param {{ waitTimeoutMs?: number }} [input]
+   * @param {{ expectedHubBinding?: object | null }} [options] 仅中枢门面传入；HTTP 不传。
    */
-  async verifyStop(taskId, input = {}) {
-    const result = await this.stop.verifyStop(taskId, input)
+  async verifyStop(taskId, input = {}, options = {}) {
+    const result = await this.stop.verifyStop(taskId, input, options)
     const state = await this.store.read()
     return { ...result, task: this.#taskView(state, result.taskId) }
   }
@@ -691,15 +962,16 @@ export class CentralAgentService {
    * 投递到原任务绑定的执行会话；返回消息状态视图与更新后的任务视图。
    * @param {string} taskId
    * @param {{ messageId?: string, content: string, kind?: string, questionId?: string }} input
+   * @param {{ expectedHubBinding?: object | null }} [options] 仅中枢门面传入；HTTP 不传。
    */
-  async addFollowup(taskId, input = {}) {
+  async addFollowup(taskId, input = {}, options = {}) {
     if (nonEmptyString(taskId)) {
       const state = await this.store.read()
       const task = state.tasks[taskId.trim()] ?? null
       // 停止栅栏优先：补充通道不得在停止后继续投递（票 13）。
       if (task) assertDispatchAllowed(task, { action: 'followup' })
     }
-    const result = await this.followup.submitFollowup({ ...input, taskId })
+    const result = await this.followup.submitFollowup({ ...input, taskId }, options)
     if (result.outcome === 'delivery_failed' && nonEmptyString(result.taskId)) {
       // 补充投递失败是关键事件：进入通知表，换会话后可恢复；不静默当作已投递。
       const at = this.clock.now()
@@ -896,10 +1168,334 @@ export class CentralAgentService {
    * @param {string} taskId
    * @param {{ planVersion?: string, scopeSummary?: string, workspaces?: string[], actionId?: string }} input
    */
+  /**
+   * 只读准备同任务修订：只证明来源并返回 binding；不写 store、不创建会话。
+   * 首版仅支持单工作区 review_blocked 分析任务。
+   * @param {string} taskId
+   */
+  async prepareAnalysisRevision(taskId) {
+    const state = await this.store.read()
+    const source = deriveAnalysisRevisionSource(state, taskId)
+    if (!source.ok) return { ok: false, code: source.code, message: source.message, details: source.details ?? {} }
+    return { ok: true, binding: source.binding, display: source.display }
+  }
+
+  /**
+   * 首版修订派发：调用方必须提供卡前冻结的 binding 与 hub binding（本票不接卡/工具/HTTP，
+   * 仅提供协调层能力）；首写原子重验来源、归属、stop 与同报告唯一性。
+   */
+  async startAnalysisRevision(taskId, options = {}) {
+    const expectedBinding = options?.expectedBinding
+    if (!expectedBinding || typeof expectedBinding !== 'object' || Array.isArray(expectedBinding)) {
+      return { ok: false, code: 'analysis-revision/binding-required', message: '修订需要来源 binding；不接受模型裸调用' }
+    }
+    let expectedHubBinding
+    try {
+      expectedHubBinding = normalizeExpectedHubBinding(options?.expectedHubBinding)
+    } catch (error) {
+      return { ok: false, code: error?.code ?? 'hub/binding-expected-invalid', message: String(error?.message ?? error) }
+    }
+    if (expectedHubBinding === undefined) {
+      return { ok: false, code: 'analysis-revision/hub-binding-required', message: '修订必须冻结中枢归属' }
+    }
+
+    const stateBefore = await this.store.read()
+    const sourceBefore = deriveAnalysisRevisionSource(stateBefore, taskId)
+    if (!sourceBefore.ok) return { ok: false, code: sourceBefore.code, message: sourceBefore.message, details: sourceBefore.details ?? {} }
+    if (!sameAnalysisRevisionBinding(sourceBefore.binding, expectedBinding)) {
+      return { ok: false, code: 'analysis-revision/source-changed', message: '修订来源在准备后发生变化；请重新确认' }
+    }
+
+    const resolver = this.analysisRevisionResolver
+    if (!resolver || typeof resolver.consume !== 'function') {
+      return {
+        ok: false,
+        code: 'analysis-revision/capability-unavailable',
+        message: '修订授权能力未注入；只读派生 binding 不能启动修订',
+      }
+    }
+    let authorization
+    try {
+      authorization = await resolver.consume({
+        actionId: options?.actionId,
+        taskId,
+        kind: expectedBinding.kind,
+        binding: expectedBinding,
+        hubSessionId: expectedHubBinding.sessionId,
+        hubBinding: expectedHubBinding,
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'analysis-revision/authorization-failed',
+        message: `修订授权校验失败：${String(error?.message ?? error)}`,
+      }
+    }
+    if (!authorization?.ok) {
+      return {
+        ok: false,
+        code: `analysis-revision/authorization-${authorization?.reason ?? 'rejected'}`,
+        message: '修订授权无效、已消费或与来源绑定不一致；只读派生值不能启动修订',
+      }
+    }
+
+    const revisionId = typeof this.ids.revision === 'function' ? this.ids.revision() : this.ids.attempt()
+    const revisionAttemptId = this.ids.attempt()
+    const requestedSessionId = this.ids.session()
+    const requestId = analysisRevisionRequestId(taskId, revisionId)
+    const startedAt = this.clock.now()
+    let failure = null
+    let dispatchEpoch = null
+
+    const created = await this.store.mutate((state) => {
+      const current = state.tasks?.[taskId]
+      if (!current) {
+        failure = { ok: false, code: 'analysis-revision/task-not-found', message: '未知任务' }
+        return false
+      }
+      const source = deriveAnalysisRevisionSource(state, taskId)
+      if (!source.ok) {
+        failure = { ok: false, code: source.code, message: source.message, details: source.details ?? {} }
+        return false
+      }
+      if (!sameAnalysisRevisionBinding(source.binding, expectedBinding)) {
+        failure = { ok: false, code: 'analysis-revision/source-changed', message: '修订来源在准备后发生变化；请重新确认' }
+        return false
+      }
+      try {
+        assertExpectedHubBinding(state, taskId, expectedHubBinding)
+      } catch (error) {
+        failure = { ok: false, code: error?.code ?? 'hub/binding-changed', message: String(error?.message ?? error) }
+        return false
+      }
+      dispatchEpoch = currentStopEpoch(current)
+      if (!Number.isSafeInteger(dispatchEpoch)) {
+        failure = { ok: false, code: 'analysis-revision/stop-epoch-invalid', message: '任务停止代次非法' }
+        return false
+      }
+      state.attempts[revisionAttemptId] = {
+        id: revisionAttemptId,
+        taskId,
+        kind: ANALYSIS,
+        status: 'dispatching',
+        revisionId,
+        revisionOfReportId: source.binding.sourceReportId,
+        requestedSessionId,
+        sessionId: null,
+        workspaceId: null,
+        sandboxMode: READ_ONLY_SANDBOX,
+        readOnlyEnforced: null,
+        requestId,
+        stopEpoch: dispatchEpoch,
+        cwd: current.workspace?.path ?? null,
+        startedAt,
+        dispatchedAt: null,
+        endedAt: null,
+        error: null,
+      }
+      current.status = 'dispatching'
+      current.currentAttemptId = revisionAttemptId
+      current.attemptIds.push(revisionAttemptId)
+      current.analysisRevision = {
+        revisionId,
+        sourceReportId: source.binding.sourceReportId,
+        sourceReviewId: source.binding.sourceReviewId,
+        sourcePlanVersion: source.binding.sourcePlanVersion,
+        attemptId: revisionAttemptId,
+        requestId,
+        status: 'dispatching',
+        createdAt: startedAt,
+        updatedAt: startedAt,
+      }
+      current.analysisRevisions ??= []
+      current.analysisRevisions.push({ ...current.analysisRevision })
+      current.updatedAt = startedAt
+      return true
+    })
+    if (!created) return failure ?? { ok: false, code: 'analysis-revision/not-created', message: '修订未创建' }
+
+    let createdSession
+    try {
+      createdSession = await this.gateway.createSession({
+        cwd: (await this.store.read()).tasks[taskId]?.workspace?.path ?? null,
+        sessionId: requestedSessionId,
+        title: `方案修订：${(await this.store.read()).tasks[taskId]?.title ?? taskId}`,
+        sandboxMode: READ_ONLY_SANDBOX,
+      })
+    } catch (error) {
+      return this.#failAnalysisRevision(taskId, revisionId, revisionAttemptId, {
+        code: 'analysis-revision/session-create-failed',
+        message: `创建修订会话失败：${String(error?.message ?? error)}`,
+      })
+    }
+    const actualSessionId = nonEmptyString(createdSession?.sessionId) ? createdSession.sessionId.trim() : ''
+    if (actualSessionId === '') {
+      return this.#failAnalysisRevision(taskId, revisionId, revisionAttemptId, {
+        code: 'analysis-revision/session-id-missing',
+        message: '宿主未返回修订会话身份；不假定请求值已生效',
+      })
+    }
+    if (createdSession.readOnlyEnforced !== true) {
+      await this.store.mutate((state) => {
+        const attempt = state.attempts[revisionAttemptId]
+        if (!attempt) return
+        attempt.sessionId = actualSessionId
+        attempt.workspaceId = createdSession.workspaceId ?? null
+        attempt.readOnlyEnforced = false
+      })
+      return this.#failAnalysisRevision(taskId, revisionId, revisionAttemptId, {
+        code: 'analysis-revision/read-only-not-enforced',
+        message: '宿主未确认修订会话 read-only 生效；未投递修订请求',
+      })
+    }
+    await this.store.mutate((state) => {
+      const attempt = state.attempts[revisionAttemptId]
+      if (!attempt) return
+      attempt.sessionId = actualSessionId
+      attempt.workspaceId = createdSession.workspaceId ?? null
+      attempt.readOnlyEnforced = true
+    })
+
+    const stateBeforePrompt = await this.store.read()
+    const currentBeforePrompt = stateBeforePrompt.tasks?.[taskId]
+    if (
+      !currentBeforePrompt
+      || currentBeforePrompt.analysisRevision?.attemptId !== revisionAttemptId
+      || currentBeforePrompt.currentAttemptId !== revisionAttemptId
+      || isStopFenced(currentBeforePrompt)
+      || currentStopEpoch(currentBeforePrompt) !== dispatchEpoch
+    ) {
+      return this.#failAnalysisRevision(taskId, revisionId, revisionAttemptId, {
+        code: 'analysis-revision/dispatch-superseded',
+        message: '修订派发前归属/停止/来源已变化；未投递提示',
+      })
+    }
+    // 会话创建期间可能被接管/更换 hubBinding：prompt 前必须重新比较，不能只用首写前快照。
+    try {
+      assertExpectedHubBinding(stateBeforePrompt, taskId, expectedHubBinding)
+    } catch (error) {
+      return this.#failAnalysisRevision(taskId, revisionId, revisionAttemptId, {
+        code: error?.code ?? 'hub/binding-changed',
+        message: String(error?.message ?? '中枢绑定在会话创建期间发生变化；未投递修订提示'),
+        preserveTask: true,
+      })
+    }
+
+    const prompt = buildAnalysisPrompt({
+      description: sourceBefore.task.description,
+      workspace: sourceBefore.task.workspace?.path,
+      taskId,
+      attemptId: revisionAttemptId,
+      requestId,
+      requestedSessionId,
+      revision: {
+        revisionId,
+        sourceReport: sourceBefore.report,
+        sourceReview: sourceBefore.review,
+        sourcePlan: sourceBefore.plan,
+      },
+    })
+    let accepted = false
+    let promptError = null
+    try {
+      const value = await this.gateway.prompt({
+        sessionId: actualSessionId,
+        requestId,
+        mode: 'queue',
+        content: [{ type: 'text', text: prompt }],
+      })
+      accepted = value?.accepted === true
+    } catch (error) {
+      promptError = error
+    }
+    if (!accepted) {
+      return this.#failAnalysisRevision(taskId, revisionId, revisionAttemptId, {
+        code: promptError ? 'analysis-revision/prompt-unknown' : 'analysis-revision/prompt-not-accepted',
+        message: `宿主未接纳修订请求：${String(promptError?.message ?? 'accepted=false')}`,
+      })
+    }
+
+    const completedAt = this.clock.now()
+    const messageId = this.ids.message()
+    const committed = await this.store.mutate((state) => {
+      const current = state.tasks?.[taskId]
+      const attempt = state.attempts?.[revisionAttemptId]
+      const revision = current?.analysisRevision
+      if (
+        !current
+        || !attempt
+        || !revision
+        || revision.attemptId !== revisionAttemptId
+        || current.currentAttemptId !== revisionAttemptId
+        || isStopFenced(current)
+        || currentStopEpoch(current) !== dispatchEpoch
+      ) return false
+      try {
+        assertExpectedHubBinding(state, taskId, expectedHubBinding)
+      } catch {
+        return false
+      }
+      attempt.status = 'running'
+      attempt.dispatchedAt = completedAt
+      revision.status = 'running'
+      revision.updatedAt = completedAt
+      current.status = 'analysis_running'
+      current.updatedAt = completedAt
+      state.messages[messageId] = {
+        id: messageId,
+        taskId,
+        attemptId: revisionAttemptId,
+        direction: 'outbound',
+        kind: 'analysis-revision-prompt',
+        status: 'accepted',
+        requestId,
+        sessionId: actualSessionId,
+        createdAt: completedAt,
+      }
+      this.#notify(state, {
+        taskId,
+        attemptId: revisionAttemptId,
+        type: 'delivery',
+        kind: 'analysis-revision-dispatched',
+        title: current.title,
+        detail: '只读方案修订已派发；新报告必须重新独立审查',
+        at: completedAt,
+      })
+      return true
+    })
+    if (!committed) {
+      const afterCommit = await this.store.read()
+      let hubChanged = false
+      try {
+        assertExpectedHubBinding(afterCommit, taskId, expectedHubBinding)
+      } catch {
+        hubChanged = true
+      }
+      return this.#failAnalysisRevision(taskId, revisionId, revisionAttemptId, {
+        code: hubChanged ? 'hub/binding-changed' : 'analysis-revision/dispatch-unknown',
+        message: hubChanged
+          ? '宿主已接纳修订请求，但归属在最终提交前变化；不写当前状态，不自动重试'
+          : '宿主已接纳修订请求，但最终提交前后归属/停止发生变化；结果未知，不自动重试',
+        preserveTask: hubChanged,
+      })
+    }
+    const state = await this.store.read()
+    return { ok: true, outcome: 'revision_dispatched', task: this.#taskView(state, taskId) }
+  }
+
   async approvePlan(taskId, input = {}) {
     const result = await this.implementation.approvePlan(taskId, input)
     const state = await this.store.read()
     return { ...result, task: this.#taskView(state, String(taskId).trim()) }
+  }
+
+  /**
+   * L2 只读开始实施预检（task-50）：透传到 implementation-service，保持只读。
+   * @param {string} taskId
+   * @param {{ expectedHubBinding: { sessionId: string, boundAt: unknown } }} options
+   */
+  async inspectImplementationBaseline(taskId, options) {
+    return this.implementation.inspectImplementationBaseline(taskId, options)
   }
 
   /**
@@ -911,7 +1507,22 @@ export class CentralAgentService {
    * @param {string} taskId
    * @param {object} [input]
    */
-  async startImplementation(taskId, input = {}) {
+  async startImplementation(taskId, input = {}, options) {
+    // 受控路径：先透传到 implementation-service 做参数验证，不在本层 read/跨工作区路由，
+    // 保证非法 options 在任何读取前 fail closed；cross-workspace 由实现层拒绝。
+    if (options !== undefined) {
+      const result = await this.implementation.startImplementation(taskId, input, options)
+      // 未接纳：不需要 task view，也不在参数校验失败后读取 store。
+      if (result?.accepted !== true) return { ...result, task: null }
+      // task view 只是附加展示；读取失败绝不能丢掉 accepted/started 等已发生事实。
+      try {
+        const state = await this.store.read()
+        const viewTaskId = nonEmptyString(result?.taskId) ? result.taskId : String(taskId ?? '').trim()
+        return { ...result, task: this.#taskView(state, viewTaskId) }
+      } catch {
+        return { ...result, task: null, taskViewUnavailable: true }
+      }
+    }
     const stateBefore = await this.store.read()
     const target = nonEmptyString(taskId) ? stateBefore.tasks?.[taskId.trim()] ?? null : null
     const result =
@@ -967,10 +1578,71 @@ export class CentralAgentService {
       })
       return { outcome: 'ignored', reason: 'stopped' }
     }
-    // 补充消息自身的回合结束：只记录消费证据，不按分析/审查报告处理。
-    const followupTurn = await this.followup.onTurnEnd(attempt, payload)
-    if (followupTurn) return followupTurn
-    if (nonEmptyString(payload.requestId) && attempt.requestId && payload.requestId !== attempt.requestId) {
+    // task-72：修订分析/复审回包不进入旧 question/ack/followup 分支；先在 claim 前按同一
+    // 当前性规则拒绝迟到尝试，旧 attempt 不得被置 processing，也不得写问题/调用旧 mutate。
+    const revisionTurn = isAnalysisRevisionAttempt(attempt)
+      || (attempt.kind === 'review' && nonEmptyString(attempt.revisionId))
+    if (revisionTurn) {
+      const currentState = await this.store.read()
+      if (!this.#isRevisionAttemptCurrentInState(currentState, attempt)) {
+        await this.#recordHistory({
+          kind: 'stale-analysis-revision-turn',
+          taskId: attempt.taskId,
+          attemptId: attempt.id,
+          sessionId,
+          requestId: nonEmptyString(payload.requestId) ? payload.requestId : null,
+          summary: '迟到修订回包：当前 attempt/修订/报告/停止已变化；不改旧 attempt，不进入问题或补充分支',
+        })
+        return { outcome: 'ignored', reason: 'stale-revision-turn' }
+      }
+    }
+    // 补充消息自身的回合结束：只有网关给出 turn-scoped 的 `followupTurnEvidence`
+    // （requestId/turn/finalText）时，才可能消费该回合的业务产物；payload.finalText 是全局
+    // lastAssistantText，不参与解析。无证据、非 completed、turn 冲突、跨消息/任务/会话的
+    // 请求一律 fail closed：只保留 followup-turn-observed，不处理报告/提问/ack。
+    // 修订回包首版不进入旧补充/问题通道；需要补充时由后续失败路径停下报告。
+    let followupConsumed = null
+    if (!revisionTurn) {
+      const followupTurn = await this.followup.onTurnEnd(attempt, payload)
+      if (followupTurn) {
+        const evidence = resolveFollowupTurnEvidence(followupTurn.message, payload)
+        if (
+          evidence === null
+          || payload.reason?.kind !== 'completed'
+          || attempt.kind !== 'analysis'
+          || attempt.subtaskId
+        ) {
+          return followupTurn
+        }
+        const parsedReport = parseAnalysisReport(evidence.finalText)
+        const parsedQuestion = parseExecutionQuestion(evidence.finalText)
+        const hasBusinessResult = parsedReport.ok === true || parsedQuestion !== null
+        if (!hasBusinessResult) {
+          // 纯 ack：不先写盘；在同一次 store.mutate 内核对当前分析 attempt、停止栅栏与代次，
+          // 过期/已结束/已转审查的 attempt 不得推进消息状态。
+          const at = this.clock.now()
+          const applied = await this.store.mutate((state) => {
+            const target = state.attempts?.[attempt.id]
+            const task = state.tasks?.[attempt.taskId]
+            if (!target || target.kind !== 'analysis' || target.subtaskId || target.status !== 'running') {
+              return { advanced: [], ignored: [], reason: 'attempt-not-running' }
+            }
+            if (task && task.currentAttemptId && task.currentAttemptId !== target.id) {
+              return { advanced: [], ignored: [], reason: 'attempt-not-current' }
+            }
+            if (task && (isStopFenced(task) || !isAttemptEpochCurrent(task, target))) {
+              return { advanced: [], ignored: [], reason: 'stopped' }
+            }
+            return this.followup.applyAcknowledgements(state, attempt, evidence.finalText, at)
+          })
+          return applied.advanced.length > 0
+            ? { ...followupTurn, acknowledgement: { messageIds: applied.advanced } }
+            : followupTurn
+        }
+        followupConsumed = { ...evidence }
+      }
+    }
+    if (!followupConsumed && nonEmptyString(payload.requestId) && attempt.requestId && payload.requestId !== attempt.requestId) {
       await this.#recordHistory({
         kind: 'request-mismatch-report',
         taskId: attempt.taskId,
@@ -994,6 +1666,8 @@ export class CentralAgentService {
     }
     // 原子认领 running 尝试：并发/重复的回合结束事实只有第一个能进入处理；
     // 停止代次推进或停止栅栏生效后，迟到报告只进历史（契约 §4/§6）。
+    // 补充回合的 ack 与认领在同一 mutate 内推进：不在 claim 前后各写一次，且已 reported/
+    // 已转审查/非当前 attempt 的迟到回合不会仅因 ack 文本而推进消息状态。
     const claim = await this.store.mutate((current) => {
       const target = current.attempts[attempt.id]
       if (!target) return { claimed: false, reason: 'attempt-not-running' }
@@ -1002,9 +1676,27 @@ export class CentralAgentService {
       if (task && (isStopFenced(task) || !isAttemptEpochCurrent(task, target))) {
         return { claimed: false, reason: 'stopped' }
       }
+      if (revisionTurn && !this.#isRevisionAttemptCurrentInState(current, target)) {
+        return { claimed: false, reason: 'attempt-not-current' }
+      }
       if (target.status !== 'running') return { claimed: false, reason: 'attempt-not-running' }
+      let advanced = []
+      if (followupConsumed !== null) {
+        if (target.kind !== 'analysis' || target.subtaskId) {
+          return { claimed: false, reason: 'attempt-not-running' }
+        }
+        if (task?.currentAttemptId && task.currentAttemptId !== target.id) {
+          return { claimed: false, reason: 'attempt-not-running' }
+        }
+        advanced = this.followup.applyAcknowledgements(
+          current,
+          attempt,
+          followupConsumed.finalText,
+          this.clock.now(),
+        ).advanced
+      }
       target.status = 'processing'
-      return { claimed: true }
+      return { claimed: true, advanced }
     })
     if (!claim.claimed) {
       await this.#recordHistory({
@@ -1025,14 +1717,36 @@ export class CentralAgentService {
         return await this.#withTaskView(await this.retrospectives.onTurnEnd(attempt, payload))
       }
       if (reason !== 'completed') {
+        if (isAnalysisRevisionAttempt(attempt) || (attempt.kind === 'review' && attempt.revisionId)) {
+          return this.#failRevisionAttempt({
+            taskId: attempt.taskId,
+            attemptId: attempt.id,
+            kind: attempt.kind,
+            reportId: attempt.reportId ?? null,
+            revisionId: attempt.revisionId ?? null,
+          }, {
+            code: 'execution-not-completed',
+            message: `执行会话未正常结束（${reason}）；不自动重试，等待用户决定`,
+          })
+        }
         return await this.#attention(attempt.taskId, attempt.id, {
           code: 'execution-not-completed',
           message: `执行会话未正常结束（${reason}）；不自动重试，等待用户决定`,
           attemptStatus: 'failed',
         })
       }
-      const finalText = typeof payload.finalText === 'string' ? payload.finalText : ''
-      if (attempt.kind === 'analysis') return await this.#completeAnalysis(attempt, finalText)
+      const finalText = followupConsumed !== null
+        ? followupConsumed.finalText
+        : (typeof payload.finalText === 'string' ? payload.finalText : '')
+      if (attempt.kind === 'analysis') {
+        return await this.#completeAnalysis(attempt, finalText, {
+          requestId: followupConsumed !== null
+            ? followupConsumed.requestId
+            : (nonEmptyString(payload.requestId) ? payload.requestId : null),
+          // 补充回合的 ack 已在 claim 的同一 mutate 内推进；不得在这里第二次记录。
+          skipAcknowledgements: followupConsumed !== null,
+        })
+      }
       if (attempt.kind === 'implementation') {
         return await this.#withTaskView(await this.implementationReview.onImplementationTurnEnd(attempt, payload))
       }
@@ -1044,6 +1758,18 @@ export class CentralAgentService {
       if (attempt.kind === 'review') return await this.#completeReview(attempt, finalText)
       return { outcome: 'ignored', reason: 'unknown-attempt-kind' }
     } catch (error) {
+      if (isAnalysisRevisionAttempt(attempt) || (attempt.kind === 'review' && attempt.revisionId)) {
+        return this.#failRevisionAttempt({
+          taskId: attempt.taskId,
+          attemptId: attempt.id,
+          kind: attempt.kind,
+          reportId: attempt.reportId ?? null,
+          revisionId: attempt.revisionId ?? null,
+        }, {
+          code: 'report-processing-failed',
+          message: `处理回合结束事实失败：${String(error?.message ?? error)}`,
+        })
+      }
       return this.#attention(attempt.taskId, attempt.id, {
         code: 'report-processing-failed',
         message: `处理回合结束事实失败：${String(error?.message ?? error)}`,
@@ -1054,15 +1780,33 @@ export class CentralAgentService {
 
   // ---------------------------------------------------------------- 内部
 
-  async #completeAnalysis(attempt, finalText) {
+  async #completeAnalysis(attempt, finalText, identity = {}) {
     // 执行会话在输出中回执已处理的补充消息：只有存在 seen 证据才推进到 processed。
-    const acknowledgement = await this.followup.recordAcknowledgements(attempt, finalText)
+    // 补充完成回合的 ack 已在认领 mutate 内推进（identity.skipAcknowledgements），这里不重复写。
+    const acknowledgement = identity?.skipAcknowledgements === true
+      ? { advanced: [], ignored: [] }
+      : await this.followup.recordAcknowledgements(attempt, finalText)
     const parsed = parseAnalysisReport(finalText)
     if (!parsed.ok) {
       if (parsed.code === 'report-unstructured') {
         // 执行会话提问：经中枢呈现，保持尝试运行等待用户回复。
-        const question = await this.followup.recordQuestionFromText(attempt, finalText)
+        // 提问事件身份 = 当前 attempt + 宿主 requestId；同一回合事实重放不重复挂起。
+        const question = await this.followup.recordQuestionFromText(attempt, finalText, {
+          requestId: identity?.requestId ?? null,
+        })
         if (question) {
+          if (question.duplicate === true) {
+            // 同一提问事件重放：问题记录已存在，不重复挂起、不重复发决策通知、不改任务状态。
+            // 返回幂等的“已记录”结果（而非 ignored）：恢复对账会把 ignored 视为回合未被消费，
+            // 进而把 attempt 标 failed 并升级 needs_attention，破坏“等待用户回答”的语义。
+            const state = await this.store.read()
+            return {
+              outcome: 'question_recorded',
+              duplicate: true,
+              question: questionView(state.questions?.[question.questionId]),
+              task: this.#taskView(state, question.taskId),
+            }
+          }
           // 执行会话提问 = 需要用户决策的关键事件。
           const at = this.clock.now()
           await this.store.mutate((state) => {
@@ -1112,6 +1856,17 @@ export class CentralAgentService {
           }
         }
       }
+      if (isAnalysisRevisionAttempt(attempt)) {
+        return this.#failRevisionAttempt({
+          taskId: attempt.taskId,
+          attemptId: attempt.id,
+          kind: 'analysis',
+          revisionId: attempt.revisionId ?? null,
+        }, {
+          code: parsed.code,
+          message: parsed.message,
+        })
+      }
       return this.#attention(attempt.taskId, attempt.id, {
         code: parsed.code,
         message: parsed.message,
@@ -1119,13 +1874,43 @@ export class CentralAgentService {
       })
     }
 
+    const isRevision = isAnalysisRevisionAttempt(attempt)
     const reportId = this.ids.report()
     const recordedAt = this.clock.now()
     const recorded = await this.store.mutate((state) => {
       const currentTask = state.tasks[attempt.taskId]
-      // 停止请求可能落在认领与记录之间：此时代次已推进，报告只进历史。
-      if (isStopFenced(currentTask) || !isAttemptEpochCurrent(currentTask, state.attempts[attempt.id])) {
-        const target = state.attempts[attempt.id]
+      const target = state.attempts[attempt.id]
+      if (isRevision) {
+        const revision = currentTask?.analysisRevision
+        const valid = Boolean(
+          currentTask
+          && target
+          && revision
+          && revision.attemptId === attempt.id
+          && revision.revisionId === attempt.revisionId
+          && revision.sourceReportId === attempt.revisionOfReportId
+          && currentTask.currentAttemptId === attempt.id
+          && currentTask.status === 'analysis_running'
+          && revision.status === 'running'
+          && currentTask.plan?.reportId === attempt.revisionOfReportId
+          && !isStopFenced(currentTask)
+          && isAttemptEpochCurrent(currentTask, target),
+        )
+        if (!valid) {
+          appendHistory(state, {
+            id: typeof this.ids.history === 'function' ? this.ids.history() : this.ids.message(),
+            kind: 'stale-analysis-revision-report',
+            taskId: attempt.taskId,
+            attemptId: attempt.id,
+            sessionId: attempt.sessionId,
+            requestId: attempt.requestId,
+            at: recordedAt,
+            summary: parsed.report.summary,
+          })
+          return false
+        }
+      } else if (isStopFenced(currentTask) || !isAttemptEpochCurrent(currentTask, target)) {
+        // 停止请求可能落在认领与记录之间：此时代次已推进，报告只进历史。
         if (target && target.status !== 'stopped' && target.status !== 'stop_failed') {
           target.status = 'stopped'
           target.endedAt = recordedAt
@@ -1155,9 +1940,22 @@ export class CentralAgentService {
         findings: parsed.report.findings,
         evidence: parsed.report.evidence,
         createdAt: recordedAt,
+        ...(isRevision ? { revisionId: attempt.revisionId, revisionOfReportId: attempt.revisionOfReportId } : {}),
       }
       const task = state.tasks[attempt.taskId]
       task.reportIds.push(reportId)
+      if (isRevision) {
+        // 旧 plan 只追加快照，不修改旧对象；当前 plan 再指向新版本。
+        task.planHistory ??= []
+        if (task.plan) task.planHistory.push(structuredClone(task.plan))
+        task.analysisRevision.status = 'report_recorded'
+        task.analysisRevision.updatedAt = recordedAt
+        const revisionEntry = (task.analysisRevisions ?? []).find((item) => item.revisionId === attempt.revisionId)
+        if (revisionEntry) {
+          revisionEntry.status = 'report_recorded'
+          revisionEntry.updatedAt = recordedAt
+        }
+      }
       // 分析报告即「方案」：登记新版本；旧版本上的批准随之失效。
       recordPlan(task, state.reports[reportId], recordedAt)
       task.status = 'review_pending'
@@ -1173,9 +1971,14 @@ export class CentralAgentService {
       })
       return true
     })
-    if (!recorded) return { outcome: 'ignored', reason: 'stopped' }
+    if (!recorded) return { outcome: 'ignored', reason: isRevision ? 'stale-revision-report' : 'stopped' }
 
-    const reviewRequest = { taskId: attempt.taskId, analysisAttemptId: attempt.id, reportId }
+    const reviewRequest = {
+      taskId: attempt.taskId,
+      analysisAttemptId: attempt.id,
+      reportId,
+      revisionId: isRevision ? attempt.revisionId : null,
+    }
     if (this.reviewScheduler) {
       const stateAfter = await this.store.read()
       if (isStopFenced(stateAfter.tasks[attempt.taskId])) {
@@ -1192,7 +1995,7 @@ export class CentralAgentService {
     return this.#dispatchReview(reviewRequest)
   }
 
-  async #dispatchReview({ taskId, analysisAttemptId }) {
+  async #dispatchReview({ taskId, analysisAttemptId, reportId = null, revisionId = null }) {
     const stateBefore = await this.store.read()
     const task = stateBefore.tasks[taskId]
     if (!task) return { outcome: 'ignored', reason: 'unknown-task' }
@@ -1206,25 +2009,128 @@ export class CentralAgentService {
       })
       return { outcome: 'ignored', reason: 'stopped' }
     }
-    const report = [...task.reportIds].map((id) => stateBefore.reports[id]).filter(Boolean).at(-1) ?? null
+    if (!nonEmptyString(reportId)) {
+      await this.#recordHistory({
+        kind: 'review-dispatch-rejected',
+        taskId,
+        attemptId: analysisAttemptId,
+        summary: '审查派发缺少显式 reportId；不按最新报告猜测',
+      })
+      return { outcome: 'ignored', reason: 'report-id-missing' }
+    }
+    const report = stateBefore.reports?.[reportId] ?? null
+    if (!report || report.taskId !== taskId || report.attemptId !== analysisAttemptId) {
+      await this.#recordHistory({
+        kind: 'review-dispatch-rejected',
+        taskId,
+        attemptId: analysisAttemptId,
+        summary: '显式 reportId 与任务/分析 attempt 不匹配；不派发审查',
+      })
+      return { outcome: 'ignored', reason: 'report-binding-mismatch' }
+    }
+    if (report.revisionId && report.revisionId !== revisionId) {
+      await this.#recordHistory({
+        kind: 'review-dispatch-rejected',
+        taskId,
+        attemptId: analysisAttemptId,
+        summary: '修订报告 identity 与审查请求不一致；不派发审查',
+      })
+      return { outcome: 'ignored', reason: 'revision-mismatch' }
+    }
+    if (task.currentAttemptId !== analysisAttemptId || task.plan?.reportId !== reportId) {
+      await this.#recordHistory({
+        kind: 'review-dispatch-rejected',
+        taskId,
+        attemptId: analysisAttemptId,
+        summary: '报告已不是当前方案/当前 attempt；不派发审查',
+      })
+      return { outcome: 'ignored', reason: 'stale-report' }
+    }
+    if (revisionId) {
+      const revision = task.analysisRevision
+      if (!revision || revision.revisionId !== revisionId || revision.sourceReportId !== report.revisionOfReportId) {
+        await this.#recordHistory({
+          kind: 'review-dispatch-rejected',
+          taskId,
+          attemptId: analysisAttemptId,
+          summary: '修订事实不匹配；不派发审查',
+        })
+        return { outcome: 'ignored', reason: 'revision-mismatch' }
+      }
+    }
+    const alreadyDispatched = Object.values(stateBefore.attempts ?? {}).some((item) => (
+      item
+      && item.kind === 'review'
+      && item.reportId === reportId
+      && item.taskId === taskId
+    ))
+    if (alreadyDispatched) {
+      await this.#recordHistory({
+        kind: 'review-dispatch-rejected',
+        taskId,
+        attemptId: analysisAttemptId,
+        summary: '同一报告已有审查 attempt；不重复派发',
+      })
+      return { outcome: 'ignored', reason: 'review-already-dispatched' }
+    }
+    // task-62：默认审查包附与本报告关联的已答问题证据（有界白名单投影，只读持久化摘要视图）。
+    const qaEvidence = buildReviewQaEvidence({
+      followups: collectTaskFollowups(stateBefore, task),
+      taskId,
+      analysisAttemptId,
+      reportCreatedAt: report.createdAt ?? null,
+    })
     const startedAt = this.clock.now()
     const dispatchEpoch = currentStopEpoch(task)
     const reviewAttemptId = this.ids.attempt()
     const requestedSessionId = this.ids.session()
-    const requestId = `${taskId}:review:1`
+    // 首次分析审查保持旧键兼容；修订报告复审使用显式 reportId 键，避免 review:1 冲突。
+    const requestId = revisionId ? `${taskId}:review:${reportId}` : `${taskId}:review:1`
 
     const createdAttempt = await this.store.mutate((state) => {
       const current = state.tasks[taskId]
-      if (isStopFenced(current) || currentStopEpoch(current) !== dispatchEpoch) return false
+      const currentReport = state.reports?.[reportId]
+      const revision = current?.analysisRevision
+      const already = Object.values(state.attempts ?? {}).some((item) => (
+        item && item.kind === 'review' && item.taskId === taskId && item.reportId === reportId
+      ))
+      const valid = Boolean(
+        current
+        && currentReport
+        && currentReport.taskId === taskId
+        && currentReport.attemptId === analysisAttemptId
+        && current.currentAttemptId === analysisAttemptId
+        && current.status === 'review_pending'
+        && current.plan?.reportId === reportId
+        && !already
+        && !isStopFenced(current)
+        && currentStopEpoch(current) === dispatchEpoch
+        && (!revisionId || (revision
+          && revision.revisionId === revisionId
+          && revision.sourceReportId === currentReport.revisionOfReportId
+          && revision.status === 'report_recorded')),
+      )
+      if (!valid) return false
       current.status = 'review_running'
       current.currentAttemptId = reviewAttemptId
       current.attemptIds.push(reviewAttemptId)
       current.updatedAt = startedAt
+      if (revisionId) {
+        revision.status = 'review_running'
+        revision.updatedAt = startedAt
+        const entry = (current.analysisRevisions ?? []).find((item) => item.revisionId === revisionId)
+        if (entry) {
+          entry.status = 'review_running'
+          entry.updatedAt = startedAt
+        }
+      }
       state.attempts[reviewAttemptId] = {
         id: reviewAttemptId,
         taskId,
         kind: 'review',
         parentAttemptId: analysisAttemptId,
+        reportId,
+        revisionId: revisionId ?? null,
         status: 'dispatching',
         requestedSessionId,
         sessionId: null,
@@ -1243,12 +2149,13 @@ export class CentralAgentService {
     })
     if (!createdAttempt) {
       await this.#recordHistory({
-        kind: 'late-report-after-stop',
+        kind: 'review-dispatch-rejected',
         taskId,
         attemptId: analysisAttemptId,
-        summary: '停止后不派发独立审查',
+        reportId,
+        summary: '审查派发前来源/归属/停止/重复状态已变化；不派发审查',
       })
-      return { outcome: 'ignored', reason: 'stopped' }
+      return { outcome: 'ignored', reason: 'review-dispatch-rejected' }
     }
 
     let created
@@ -1260,6 +2167,18 @@ export class CentralAgentService {
         sandboxMode: READ_ONLY_SANDBOX,
       })
     } catch (error) {
+      if (revisionId) {
+        return this.#failRevisionAttempt({
+          taskId,
+          attemptId: reviewAttemptId,
+          kind: 'review',
+          reportId,
+          revisionId,
+        }, {
+          code: 'review-session-create-failed',
+          message: `创建独立审查会话失败：${String(error?.message ?? error)}`,
+        })
+      }
       return this.#attention(taskId, reviewAttemptId, {
         code: 'review-session-create-failed',
         message: `创建独立审查会话失败：${String(error?.message ?? error)}`,
@@ -1267,6 +2186,18 @@ export class CentralAgentService {
     }
     const actualSessionId = nonEmptyString(created?.sessionId) ? created.sessionId.trim() : ''
     if (actualSessionId === '') {
+      if (revisionId) {
+        return this.#failRevisionAttempt({
+          taskId,
+          attemptId: reviewAttemptId,
+          kind: 'review',
+          reportId,
+          revisionId,
+        }, {
+          code: 'session-id-missing',
+          message: '宿主未返回审查会话身份；不假定请求值已生效',
+        })
+      }
       return this.#attention(taskId, reviewAttemptId, {
         code: 'session-id-missing',
         message: '宿主未返回审查会话身份；不假定请求值已生效',
@@ -1280,6 +2211,18 @@ export class CentralAgentService {
         reviewAttempt.readOnlyEnforced = false
         reviewAttempt.error = { code: 'read-only-not-enforced', message: '宿主未确认审查会话 read-only 生效' }
       })
+      if (revisionId) {
+        return this.#failRevisionAttempt({
+          taskId,
+          attemptId: reviewAttemptId,
+          kind: 'review',
+          reportId,
+          revisionId,
+        }, {
+          code: 'read-only-not-enforced',
+          message: '宿主未确认独立审查会话的 read-only 沙箱生效；未投递审查请求',
+        })
+      }
       return this.#attention(taskId, reviewAttemptId, {
         code: 'read-only-not-enforced',
         message: '宿主未确认独立审查会话的 read-only 沙箱生效；未投递审查请求',
@@ -1317,9 +2260,26 @@ export class CentralAgentService {
           {
             type: 'text',
             text: buildReviewPrompt({
+              taskId,
+              planVersion: nonEmptyString(task.plan?.version) ? task.plan.version : null,
+              reportId: report?.id ?? null,
+              analysisAttemptId,
+              analysisSessionId: nonEmptyString(stateBefore.attempts?.[analysisAttemptId]?.sessionId)
+                ? stateBefore.attempts[analysisAttemptId].sessionId
+                : null,
+              requestedAnalysisSessionId: stateBefore.attempts?.[analysisAttemptId]?.requestedSessionId ?? null,
+              reviewAttemptId,
+              reviewSessionId: actualSessionId,
+              requestedReviewSessionId: requestedSessionId,
+              requestId,
               description: task.description,
               workspace: task.workspace?.path,
               report,
+              plan: task.plan ?? null,
+              qaEvidence,
+              revision: revisionId
+                ? { revisionId, sourceReportId: report.revisionOfReportId ?? null }
+                : null,
             }),
           },
         ],
@@ -1329,6 +2289,18 @@ export class CentralAgentService {
       promptError = error
     }
     if (!accepted) {
+      if (revisionId) {
+        return this.#failRevisionAttempt({
+          taskId,
+          attemptId: reviewAttemptId,
+          kind: 'review',
+          reportId,
+          revisionId,
+        }, {
+          code: 'prompt-not-accepted',
+          message: `宿主未接纳审查请求：${String(promptError?.message ?? 'accepted=false')}`,
+        })
+      }
       return this.#attention(taskId, reviewAttemptId, {
         code: 'prompt-not-accepted',
         message: `宿主未接纳审查请求：${String(promptError?.message ?? 'accepted=false')}`,
@@ -1339,8 +2311,19 @@ export class CentralAgentService {
     const messageId = this.ids.message()
     const committed = await this.store.mutate((state) => {
       const current = state.tasks[taskId]
-      if (isStopFenced(current) || currentStopEpoch(current) !== dispatchEpoch) return false
       const reviewAttempt = state.attempts[reviewAttemptId]
+      const valid = Boolean(
+        current
+        && reviewAttempt
+        && current.currentAttemptId === reviewAttemptId
+        && reviewAttempt.reportId === reportId
+        && (reviewAttempt.revisionId ?? null) === (revisionId ?? null)
+        && current.plan?.reportId === reportId
+        && current.status === 'review_running'
+        && !isStopFenced(current)
+        && currentStopEpoch(current) === dispatchEpoch,
+      )
+      if (!valid) return false
       reviewAttempt.status = 'running'
       reviewAttempt.dispatchedAt = dispatchedAt
       state.messages[messageId] = {
@@ -1359,12 +2342,14 @@ export class CentralAgentService {
       return true
     })
     if (!committed) {
-      return this.#abortDispatchAfterStop({
+      await this.#recordHistory({
+        kind: 'stale-analysis-review-dispatch',
         taskId,
         attemptId: reviewAttemptId,
-        sessionId: actualSessionId,
-        requestId,
+        reportId,
+        summary: '宿主接纳后最终提交发现当前 attempt/报告/停止已变化；不写 review_running',
       })
+      return { outcome: 'ignored', reason: 'stale-review-dispatch' }
     }
     const state = await this.store.read()
     return { outcome: 'review_dispatched', task: this.#taskView(state, taskId) }
@@ -1373,6 +2358,18 @@ export class CentralAgentService {
   async #completeReview(attempt, finalText) {
     const parsed = parseReviewVerdict(finalText)
     if (!parsed.ok) {
+      if (attempt.revisionId) {
+        return this.#failRevisionAttempt({
+          taskId: attempt.taskId,
+          attemptId: attempt.id,
+          kind: 'review',
+          reportId: attempt.reportId ?? null,
+          revisionId: attempt.revisionId,
+        }, {
+          code: parsed.code,
+          message: parsed.message,
+        })
+      }
       return this.#attention(attempt.taskId, attempt.id, {
         code: parsed.code,
         message: parsed.message,
@@ -1380,8 +2377,35 @@ export class CentralAgentService {
     }
     const reviewId = this.ids.review()
     const reviewedAt = this.clock.now()
-    await this.store.mutate((state) => {
+    const recorded = await this.store.mutate((state) => {
       const reviewAttempt = state.attempts[attempt.id]
+      const task = state.tasks?.[attempt.taskId]
+      const stale = (reason) => {
+        appendHistory(state, {
+          id: typeof this.ids.history === 'function' ? this.ids.history() : this.ids.message(),
+          kind: 'stale-analysis-review',
+          taskId: attempt.taskId,
+          attemptId: attempt.id,
+          reportId: reviewAttempt?.reportId ?? null,
+          at: reviewedAt,
+          summary: `旧审查回包未落盘：${reason}`,
+        })
+        return false
+      }
+      if (!reviewAttempt || !task) return stale('attempt-or-task-missing')
+      if (reviewAttempt.kind !== 'review') return stale('not-review-attempt')
+      if (task.currentAttemptId !== attempt.id) return stale('current-attempt-mismatch')
+      if (isStopFenced(task) || !isAttemptEpochCurrent(task, reviewAttempt)) return stale('stopped-or-epoch-changed')
+      const boundReportId = reviewAttempt.reportId ?? null
+      if (boundReportId) {
+        if (task.plan?.reportId !== boundReportId) return stale('report-not-current')
+        const duplicate = (task.reviewIds ?? []).some((id) => state.reviews?.[id]?.reportId === boundReportId)
+        if (duplicate) return stale('review-already-recorded')
+      } else if (task.analysisRevision) {
+        // 旧 attempt 没有 reportId：绝不能在新修订任务上猜最新报告；仅允许无修订的首次审查兼容路径。
+        return stale('legacy-attempt-without-report-id')
+      }
+      if (task.status !== 'review_running') return stale('task-not-review-running')
       reviewAttempt.status = parsed.verdict.verdict
       reviewAttempt.endedAt = reviewedAt
       state.reviews[reviewId] = {
@@ -1391,16 +2415,26 @@ export class CentralAgentService {
         sessionId: attempt.sessionId,
         phase: 'analysis',
         parentAttemptId: attempt.parentAttemptId ?? null,
+        reportId: boundReportId,
+        revisionId: reviewAttempt.revisionId ?? null,
         verdict: parsed.verdict.verdict,
         summary: parsed.verdict.summary,
         blocking: parsed.verdict.blocking,
         reviewedAt,
       }
-      const task = state.tasks[attempt.taskId]
       task.reviewIds.push(reviewId)
       task.reviewVerdict = parsed.verdict.verdict
       task.status = parsed.verdict.verdict === 'passed' ? 'reviewed' : 'review_blocked'
       task.updatedAt = reviewedAt
+      if (task.analysisRevision && reviewAttempt.revisionId && task.analysisRevision.revisionId === reviewAttempt.revisionId) {
+        task.analysisRevision.status = task.status === 'reviewed' ? 'reviewed' : 'review_blocked'
+        task.analysisRevision.updatedAt = reviewedAt
+        const entry = (task.analysisRevisions ?? []).find((item) => item.revisionId === reviewAttempt.revisionId)
+        if (entry) {
+          entry.status = task.analysisRevision.status
+          entry.updatedAt = reviewedAt
+        }
+      }
       // 审查通过 = 交付就绪（可验收/可批准）；阻断 = 需要用户决定返工或放弃。
       this.#notify(state, {
         taskId: attempt.taskId,
@@ -1411,15 +2445,20 @@ export class CentralAgentService {
         detail: parsed.verdict.summary,
         at: reviewedAt,
       })
+      return true
     })
+    if (!recorded) return { outcome: 'ignored', reason: 'stale-review' }
     const state = await this.store.read()
     return { outcome: 'review_recorded', task: this.#taskView(state, attempt.taskId) }
   }
 
-  async #clarify({ task, description, title, intent, reason, message, candidates = [], keepStatus = false }) {
+  async #clarify({ task, description, title, intent, reason, message, candidates = [], keepStatus = false, expectedHubBinding = undefined }) {
     const now = this.clock.now()
     const taskId = task?.id ?? this.ids.task()
     const written = await this.store.mutate((state) => {
+      // 既有任务的澄清写入是命令接纳线性化点：与首写同一事务内做绑定 guard，
+      // 拒绝时整体 reject（零状态修改、零通知、零 gateway 副作用）。
+      assertExpectedHubBinding(state, taskId, expectedHubBinding)
       let current = state.tasks[taskId]
       if (!current) {
         current = {
@@ -1478,7 +2517,7 @@ export class CentralAgentService {
     return { outcome: 'clarification_required', task: this.#taskView(state, taskId) }
   }
 
-  async #dispatch({ task, description, title, intent, target, topic = null }) {
+  async #dispatch({ task, description, title, intent, target, topic = null, expectedHubBinding = undefined }) {
     const startedAt = this.clock.now()
     const taskId = task?.id ?? this.ids.task()
     const attemptId = this.ids.attempt()
@@ -1493,9 +2532,20 @@ export class CentralAgentService {
       limits: this.knowledge.limits,
       clock: this.clock,
     })
-    const prompt = buildAnalysisPrompt({ description, workspace: target.canonical, knowledge })
+    const prompt = buildAnalysisPrompt({
+      description,
+      workspace: target.canonical,
+      knowledge,
+      taskId,
+      attemptId,
+      requestId,
+      requestedSessionId,
+    })
 
     const dispatchEpoch = await this.store.mutate((state) => {
+      // 既有任务的派发是命令接纳线性化点：guard 与“任务/attempt 首写”在同一事务内，
+      // 拒绝时不建 attempt、不调用 gateway（零网关副作用），也不推进任务状态。
+      assertExpectedHubBinding(state, taskId, expectedHubBinding)
       let current = state.tasks[taskId]
       if (!current) {
         current = {
@@ -1760,6 +2810,170 @@ export class CentralAgentService {
     return { outcome: 'attention_required', task: this.#taskView(state, taskId) }
   }
 
+  /** 修订派发失败：只对当前修订 attempt 持久化失败；旧失败只进历史，不覆盖新任务状态。 */
+  async #failAnalysisRevision(taskId, revisionId, attemptId, { code, message, preserveTask = false }) {
+    const at = this.clock.now()
+    let outcome = 'ignored'
+    await this.store.mutate((state) => {
+      const task = state.tasks?.[taskId]
+      const attempt = state.attempts?.[attemptId]
+      const revision = task?.analysisRevision
+      const current = Boolean(
+        task
+        && attempt
+        && revision
+        && revision.attemptId === attemptId
+        && revision.revisionId === revisionId
+        && task.currentAttemptId === attemptId,
+      )
+      if (!current || isStopFenced(task) || !isAttemptEpochCurrent(task, attempt)) {
+        appendHistory(state, {
+          id: typeof this.ids.history === 'function' ? this.ids.history() : this.ids.message(),
+          kind: 'stale-analysis-revision-failure',
+          taskId,
+          attemptId,
+          at,
+          summary: `${code}: ${message}（旧失败，不改当前任务状态）`,
+        })
+        return false
+      }
+      attempt.status = 'failed'
+      attempt.endedAt = at
+      attempt.error = { code, message }
+      revision.status = 'dispatch_failed'
+      revision.error = { code, message }
+      revision.updatedAt = at
+      const entry = (task.analysisRevisions ?? []).find((item) => item.revisionId === revisionId)
+      if (entry) {
+        entry.status = 'dispatch_failed'
+        entry.error = { code, message }
+        entry.updatedAt = at
+      }
+      if (preserveTask) {
+        appendHistory(state, {
+          id: typeof this.ids.history === 'function' ? this.ids.history() : this.ids.message(),
+          kind: 'analysis-revision-dispatch-failed-without-owner-change',
+          taskId,
+          attemptId,
+          at,
+          summary: `${code}: ${message}（归属已变化，保留任务现状，不写 needs_attention）`,
+        })
+        return true
+      }
+      task.status = 'needs_attention'
+      task.attention = { code, message, askedAt: at }
+      task.updatedAt = at
+      this.#notify(state, {
+        taskId,
+        attemptId,
+        type: 'failure',
+        kind: code,
+        title: task.title,
+        detail: message,
+        at,
+      })
+      outcome = 'attention_required'
+      return true
+    })
+    const state = await this.store.read()
+    return { ok: false, code, message, outcome, task: this.#taskView(state, taskId) }
+  }
+
+  /** 同一当前性规则（供 claim 前与 claim mutate 使用）：分析/复审都必须仍当前。 */
+  #isRevisionAttemptCurrentInState(state, attempt) {
+    const task = state?.tasks?.[attempt?.taskId]
+    const revision = task?.analysisRevision
+    if (!task || !attempt || !revision) return false
+    if (task.currentAttemptId !== attempt.id) return false
+    if (isStopFenced(task) || !isAttemptEpochCurrent(task, attempt)) return false
+    if (!['dispatching', 'running', 'processing'].includes(attempt.status)) return false
+    if (attempt.kind === 'review') {
+      return nonEmptyString(attempt.revisionId)
+        && revision.revisionId === attempt.revisionId
+        && nonEmptyString(attempt.reportId)
+        && task.plan?.reportId === attempt.reportId
+        && ['report_recorded', 'review_running'].includes(revision.status)
+        && ['review_pending', 'review_running'].includes(task.status)
+    }
+    return isAnalysisRevisionAttempt(attempt)
+      && revision.attemptId === attempt.id
+      && revision.revisionId === attempt.revisionId
+      && attempt.revisionOfReportId === revision.sourceReportId
+      && task.plan?.reportId === revision.sourceReportId
+      && ['dispatching', 'running'].includes(revision.status)
+      && ['dispatching', 'analysis_running'].includes(task.status)
+  }
+
+  /**
+   * 修订分析/复审的统一失败落盘：只有当前 attempt + 当前 revision/报告 + 未停止时才写失败；
+   * 旧回包只进 history，绝不把已被取代的任务写成 needs_attention。
+   */
+  async #failRevisionAttempt({ taskId, attemptId, kind, reportId = null, revisionId = null }, { code, message }) {
+    const at = this.clock.now()
+    let applied = false
+    await this.store.mutate((state) => {
+      const task = state.tasks?.[taskId]
+      const attempt = state.attempts?.[attemptId]
+      const revision = task?.analysisRevision
+      const current = Boolean(
+        this.#isRevisionAttemptCurrentInState(state, attempt)
+        && attempt
+        && revision
+        && (kind === 'review'
+          ? (revision.revisionId === revisionId
+            && attempt.reportId === reportId
+            && task.plan?.reportId === reportId)
+          : (revision.attemptId === attemptId
+            && attempt.revisionOfReportId === revision.sourceReportId)),
+      )
+      if (!current) {
+        appendHistory(state, {
+          id: typeof this.ids.history === 'function' ? this.ids.history() : this.ids.message(),
+          kind: 'stale-analysis-revision-failure',
+          taskId,
+          attemptId,
+          at,
+          summary: `${code}: ${message}（旧修订回包，不改当前任务状态）`,
+        })
+        return false
+      }
+      attempt.status = 'failed'
+      attempt.endedAt = at
+      attempt.error = { code, message }
+      revision.status = kind === 'review' ? 'review_failed' : 'report_failed'
+      revision.error = { code, message }
+      revision.updatedAt = at
+      const entry = (task.analysisRevisions ?? []).find((item) => item.revisionId === revision.revisionId)
+      if (entry) {
+        entry.status = revision.status
+        entry.error = { code, message }
+        entry.updatedAt = at
+      }
+      task.status = 'needs_attention'
+      task.attention = { code, message, askedAt: at }
+      task.updatedAt = at
+      this.#notify(state, {
+        taskId,
+        attemptId,
+        type: 'failure',
+        kind: code,
+        title: task.title,
+        detail: message,
+        at,
+      })
+      applied = true
+      return true
+    })
+    const state = await this.store.read()
+    return {
+      ok: false,
+      code,
+      message,
+      outcome: applied ? 'attention_required' : 'ignored',
+      task: this.#taskView(state, taskId),
+    }
+  }
+
   /** 把关键事件写成持久化通知（合并窗口内去重）。普通进度不得调用。 */
   #notify(state, { taskId, attemptId = null, type, kind = null, title = null, detail = null, at }) {
     return recordNotification(state, {
@@ -1863,6 +3077,21 @@ export class CentralAgentService {
       // 票 24：复用效果标注（用户/审查结果；无证据即 unknown，不改任务状态）。
       knowledgeEffect: collectTaskKnowledgeEffects(state, task),
       plan: task.plan ?? null,
+      // task-72：修订事实独立可查询；沿用现有任务阶段，不新增 UI 状态。
+      analysisRevision: task.analysisRevision
+        ? {
+            revisionId: task.analysisRevision.revisionId ?? null,
+            sourceReportId: task.analysisRevision.sourceReportId ?? null,
+            sourceReviewId: task.analysisRevision.sourceReviewId ?? null,
+            sourcePlanVersion: task.analysisRevision.sourcePlanVersion ?? null,
+            status: task.analysisRevision.status ?? null,
+            attemptId: task.analysisRevision.attemptId ?? null,
+            requestId: task.analysisRevision.requestId ?? null,
+            createdAt: task.analysisRevision.createdAt ?? null,
+            updatedAt: task.analysisRevision.updatedAt ?? null,
+            error: task.analysisRevision.error ?? null,
+          }
+        : null,
       currentAttemptId: task.currentAttemptId ?? null,
       approval: approval ? approvalView(approval) : null,
       activeApprovalId: task.activeApprovalId ?? null,

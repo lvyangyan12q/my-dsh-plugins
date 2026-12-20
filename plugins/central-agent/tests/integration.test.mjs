@@ -9,6 +9,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { registerRoutes } from '../src/routes.js'
+import { deriveResultAcceptanceBinding } from '../src/result-acceptance-binding.js'
 import { createFakeGit, createFakeVerifier } from './fake-git.mjs'
 import { createFakeFetchRegistry } from './fake-routes.mjs'
 import {
@@ -80,11 +81,14 @@ test('验收与集成批准分离：验收只记录 acceptance 并进入 accepte
   assert.equal(accepted.acceptance.reviewRound, 1)
   assert.equal(accepted.acceptance.planVersion, 'plan-1')
   // 验收人来自可信用户动作的 actor；来源动作被记录，调用方自报 by 不再参与授权。
-  assert.equal(accepted.acceptance.by, 'user:test')
+  // task-66 起代码任务走独立的结果验收能力：actor=local-client，源码仍是 user-action。
+  assert.equal(accepted.acceptance.by, 'local-client')
   assert.equal(accepted.acceptance.source.kind, 'user-action')
-  assert.equal(accepted.acceptance.source.actionId, 'acceptance-action-1')
-  assert.equal(accepted.acceptance.source.actor, 'user:test')
-  assert.equal(h.userActionResolver.calls.at(-1).kind, 'acceptance', '验收必须按 acceptance kind 校验来源')
+  assert.ok(typeof accepted.acceptance.source.actionId === 'string' && accepted.acceptance.source.actionId.length > 0)
+  assert.equal(accepted.acceptance.source.actor, 'local-client')
+  const persistedAcceptance = (await h.store.read()).tasks[reviewed.id].acceptance
+  assert.ok(persistedAcceptance.resultBinding, '代码任务验收必须冻结结果 binding')
+  assert.equal(persistedAcceptance.resultDigest, persistedAcceptance.resultBinding.resultDigest)
   assert.equal(accepted.decision.kind, 'accepted')
   assert.equal(mergeCalls(h).length, 0, '验收本身不得合并')
   assert.equal(h.verification.calls.length, 0, '验收本身不得验证')
@@ -94,37 +98,48 @@ test('验收与集成批准分离：验收只记录 acceptance 并进入 accepte
   assert.equal(accepted.integrationApproval, null)
 })
 
-test('验收来源必须是可信用户动作：未注入 resolver 或动作未注册一律 403，且不写验收事实', async (t) => {
+test('验收来源必须是可信用户动作：裸 actionId 与未注入结果能力一律明确拒绝，且不写验收事实', async (t) => {
   const h = acceptanceHarness(t)
   const { task } = await driveToCodeReviewed(h, { scopeSummary: SCOPE })
   assert.equal(task.status, 'reviewed')
 
-  // 1) 有 resolver，但动作未注册（调用方自报 actionId 无效）。
+  // 1) 裸 actionId（无结果 binding/中枢绑定）被新契约明确拒绝，而不是改成成功。
   await assert.rejects(
     h.service.acceptResult(task.id, { actionId: 'forged-acceptance-action' }),
     (error) => {
-      assert.equal(error.code, 'acceptance-source-untrusted')
-      assert.equal(error.status, 403)
-      assert.match(error.details.reason, /unknown-action|not-trusted/)
+      assert.equal(error.code, 'acceptance/binding-required')
+      assert.equal(error.status, 409)
       return true
     },
   )
-  // 2) 完全没有 resolver（宿主未提供用户动作注册表）。
+  // 2) 即使没有用户动作注册表，裸 actionId 同样被结果 binding 契约拒绝。
   const bare = reopenService(h, { userActionResolver: null })
   await assert.rejects(
     bare.acceptResult(task.id, { actionId: 'forged-acceptance-action' }),
     (error) => {
-      assert.equal(error.code, 'acceptance-source-untrusted')
-      assert.equal(error.status, 403)
-      assert.equal(error.details.reason, 'resolver-missing')
+      assert.equal(error.code, 'acceptance/binding-required')
+      assert.equal(error.status, 409)
       return true
     },
   )
   await assert.rejects(bare.acceptResult(task.id), (error) => {
-    assert.equal(error.code, 'acceptance-source-untrusted')
-    assert.equal(error.details.reason, 'action-id-missing')
+    assert.equal(error.code, 'acceptance/binding-required')
     return true
   })
+
+  // 3) 未注入结果确认能力：即使携带可核对 binding/hubBinding，也 fail closed。
+  const derived = deriveResultAcceptanceBinding(await h.store.read(), task.id)
+  assert.equal(derived.ok, true)
+  const hubBinding = await h.ensureHubBinding(task.id)
+  const noCapability = reopenService(h, { userActionResolver: null, resultAcceptanceResolver: null })
+  await assert.rejects(
+    noCapability.acceptResult(task.id, {
+      actionId: 'forged-acceptance-action',
+      expectedBinding: derived.binding,
+      expectedHubBinding: hubBinding,
+    }),
+    (error) => error.code === 'acceptance-capability-unavailable',
+  )
 
   // 失败路径没有写验收事实：任务仍 reviewed，没有 acceptance/decision/history 副作用。
   const after = await h.service.getTask(task.id)
@@ -248,7 +263,7 @@ test('重复验收只生效一次：不重复记录、不重复通知、不产�
   assert.equal(duplicate.status, 'accepted')
   assert.deepEqual(duplicate.acceptance, first.acceptance, '重复验收不得改写验收记录')
   assert.equal(mergeCalls(h).length, 0)
-  assert.equal(duplicate.decision.by, 'user:test', '首次验收事实不被覆盖')
+  assert.equal(duplicate.decision.by, 'local-client', '首次验收事实不被覆盖')
 })
 
 test('纯分析任务验收即 completed，不产生集成状态（既有行为保持）', async (t) => {

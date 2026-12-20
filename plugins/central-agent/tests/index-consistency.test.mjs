@@ -15,6 +15,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { createLiveAgentLookup } from '../src/index.js'
 import { createIndexConsistencyChecker } from '../src/index-consistency.js'
 import { createFileKnowledgeWriter } from '../src/knowledge-writer.js'
 
@@ -125,4 +126,100 @@ test('索引与文章缺失时报告结构化问题而不是抛异常', async (t
   })
   assert.equal(result.ok, false)
   assert.ok(result.problems.some((item) => item.code === 'index-unreadable'))
+})
+
+// ---------------------------------------------------------------- 真实 Cordis 身份桥契约
+//
+// task-53：开始实施确认模块要求同步 resolver；index 必须每次动态读取宿主同步权威注册表
+// `ctx.agents.get(sessionId)`（sessionController 自身 live 判定的同源数据），不能缓存旧实例。
+// 这里用真实 @deepseek-ai/cordis Context/Service 验证 host.get('agents') 的访问契约、
+// 实例替换、端口缺失与 get 抛错；不是源码 regex。
+
+const CORDIS_SPECIFIER = process.env.DSH_CORDIS_ENTRY?.trim() || '@deepseek-ai/cordis'
+let cordis = null
+try {
+  cordis = await import(CORDIS_SPECIFIER)
+} catch {
+  cordis = null
+}
+const cordisSkipReason = cordis
+  ? false
+  : `未安装 ${CORDIS_SPECIFIER}；设置 DSH_CORDIS_ENTRY 或 DSH_REQUIRE_CORDIS_CONTRACT=1`
+const realCordisTest = cordis
+  ? (name, fn) => test(name, fn)
+  : (name, fn) => test(name, { skip: cordisSkipReason }, fn)
+
+function agentFor(sessionId, label) {
+  return { id: sessionId, label, session: { id: sessionId, header: { id: sessionId } } }
+}
+
+/** 真实 Cordis 服务：只实现身份桥需要的同步 get。 */
+function createAgentsServicePlugin() {
+  const { Service } = cordis
+  return class AgentsStub extends Service {
+    constructor(scope) {
+      super(scope, 'agents')
+      this.entries = new Map()
+    }
+
+    get(id) {
+      return this.entries.get(id)
+    }
+  }
+}
+
+realCordisTest('真实 Cordis：身份桥每次动态读取 agents.get，替换实例立即生效且不缓存', async () => {
+  const { Context } = cordis
+  const ctx = new Context()
+  try {
+    const provider = await ctx.plugin(createAgentsServicePlugin())
+    const registry = ctx.get('agents')
+    assert.ok(registry && typeof registry.get === 'function', '真实 Cordis 中应能通过 get 读取 agents 服务')
+    const agentA = agentFor('s1', 'A')
+    const agentB = agentFor('s1', 'B')
+    registry.entries.set('s1', agentA)
+
+    const lookup = createLiveAgentLookup(ctx)
+    assert.equal(lookup('s1'), agentA, '必须返回同一 live 实例')
+    assert.equal(lookup('missing'), null)
+
+    registry.entries.set('s1', agentB)
+    assert.equal(lookup('s1'), agentB, '实例替换后必须读到新实例，不能缓存')
+    assert.notEqual(lookup('s1'), agentA)
+
+    // 在真实子注入 scope 内使用（与 index attach(host) 的访问方式一致）。
+    let scopedLookup = null
+    await ctx.plugin({
+      inject: ['agents'],
+      apply(scope) {
+        scopedLookup = createLiveAgentLookup(scope)
+      },
+    })
+    assert.equal(scopedLookup('s1'), agentB, '注入 scope 内的 get 访问契约必须可用')
+
+    // get 抛错 → failclosed null（不抛出到调用方）。
+    const originalGet = registry.get.bind(registry)
+    registry.get = () => {
+      throw new Error('registry disposed')
+    }
+    assert.equal(lookup('s1'), null, 'get 抛错必须 failclosed 为 null')
+    registry.get = originalGet
+
+    // 端口卸载/实例替换后旧引用不得继续提供 live 身份。
+    await provider.dispose()
+    assert.equal(lookup('s1'), null, 'agents 端口缺失后必须 failclosed，不能回退缓存')
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+realCordisTest('真实 Cordis：缺少 agents 服务时身份桥 failclosed', async () => {
+  const { Context } = cordis
+  const ctx = new Context()
+  try {
+    const lookup = createLiveAgentLookup(ctx)
+    assert.equal(lookup('s1'), null, '缺少宿主 agents 服务时不得用缓存/异步回退')
+  } finally {
+    await ctx.fiber.dispose()
+  }
 })
