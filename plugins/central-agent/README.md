@@ -6,6 +6,14 @@
 > [docs/agents/issue-tracker.md](../../docs/agents/issue-tracker.md)。
 > `.scratch/` 是本地忽略目录：规划与票据不随本仓库分发，也不与真实 Obsidian 知识库混放。
 
+## 2026-12-20 DSH 0.3.0-rc.4 兼容（优先于下文历史记录）
+
+- **`engines.dsh` 扩到 `>=0.2.2-rc.1 <0.4.0-0`**：此前声明 `<0.3.0-0`，rc.4 宿主会按插件兼容门禁拒绝加载；代码对 0.2.2 与 0.3.x 同时兼容。
+- **global 工具清单读取兼容两代 API**：0.3.x 移除了 `tools.definitions(scope?)`，改用 `tools.getAll(scope?)`；`src/hub-apply.js` 优先用 `getAll`，旧宿主回退 `definitions`。隔离仍以 `tools.restrict({ deny })` + `tools/change` 完成，缺任一 API 仍 fail closed。
+- **`lib/client.js` 预构建入库**：按仓库 rc.4 Git 加载约定（[docs/plugin-development.md](../../docs/plugin-development.md)），根 `.gitignore` 放行 `plugins/central-agent/lib/`，插件 `.gitignore` 不再忽略 `lib/`，`lib/client.js` 由 `node build.mjs` 重新构建后提交。
+- 本轮全量测试：**842/842 通过、0 失败、0 跳过**（设置 `DSH_CORDIS_ENTRY=file:///F:/ai-project/deepseek-harness/vendor/cordis/lib/index.js` 使 10 个真实 Cordis 契约用例实际执行）。
+- 这只是兼容性改动，**不代表整体验收完成**；真实 GUI 与 preset 运行态仍未加载验收。
+
 ## 2026-11-19 最新状态（优先于下文历史记录）
 
 - **整体尚未完成验收**。交互以中枢对话为主，面板是辅助；范围批准不等于开始实施。

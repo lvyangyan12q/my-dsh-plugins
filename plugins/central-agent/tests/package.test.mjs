@@ -22,8 +22,12 @@ test('插件包声明无构建的 ESM Host 插件形态（客户端构建是可�
     assert.ok(existsSync(join(pluginDir, patchPath)), `bundle patch 必须存在：${patchPath}`)
   }
   assert.match(pkg.engines?.dsh ?? '', />=0\.2\.2-rc\.1/)
-  assert.match(pkg.engines?.dsh ?? '', /<0\.3\.0-0/)
-  // Host 入口仍是直接可加载的 ESM；build 只用于可选的 Web 客户端 bundle（产物不入库）。
+  assert.match(pkg.engines?.dsh ?? '', /<0\.4\.0-0/)
+  // 0.3.0-rc.4 必须落在声明范围内（semver 预发布按 includePrerelease 匹配），否则 DSH 兼容门禁会拒绝加载。
+  const range = pkg.engines?.dsh ?? ''
+  assert.match(range, />=\s*0\.2\.2-rc\.1/)
+  assert.match(range, /<\s*0\.4\.0-0/)
+  // Host 入口仍是直接可加载的 ESM；build 只用于可选的 Web 客户端 bundle。
   assert.equal(pkg.main, 'src/index.js')
   assert.equal(pkg.scripts?.build, 'node build.mjs')
   assert.equal(pkg.scripts?.test, 'node --test "tests/*.test.mjs"')

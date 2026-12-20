@@ -56,14 +56,20 @@ test('视图模型是纯模块，不导入 React、不联网、无第三方依�
   assert.doesNotMatch(source, /\bdocument\./)
 })
 
-test('构建脚本产出 DSH 客户端模块格式，并标注构建产物不入库', async () => {
+test('构建脚本产出 DSH 客户端模块格式；lib/client.js 预构建入库供 Git 直接加载', async () => {
   const build = await readText('build.mjs')
   assert.match(build, /esbuild/)
   assert.match(build, /__ModuleLoader__/)
   assert.match(build, /dsh-central-agent/)
   assert.match(build, /src\/client\.js|'src',\s*'client\.js'|client\.js/)
+  // rc.4 Git 加载约定：预构建 lib/client.js 入库（见 docs/plugin-development.md），
+  // 插件 .gitignore 不得再忽略 lib/。
   const gitignore = await readText('.gitignore').catch(() => '')
-  assert.match(gitignore, /lib\/?/, '客户端构建产物目录应被忽略，不把产物入库')
+  assert.doesNotMatch(gitignore, /^\s*lib\/?\s*$/m, 'lib/ 不得被忽略：预构建产物随源码入库')
+  assert.ok(existsSync(join(pluginDir, 'lib', 'client.js')), '缺少预构建产物 lib/client.js（运行 node build.mjs 生成）')
+  const bundle = await readText('lib/client.js')
+  assert.match(bundle, /__ModuleLoader__\.load\(/)
+  assert.match(bundle, /dsh-central-agent/)
 })
 
 test('README 记录客户端入口、数据来源路由、状态映射与未实现项', async () => {

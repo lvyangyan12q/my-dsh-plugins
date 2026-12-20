@@ -8,6 +8,7 @@
 my-dsh-plugins/
 ├── plugins/
 │   ├── bug-solver/bridge/       # bug-solver-dispatch（Host 插件，无构建）
+│   ├── central-agent/           # dsh-central-agent（Host + Client）
 │   ├── kaogong/                 # @deepseek-ai/dsh-tool-kaogong（Host + Client）
 │   ├── learning-classroom/      # @deepseek-ai/dsh-learning-classroom（Host + Client）
 │   ├── paper-reader/            # dsh-paper-reader（Host + Client）
@@ -34,7 +35,7 @@ my-dsh-plugins/
    - `files` 需包含 `lib/`（或具体构建文件）与 `cordis.patch.yml`。
 3. **预构建 `lib/` 入库（Git 加载关键）**：
    - DSH `dsh plugin add` 底层调用 `pnpm`。若插件没有提交预构建 `lib/`，pnpm 会尝试执行 `prepare` 脚本，且默认会被安全策略拦截（需写入 `<profile>/pnpm-workspace.yaml` 的 `allowBuilds`）。
-   - 当前仓库在根 `.gitignore` 中显式放行 5 个插件的 `lib/`（排除 `*.map`），确保直接从 Git 子目录安装时**零 `prepare`、零 `allowBuilds`**。
+   - 当前仓库在根 `.gitignore` 中显式放行 6 个插件的 `lib/`（排除 `*.map`），确保直接从 Git 子目录安装时**零 `prepare`、零 `allowBuilds`**。
 
 ## 3. 从 Git 仓库挂载插件
 

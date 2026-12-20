@@ -754,13 +754,20 @@ export function apply(ctx, config = {}) {
     throw new Error('central-agent hub 工具层需要 tools 服务（inject: tools）')
   }
   // 安全边界：没有隔离 API 就没有可验证的隔离；必须显式失败，不得静默跳过。
-  // `definitions(undefined)` 提供 global 层工具清单（restrict 的 known 集合正是这一层），
+  // 读取 global 层工具清单（restrict 的 known 集合正是这一层）的 API 随宿主版本变化：
+  // - DSH 0.3.x：`getAll(scope?)`（`definitions()` 已移除）；
+  // - DSH 0.2.2：`definitions(scope?)`。
   // `on('tools/change')` 覆盖晚注册/移除（例如 MCP 在 preset 激活后才连上）。
+  const listGlobalTools = typeof ctx.tools.getAll === 'function'
+    ? (scope) => ctx.tools.getAll(scope)
+    : typeof ctx.tools.definitions === 'function'
+      ? (scope) => ctx.tools.definitions(scope)
+      : null
   if (typeof ctx.tools.restrict !== 'function'
-    || typeof ctx.tools.definitions !== 'function'
+    || listGlobalTools === null
     || typeof ctx.on !== 'function') {
     throw new Error(
-      'central-agent hub 工具层需要 tools.restrict/definitions 与 ctx.on 以隔离全局工具（禁止无隔离启动）',
+      'central-agent hub 工具层需要 tools.restrict 与 tools.getAll/definitions 及 ctx.on 以隔离全局工具（禁止无隔离启动）',
     )
   }
   const definition = createCentralAgentTool(ctx, config)
@@ -770,7 +777,7 @@ export function apply(ctx, config = {}) {
     let dirty = false
     const sameNames = (left, right) => left.size === right.size && [...left].every((name) => right.has(name))
     const desiredDeny = () => {
-      const visible = ctx.tools.definitions(undefined)
+      const visible = listGlobalTools(undefined)
       if (!Array.isArray(visible)) {
         throw new Error('central-agent hub 工具层无法读取全局工具列表以隔离（禁止降级为无隔离）')
       }

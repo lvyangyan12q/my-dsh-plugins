@@ -124,12 +124,13 @@ function createFacade(result = { ok: true }, options = {}) {
 }
 
 /**
- * 工具注册表 fake：覆盖 preset 隔离所需的 register/definitions/restrict 与 tools/change。
- * - `globals` 模拟 root/宿主全局工具（MCP 等）；`definitions(undefined)` 只返回它们；
+ * 工具注册表 fake：覆盖 preset 隔离所需的 register/getAll/definitions/restrict 与 tools/change。
+ * - `globals` 模拟 root/宿主全局工具（MCP 等）；`getAll(undefined)`/`definitions(undefined)` 只返回它们；
  * - `restrictions` 模拟 scoped restriction 的叠加语义（post-register 的 deny 只增不减才算生效）；
  * - `on(..., { prepend: true })` 复刻 Cordis 监听器顺序，用于验证同步观察者看到的可见性。
+ * - `legacyOnly: true` 时只提供 DSH 0.2.2 的 `definitions()`（没有 0.3 的 `getAll()`）。
  */
-function createCtx({ facade, facadeService = 'centralAgent', withEffect = true } = {}) {
+function createCtx({ facade, facadeService = 'centralAgent', withEffect = true, legacyOnly = false } = {}) {
   const registered = []
   const services = {}
   const globals = []
@@ -151,6 +152,12 @@ function createCtx({ facade, facadeService = 'centralAgent', withEffect = true }
       const index = current.indexOf(item)
       if (index >= 0) current.splice(index, 1)
     }
+  }
+  const listNames = (scope) => {
+    const names = scope === undefined
+      ? [...globals]
+      : [...globals, ...registered.map((definition) => definition.name)]
+    return names.map((name) => ({ name }))
   }
   const ctx = {
     registered,
@@ -180,11 +187,9 @@ function createCtx({ facade, facadeService = 'centralAgent', withEffect = true }
           emit('tools/change')
         }
       },
+      ...(legacyOnly ? {} : { getAll: listNames }),
       definitions(scope) {
-        const names = scope === undefined
-          ? [...globals]
-          : [...globals, ...registered.map((definition) => definition.name)]
-        return names.map((name) => ({ name }))
+        return listNames(scope)
       },
       restrict(filter) {
         const entry = {
@@ -329,36 +334,58 @@ describe('central-agent hub 工具层：注册契约', () => {
 // ---------------------------------------------------------------- preset 全局工具隔离
 
 describe('central-agent hub 工具层：preset 全局工具隔离', () => {
-  it('缺少 tools.restrict/definitions 或 ctx.on 时 fail closed，不注册工具', () => {
-    for (const missing of ['restrict', 'definitions']) {
+  it('缺少 tools.restrict/getAll+definitions 或 ctx.on 时 fail closed，不注册工具', () => {
+    const shapes = [
+      // 新宿主（0.3）：只有 getAll(scope?)
+      { label: 'restrict', tools: { register() { throw new Error('must not register') }, getAll: () => [], restrict: () => () => {} }, remove: 'restrict' },
+      { label: 'getAll', tools: { register() { throw new Error('must not register') }, getAll: () => [], restrict: () => () => {} }, remove: 'getAll' },
+      // 旧宿主（0.2.2）：只有 definitions(scope?)
+      { label: 'restrict', tools: { register() { throw new Error('must not register') }, definitions: () => [], restrict: () => () => {} }, remove: 'restrict' },
+      { label: 'definitions', tools: { register() { throw new Error('must not register') }, definitions: () => [], restrict: () => () => {} }, remove: 'definitions' },
+    ]
+    for (const { label, tools, remove } of shapes) {
       const calls = []
-      const tools = {
-        register(definition) {
-          calls.push(definition)
-          return () => {}
-        },
-        definitions: () => [],
-        restrict: () => () => {},
+      tools.register = (definition) => {
+        calls.push(definition)
+        return () => {}
       }
-      delete tools[missing]
+      delete tools[remove]
       assert.throws(
         () => hubApply({ tools, get() {}, on() { return () => {} } }),
-        /隔离|restrict|definitions|on/,
-        `${missing} 缺失时必须明确失败`,
+        /隔离|restrict|getAll|definitions|on/,
+        `${label} 缺失时必须明确失败`,
       )
-      assert.equal(calls.length, 0, `${missing} 缺失时不得注册工具`)
+      assert.equal(calls.length, 0, `${label} 缺失时不得注册工具`)
     }
     const noOn = {
       tools: {
         register() {
           throw new Error('must not register')
         },
-        definitions: () => [],
+        getAll: () => [],
         restrict: () => () => {},
       },
       get() {},
     }
-    assert.throws(() => hubApply(noOn), /隔离|restrict|definitions|on/, 'ctx.on 缺失时必须明确失败')
+    assert.throws(() => hubApply(noOn), /隔离|restrict|getAll|definitions|on/, 'ctx.on 缺失时必须明确失败')
+  })
+
+  it('旧宿主只有 definitions（无 getAll）时仍可隔离；新宿主只调用 getAll', () => {
+    const legacy = createCtx({ legacyOnly: true })
+    legacy.globals.push('tool-bash')
+    install(legacy)
+    const denied = new Set(legacy.restrictions.flatMap((entry) => [...entry.deny]))
+    assert.ok(denied.has('tool-bash'))
+    assert.equal(denied.has('central_agent'), false)
+
+    // 新宿主（0.3）：definitions 已移除；只提供 getAll，隔离仍必须成立。
+    const modern = createCtx()
+    delete modern.tools.definitions
+    modern.globals.push('tool-bash')
+    install(modern)
+    const modernDenied = new Set(modern.restrictions.flatMap((entry) => [...entry.deny]))
+    assert.ok(modernDenied.has('tool-bash'))
+    assert.equal(modernDenied.has('central_agent'), false)
   })
 
   it('用动态 deny 隔离 preset scope 的全局工具，central_agent 保持唯一', () => {
@@ -1459,6 +1486,9 @@ describe('central-agent hub 工具层：真实 Cordis 契约', () => {
         registered.push(definition)
         return () => {}
       },
+      getAll() {
+        return []
+      },
       definitions() {
         return []
       },
@@ -1482,6 +1512,9 @@ describe('central-agent hub 工具层：真实 Cordis 契约', () => {
       register(definition) {
         bareRegistered.push(definition)
         return () => {}
+      },
+      getAll() {
+        return []
       },
       definitions() {
         return []
@@ -1548,6 +1581,9 @@ describe('central-agent hub 工具层：真实 Cordis 契约', () => {
         this.registered.push(definition)
         return () => {}
       }
+      getAll() {
+        return []
+      }
       definitions() {
         return []
       }
@@ -1581,6 +1617,9 @@ describe('central-agent hub 工具层：真实 Cordis 契约', () => {
       register(definition) {
         this.registered.push(definition)
         return () => {}
+      }
+      getAll() {
+        return []
       }
       definitions() {
         return []
@@ -1626,7 +1665,11 @@ describe('central-agent hub 工具层：真实 Cordis 契约', () => {
     const agentKey = {}
     const agent = createScope(root, agentKey)
     bindScopeParent(agentKey, presetKey)
-    const names = (scope) => root.tools.definitions(scope).map((tool) => tool.name).sort()
+    // 宿主 API 随版本变化：0.3.x 用 getAll(scope)，0.2.2 用 definitions(scope)。
+    const listTools = typeof root.tools.getAll === 'function'
+      ? (scope) => root.tools.getAll(scope)
+      : (scope) => root.tools.definitions(scope)
+    const names = (scope) => listTools(scope).map((tool) => tool.name).sort()
 
     assert.deepEqual(names(agentKey), ['central_agent'], 'agent scope 只应看到 preset 工具')
     assert.ok(names(undefined).includes('host-global'), 'root 全局视图不受 preset restriction 影响')
