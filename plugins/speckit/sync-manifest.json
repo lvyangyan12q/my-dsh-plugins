@@ -1,0 +1,81 @@
+{
+  "generatedBy": "build/sync-from-cordev.mjs",
+  "source": "E:\\work\\project\\co-dev",
+  "sourceRevision": "a9ef70d77f7b788f0c00d59243719335288b8624",
+  "skills": [
+    "using-speckit",
+    "speckit-specify",
+    "ask-speckit",
+    "output-design"
+  ],
+  "files": [
+    {
+      "path": "skills/using-speckit/SKILL.md",
+      "sha256": "9a9417ca6cf18defa43fda52c22c43b99cd85515c63bee99189a57b609726c2b"
+    },
+    {
+      "path": "skills/speckit-specify/SKILL.md",
+      "sha256": "bb1193d1b324bbfc912bfb8adeaf6c37d79434fcb9dcb2aaddf42ee7ede8468b"
+    },
+    {
+      "path": "skills/ask-speckit/SKILL.md",
+      "sha256": "c0f3e4e59979f236c09a8527abbf7f8a08248bc4dda0bcb902e05cfdfb97589f"
+    },
+    {
+      "path": "skills/output-design/examples/message-delivery.json",
+      "sha256": "81c5d46e5dd525be3369daf0212e00345473de6a54de1d3b6ff2a33312e879b7"
+    },
+    {
+      "path": "skills/output-design/LICENSE",
+      "sha256": "0f1b2be52663101984258004881a4e9d05b0abdf8ddb79b0744e3240c70a4dfb"
+    },
+    {
+      "path": "skills/output-design/references/asd-ste100.md",
+      "sha256": "170fe5ed387fb1963e9ded2ee4bea00a92d1485a2841f9e9b6b20cc2e4220511"
+    },
+    {
+      "path": "skills/output-design/references/chinese-expression.md",
+      "sha256": "06b0ffac257b72e5177b348248b9327af640cc50c46e8fc6ce8312ac62de8454"
+    },
+    {
+      "path": "skills/output-design/references/english-expression.md",
+      "sha256": "ffd99f16cb5902ba8419d1a2b53804c26124266f9f06162a1c6e0229c3e32e90"
+    },
+    {
+      "path": "skills/output-design/references/visual-explainers.md",
+      "sha256": "03550fb4b0f027bdf4f141c4c79693e2944cdf88452c7dc133cd29dbb2dec421"
+    },
+    {
+      "path": "skills/output-design/scripts/render_explainer.py",
+      "sha256": "f76c3b70d6cf9bbfecd088fb0abe6cd1d0abed68fa1fbd89aeebe73256220ff4"
+    },
+    {
+      "path": "skills/output-design/scripts/test_render_explainer.py",
+      "sha256": "d74c88deff505be74cd184fe16cf9885b3ea3126aa74cd904b382c5dcec8565e"
+    },
+    {
+      "path": "skills/output-design/SKILL.md",
+      "sha256": "ad6a2ccda48ed4a99ff3b6f6192db4d29651861b14c59029b689fb5d8ed17c59"
+    },
+    {
+      "path": "scripts/powershell/create-new-feature.ps1",
+      "sha256": "c2fd9a7e4a461fb003911b28feb98f08525d0b8f30d420d6e227890bdce9b078"
+    },
+    {
+      "path": "scripts/powershell/common.ps1",
+      "sha256": "f17e2c63b17bf4f96ec0613910601dd42a123e91cf2c58c38111eb0a65f4f410"
+    },
+    {
+      "path": "templates/spec-template.md",
+      "sha256": "dd5b92ccd5ec6ca18dba7e27bdf946424380bb4e63eacf31478ef0a6386de057"
+    },
+    {
+      "path": "templates/checklist-template.md",
+      "sha256": "9537a46969dc0d1b02ac771badcce0f13e67eda65f5ea51a94267a3213b74b45"
+    },
+    {
+      "path": "docs/agents/README.md",
+      "sha256": "08198d888c65dfb5826a1385f1aa3fd925be4747b974034d56af9ca0c31636aa"
+    }
+  ]
+}

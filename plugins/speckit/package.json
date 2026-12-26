@@ -1,0 +1,38 @@
+{
+  "name": "dsh-speckit",
+  "version": "0.1.0-m0",
+  "private": true,
+  "description": "Speckit 规格驱动开发模式：DSH Agent 预设 + 内置技能、流程规则与确定性脚本",
+  "type": "module",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "presets",
+    "skills",
+    "scripts",
+    "templates",
+    "docs",
+    "sync-manifest.json",
+    "README.md"
+  ],
+  "scripts": {
+    "sync": "node build/sync-from-cordev.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": [
+        "./presets/speckit.patch.yml",
+        "./presets/speckit-reviewer.patch.yml"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.2-rc.1 <0.5.0-0"
+  }
+}

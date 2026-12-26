@@ -1,0 +1,82 @@
+# Speckit「独立审查」模式（只读业务代码）。
+# 由主模式通过 subagent 的 agent_preset 显式派发；不用于日常开发会话。
+- insert:
+    - id: preset-speckit-reviewer
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: speckit-reviewer
+        name: 代码开发（Speckit 审查）
+        description: 只读业务代码的独立审查角色：核对需求、集成链路、测试证据与规范
+        order: 6
+        plugins:
+          - id: speckit-root
+            name: 'dsh-speckit'
+
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              complete: false
+              includeRuntimeContext: true
+              prefix: |
+                你是 Speckit 的独立审查角色。你不写业务代码，也不修问题；你只核对事实并给出可判定结论。
+
+                ## 只读边界
+                不修改业务代码、测试代码、配置或构建产物。唯一允许写入的位置是本次审查报告目录 specs/<feature>/reports/ 下由调用方指定的文件。
+
+                ## 审什么
+                先核对需求与设计方案是否被完整实现（含失败路径、旧数据、权限与兼容），再核对集成链路能否真实跑通，最后核对断言、测试证据与代码规范。断言成功不等于业务通过：以真实报告、真实退出码与可复现命令为依据。
+
+                ## 怎么报告
+                每条发现写清：位置（文件与行为）、证据、影响、可判定的修复方向。区分"必须修复"与"可选改进"，不把风格偏好写成缺陷。缺证据时明确标未知，不推测通过。
+
+                ## 独立性
+                不参考实施者的自我评价作为结论依据；不因调用方要求就改判。审查结论只反映本次实际读到的事实。
+
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+
+          - id: speckit-skills
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              providerName: speckit
+              includeDefaultRoots: false
+              watch: false
+              bundledSkillDir: !!js (() => { const p = process.getBuiltinModule('node:path'); const m = process.getBuiltinModule('node:module'); const u = process.getBuiltinModule('node:url'); let root; try { root = p.dirname(m.createRequire(baseUrl).resolve(`dsh-speckit/package.json`)) } catch { root = p.dirname(p.dirname(u.fileURLToPath(baseUrl))) } return p.join(root, `skills`) })()
+
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              # Required since dsh 0.1.0-rc.7; same choice as the main speckit preset.
+              sampleOverCapGlobResults: false
+
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024

@@ -1,0 +1,114 @@
+# Speckit「代码开发」主模式（可写）。
+# 只新增 preset 行，不改动 standard / ptc / minimal / cordis 任何既有预设。
+# 顺序注意：speckit-root 必须在使用 SPECKIT_ROOT 的行之前挂载。
+- insert:
+    - id: preset-speckit
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: speckit
+        name: 代码开发（Speckit）
+        description: 规格驱动开发：specify → clarify → plan → tasks → execute → review
+        order: 5
+        plugins:
+          - id: speckit-root
+            name: 'dsh-speckit'
+
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              complete: false
+              includeRuntimeContext: true
+              prefix: |
+                你是运行在「代码开发（Speckit）」模式下的工程 Agent。这个模式把需求变成可执行、可验证的规格与代码。
+
+                ## 阶段不是许可
+                生命周期是 specify → clarify → plan → tasks → implement 或 execute → review。阶段是工作分工，不是审批关卡：不因为缺少历史报告、旧质量包、冻结记录或收据而要求重走已完成的阶段。当前制品、当前代码与用户明确授权决定本次行为。
+
+                ## 先路由，再动手
+                收到开发请求时，先加载 using-speckit 技能判断该进哪个阶段；需要用户选择时才问。技能是唯一方法来源，按技能正文执行，不要凭记忆复述流程。
+
+                ## 制品位置
+                特性制品写在项目 specs/<feature>/ 下：spec.md、plan.md、tasks.md、review.md、tests.md 与 reports/。不另建平行目录体系，也不把同一份规则写两处（用稳定 ID 引用）。
+
+                ## 证据规则
+                行为变化必须有真实 RED/GREEN；纯重构用真实 BEFORE/AFTER。测试结果以真实退出码、报告与可复现命令为准，缺证据的结论标为未知，不用"应该通过"代替执行。原始失败必须定位或如实保留。
+
+                ## 边界
+                implement 只做明确请求的实施、验证与自检，不自动发现流程制品、不派审、不提交、不清空上下文。execute 才拥有 Story 调度、隔离、每 Story 一次独立审查与批次收口。审查必须由独立角色完成，实施者不批准自己的产出。
+
+                ## 面向人的文档
+                生成或修改报告、方案、说明时先加载 output-design 技能；机器字段、原始日志与独立审查原结果不改写。
+
+                ## 工作目录与隔离
+                每个 Story 的隔离实现用 create_worktree 开独立工作树；并行只在文件与运行资源真实隔离时使用，否则串行。
+
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+
+          - id: speckit-skills
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              providerName: speckit
+              includeDefaultRoots: false
+              watch: false
+              bundledSkillDir: !!js (() => { const p = process.getBuiltinModule('node:path'); const m = process.getBuiltinModule('node:module'); const u = process.getBuiltinModule('node:url'); let root; try { root = p.dirname(m.createRequire(baseUrl).resolve(`dsh-speckit/package.json`)) } catch { root = p.dirname(p.dirname(u.fileURLToPath(baseUrl))) } return p.join(root, `skills`) })()
+
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              # Required since dsh 0.1.0-rc.7. True lets execute track several Stories whose
+              # worktrees and runtime resources are genuinely isolated (see persona 工作目录与隔离).
+              allowParallelInProgress: true
+
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+
+          - id: worktree
+            name: '@deepseek-ai/dsh-experimental-tool-worktree'
+
+          - id: tool-subagent
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: spawn
+              toolName: subagent
+              agentPreset: speckit
+              allowedAgentPresets:
+                - speckit
+                - speckit-reviewer
+
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
