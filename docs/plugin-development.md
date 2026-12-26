@@ -1,6 +1,6 @@
 # DSH 插件开发与 Git 加载说明
 
-本仓库维护多个适配 DeepSeek Harness（DSH）`0.3.0-rc.4` 的插件，并支持通过 `dsh plugin --profile <name> add` 直接从 Git 仓库子目录加载。
+本仓库维护多个适配 DeepSeek Harness（DSH）`0.3.0-rc.4` 与 `0.4.0-alpha.1`（`0.3` / `0.4` 双线）的插件，并支持通过 `dsh plugin --profile <name> add` 直接从 Git 仓库子目录加载。
 
 ## 1. 当前仓库结构
 
@@ -12,6 +12,7 @@ my-dsh-plugins/
 │   ├── kaogong/                 # @deepseek-ai/dsh-tool-kaogong（Host + Client）
 │   ├── learning-classroom/      # @deepseek-ai/dsh-learning-classroom（Host + Client）
 │   ├── paper-reader/            # dsh-paper-reader（Host + Client）
+│   ├── speckit/                 # dsh-speckit（Cordis 根插件 + speckit / speckit-reviewer 预设 + 技能）
 │   └── worktable/01_content/    # dsh-worktable（Host + Client）
 ├── docs/
 │   └── plugin-development.md    # 本文档
@@ -27,7 +28,7 @@ my-dsh-plugins/
 ## 2. 必须满足的 DSH 插件契约
 
 1. **版本声明**：
-   - `engines.dsh` 需覆盖当前宿主版本，例如 `^0.2.1-rc.3 || ^0.2.2-rc.1 || ^0.3.0-alpha.1` 或 `>=0.2.2-rc.1 <0.4.0-0`。
+   - `engines.dsh` 需覆盖当前宿主版本，例如 `^0.2.1-rc.3 || ^0.2.2-rc.1 || ^0.3.0-alpha.1 || ^0.4.0-alpha.1`，双线兼容期可用 `>=0.2.2-rc.1 <0.5.0-0`（DSH 以 `includePrerelease: true` 匹配，预发布版本也落在范围内）。
    - `peerDependencies` 中的 `@deepseek-ai/cordis`、`@deepseek-ai/schemastery`、`@deepseek-ai/dsh-*` 需使用范围声明，不要写死旧版精确版本号。
 2. **Bundle 与入口**：
    - `dsh.bundle.patch` 必须指向 `./cordis.patch.yml`。
@@ -64,6 +65,15 @@ node "D:\programming\workspace\deepseek-harness\apps\cli\lib\bin.js" plugin --pr
   - 工具真正的 `execute` 入口仍须再次执行完整的异步身份与权限校验。
 - **嵌入式原生会话槽位**：`renderFactorySlot('conversation.content', ...)` 在 `0.3.0-rc.4` 中要求传入 `onWorkspaceSelected: async () => {}`。
 - **React 类型版本**：DSH `0.3.0-rc.4` 使用 `@types/react@19.x`；若插件 `devDependencies` 仍固定 `@types/react@18.x`，直接对 DSH 源码跑客户端类型检查时可能出现 `bigint` 与 `ReactNode` 不兼容提示，不影响运行时构建产物。
+
+## 4.1 DSH `0.4.0-alpha.1` 常见适配点
+
+- **关联服务键名（`.`, `:`）**：0.4 起规范键名改为 `:`（`connection:authentication`、`remote:<ns>`、`uiSession:<name>`），但运行时仍接受旧 `.` 键名并静默归一化；`0.3.x` 只认 `.`。**双线兼容期插件继续写 `.` 形式**（如 `connection.authentication`、`remote.directoryPicker`），等 `0.3` 退出 `engines.dsh` 范围后再一次性迁移到 `:`。
+- **Workspace 不再带 `path`**：`workspace` 存储域升至 v3，`Workspace.path` / `Workspace.status()` 移除；工作区主目录改读 `ctx.workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)`。需要兼容旧宿主时同时保留 `row.path` 回退（见 `worktable/01_content/src/framework/role-native.mjs` 的 `dirOf`）。客户端 `WorkspaceView.path` 名字不变（表示默认环境主目录）。
+- **ToolsService 必须有根注册表**：0.4 起 `ctx.tools.getAll()` 读取的是作用域选定的根注册表（原生 `@deepseek-ai/dsh-tool-registry-native` 或 PTC `-ptc`，由 base bundle / 预设挂载）；组合里没有根时抛 `ToolRegistryUnavailableError`。
+- **SystemPrompt 构造**：`new SystemPrompt(ctx, config)` 的 `config` 需要是 `SystemPrompt.Config({...})` 解析后的配置（含 volatile 访问器），不能再传 `{}`。
+- **存储迁移不可逆**：首次用 `0.4.0-alpha.1` 启动真实 profile 前，先备份 `<DSH_HOME>/storages/workspace.json` 与 `schedule.json`（会升到 v3，旧版本会拒绝改写后的文件）。
+- **speckit 预设必填项**：`@deepseek-ai/dsh-tool-todo` 的 `allowParallelInProgress`、`@deepseek-ai/dsh-tool-fs-search` 的 `sampleOverCapGlobResults` 自 `0.1.0-rc.7` 起为必填（缺省会导致预设校验失败），预设里须显式写值。
 
 ## 5. 标准开发与发布流程
 

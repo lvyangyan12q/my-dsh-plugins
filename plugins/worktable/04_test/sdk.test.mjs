@@ -9,7 +9,7 @@ import {requireProtocol} from '../01_content/src/sdk.mjs'
 test('independent consumer discovers declared protocol and refuses unknown versions or missing features without creating work',async()=>{
  const dir=await mkdtemp(join(tmpdir(),'worktable-sdk-')),services=new Map(),effects=[];
  const ctx={webServer:{register(){return()=>{}}},inject(keys,fn){if(keys.every(key=>services.has(key)))fn({...ctx,...Object.fromEntries(services)})},provide(key,value){services.set(key,value)},effect(fn){effects.push(fn)}};
- services.set('profileContext',{dir});services.set('connection',{});
+ services.set('profileContext',{dir});services.set('connection',{});services.set('connection.authentication',{});
  try{
   mountApplications(ctx);
   const protocol=services.get('worktableProtocol');

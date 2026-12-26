@@ -10,7 +10,7 @@ import {mountRoles} from '../01_content/src/framework/role-host.mjs'
 
 test('a request body captured by a retiring application generation aborts and never enters the replacement owner',async()=>{
  const dir=await mkdtemp(join(tmpdir(),'wt-generation-')),effects=[],routes=[];let activate;
- const ctx={connection:{admit:()=>({peer:{}})},profileContext:{dir},inject:(keys,install)=>{if(keys.length===2)activate=install},provide(){},effect:(factory,label)=>effects.push({factory,label}),webServer:{register:route=>{routes.push(route);return()=>{}}}};
+ const ctx={connection:{admit:()=>({peer:{}})},profileContext:{dir},inject:(keys,install)=>{if(keys.includes('profileContext')&&keys.includes('connection')&&keys.includes('connection.authentication'))activate=install},provide(){},effect:(factory,label)=>effects.push({factory,label}),webServer:{register:route=>{routes.push(route);return()=>{}}}};
  const response=()=>({writeHead(status){this.status=status},end(text){this.body=JSON.parse(text)}});
  try{mountApplications(ctx);activate(ctx);const route=routes.find(row=>row.path==='/api/worktable/applications');const get={method:'GET',headers:{}},baseline=response();await route.handler(get,baseline);assert.equal(baseline.status,200);
  const request=new PassThrough();request.method='POST';request.headers={'content-type':'application/json',host:'localhost'};request.write('{"action":"register",');const old=response(),pending=route.handler(request,old);await new Promise(resolve=>setImmediate(resolve));const retire=effects.find(row=>row.label==='worktable: release application service').factory();await retire();await pending;assert.equal(old.status,503);assert.equal(old.body.code,'generation-changed');

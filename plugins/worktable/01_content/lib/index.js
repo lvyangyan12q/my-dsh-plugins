@@ -1137,9 +1137,9 @@ async function readRequestText(request, limit, tooLarge, retiring) {
 }
 
 // src/framework/web-bridge-host.mjs
-function mountWebBridge(ctx) {
+function mountWebBridge(ctx2) {
   let runtime = null;
-  ctx.inject(["worktableApplications", "worktableCompositions", "worktableResources", "worktableRoles", "worktableTasks", "worktableAdmission", "connection", "connection.authentication"], (child) => {
+  ctx2.inject(["worktableApplications", "worktableCompositions", "worktableResources", "worktableRoles", "worktableTasks", "worktableAdmission", "connection", "connection.authentication"], (child) => {
     const service = new WebBridgeDirectory({ applications: child.worktableApplications, compositions: child.worktableCompositions, resources: child.worktableResources, roles: child.worktableRoles, tasks: child.worktableTasks, gate: child.worktableAdmission }), owned = { service, connection: child.connection, lifetime: new RequestLifetime() };
     runtime = owned;
     child.provide("worktableWebBridge", service);
@@ -1150,7 +1150,7 @@ function mountWebBridge(ctx) {
       });
     }, "worktable opt-in web bridge owner");
   });
-  for (const mode of ["api", "frame", "probe"]) ctx.effect(() => ctx.webServer.register({ kind: "exact", path: mode === "api" ? "/api/worktable/bridge" : "/api/worktable/bridge/" + mode, handler: async (req, res) => {
+  for (const mode of ["api", "frame", "probe"]) ctx2.effect(() => ctx2.webServer.register({ kind: "exact", path: mode === "api" ? "/api/worktable/bridge" : "/api/worktable/bridge/" + mode, handler: async (req, res) => {
     const send = (status, body) => {
       res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
       res.end(JSON.stringify(body));
@@ -1445,8 +1445,8 @@ var MigrationDirectory = class {
 };
 
 // src/framework/migration-host.mjs
-function mountMigrationRoutes(ctx, current2) {
-  ctx.effect(() => ctx.webServer.register({ kind: "exact", path: "/api/worktable/migrations", handler: async (req, res) => {
+function mountMigrationRoutes(ctx2, current2) {
+  ctx2.effect(() => ctx2.webServer.register({ kind: "exact", path: "/api/worktable/migrations", handler: async (req, res) => {
     const send = (status, value) => {
       res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
       res.end(JSON.stringify(value));
@@ -1616,9 +1616,9 @@ var CompositionDirectory = class {
 };
 
 // src/framework/composition-host.mjs
-function mountCompositions(ctx) {
+function mountCompositions(ctx2) {
   let owner = null;
-  ctx.inject(["worktableApplications", "connection", "connection.authentication"], (child) => {
+  ctx2.inject(["worktableApplications", "connection", "connection.authentication"], (child) => {
     const lifetime = new RequestLifetime();
     const service = new CompositionDirectory(child.worktableApplications, { validateDependencies: async (recipe, appId) => {
       for (const ref of recipe.connections) {
@@ -1641,7 +1641,7 @@ function mountCompositions(ctx) {
       });
     }, "worktable authoring lifetime");
   });
-  ctx.effect(() => ctx.webServer.register({ kind: "exact", path: "/api/worktable/compositions", handler: async (req, res) => {
+  ctx2.effect(() => ctx2.webServer.register({ kind: "exact", path: "/api/worktable/compositions", handler: async (req, res) => {
     const send = (status, value) => {
       res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
       res.end(JSON.stringify(value));
@@ -1930,9 +1930,9 @@ var ResourceDirectory = class {
 };
 
 // src/framework/resource-host.mjs
-function mountResources(ctx) {
+function mountResources(ctx2) {
   let owner;
-  ctx.inject(["worktableApplications", "profileContext", "connection", "connection.authentication", "worktableAdmission"], (child) => {
+  ctx2.inject(["worktableApplications", "profileContext", "connection", "connection.authentication", "worktableAdmission"], (child) => {
     if (!child.worktableApplications || !child.profileContext?.dir) return;
     const owned = new ResourceDirectory(join2(child.profileContext.dir, "worktable-platform", "resources.v1.json"), child.worktableApplications, child.worktableAdmission);
     const runtime = { service: owned, connection: child.connection, lifetime: new RequestLifetime() };
@@ -1943,7 +1943,7 @@ function mountResources(ctx) {
       await runtime.lifetime.close(() => owned.close());
     }, "worktable resource lifetime");
   });
-  ctx.effect(() => ctx.webServer.register({ kind: "exact", path: "/api/worktable/resources", handler: async (req, res) => {
+  ctx2.effect(() => ctx2.webServer.register({ kind: "exact", path: "/api/worktable/resources", handler: async (req, res) => {
     const send = (status, body) => {
       res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
       res.end(JSON.stringify(body));
@@ -2006,11 +2006,11 @@ function mountResources(ctx) {
 
 // src/framework/host.mjs
 import { join as join3, isAbsolute as isAbsolute2 } from "node:path";
-function protectWorktableRoutes(ctx, server) {
+function protectWorktableRoutes(ctx2, server) {
   function rejection(req) {
     let connection;
     try {
-      connection = ctx.get?.("connection");
+      connection = ctx2.get?.("connection");
     } catch {
     }
     if (!connection?.admit) return 503;
@@ -2042,14 +2042,14 @@ function protectWorktableRoutes(ctx, server) {
     } } : {}
   };
 }
-function mountApplications(ctx) {
+function mountApplications(ctx2) {
   const gate = new AdmissionGate();
-  mountResources(ctx);
-  mountCompositions(ctx);
-  mountWebBridge(ctx);
+  mountResources(ctx2);
+  mountCompositions(ctx2);
+  mountWebBridge(ctx2);
   let owner = null, closing = false;
-  mountMigrationRoutes(ctx, () => closing ? null : owner);
-  ctx.inject(["profileContext", "connection", "connection.authentication"], (platformCtx) => {
+  mountMigrationRoutes(ctx2, () => closing ? null : owner);
+  ctx2.inject(["profileContext", "connection", "connection.authentication"], (platformCtx) => {
     const profile = platformCtx.profileContext;
     if (!profile?.dir || !isAbsolute2(profile.dir)) return;
     const owned = new ApplicationDirectory(join3(profile.dir, "worktable-platform", "applications.v1.json"), { gate });
@@ -2079,7 +2079,7 @@ function mountApplications(ctx) {
       });
     }, "worktable: release application service");
   });
-  const dispose = ctx.webServer.register({ kind: "exact", path: "/api/worktable/applications", handler: async (req, res) => {
+  const dispose = ctx2.webServer.register({ kind: "exact", path: "/api/worktable/applications", handler: async (req, res) => {
     const send = (status, body) => {
       res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
       res.end(JSON.stringify(body));
@@ -2135,7 +2135,7 @@ function mountApplications(ctx) {
       send(error.status ?? 500, { code: error.code ?? "application-failed", error: error.status ? error.message : "\u5E94\u7528\u64CD\u4F5C\u5931\u8D25\uFF1B\u539F\u8BB0\u5F55\u4FDD\u7559\uFF0C\u8BF7\u91CD\u8BD5\u3002" });
     }
   } });
-  ctx.effect(() => () => {
+  ctx2.effect(() => () => {
     closing = true;
     dispose();
   }, "worktable: authenticated applications API");
@@ -2992,9 +2992,9 @@ var actionFields = {
   "handoff-open": ["action", "id"],
   "handoff-stop": ["action", "id"]
 };
-function mountTasks(ctx) {
+function mountTasks(ctx2) {
   let owner = null, closing = false;
-  ctx.inject(["worktableAdmission", "worktableApplications", "worktableRoles", "worktableResources", "profileContext", "connection", "connection.authentication", "sessionController", "sessionPersistence"], (child) => {
+  ctx2.inject(["worktableAdmission", "worktableApplications", "worktableRoles", "worktableResources", "profileContext", "connection", "connection.authentication", "sessionController", "sessionPersistence"], (child) => {
     child.effect(async function* () {
       const store = await TaskStore.open(join4(child.profileContext.dir, "worktable-platform", "tasks.v1.json"));
       const tasks = new TaskDirectory(store, { gate: child.worktableAdmission, applications: child.worktableApplications, roles: child.worktableRoles, resources: child.worktableResources, native: { prompt: (request, signal) => child.sessionController.prompt(request, signal), flush: () => child.sessionPersistence.flush(), cancel: (request) => child.sessionController.cancel(request) } });
@@ -3019,7 +3019,7 @@ function mountTasks(ctx) {
       };
     }, "worktable durable task owner");
   });
-  const remove = ctx.webServer.register({ kind: "exact", path: "/api/worktable/tasks", handler: async (req, res) => {
+  const remove = ctx2.webServer.register({ kind: "exact", path: "/api/worktable/tasks", handler: async (req, res) => {
     const send = (status, body) => {
       res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
       res.end(JSON.stringify(body));
@@ -3098,7 +3098,7 @@ function mountTasks(ctx) {
       runtime.requests.delete(request);
     }
   } });
-  ctx.effect(() => () => {
+  ctx2.effect(() => () => {
     closing = true;
     remove();
   }, "worktable authenticated task route");
@@ -3415,9 +3415,9 @@ var GenerationDirectory = class {
 };
 
 // src/framework/generation-host.mjs
-function mountGenerations(ctx) {
+function mountGenerations(ctx2) {
   let owner = null, closing = false;
-  ctx.inject(["worktableApplications", "worktableCompositions", "worktableTasks", "worktableRoles", "worktableAdmission", "profileContext", "connection", "connection.authentication", "sessionPersistence"], (child) => child.effect(async function* () {
+  ctx2.inject(["worktableApplications", "worktableCompositions", "worktableTasks", "worktableRoles", "worktableAdmission", "profileContext", "connection", "connection.authentication", "sessionPersistence"], (child) => child.effect(async function* () {
     const service = new GenerationDirectory(join6(child.profileContext.dir, "worktable-platform", "generations.v1.json"), { applications: child.worktableApplications, compositions: child.worktableCompositions, tasks: child.worktableTasks, roles: child.worktableRoles, gate: child.worktableAdmission, inspectNative: async (id4) => {
       await child.sessionPersistence.flush();
       const handle = await child.sessionPersistence.open(id4, "read");
@@ -3440,7 +3440,7 @@ function mountGenerations(ctx) {
       await lifetime.close(() => service.close());
     };
   }, "worktable generation owner"));
-  ctx.effect(() => ctx.webServer.register({ kind: "exact", path: "/api/worktable/generations", handler: async (req, res) => {
+  ctx2.effect(() => ctx2.webServer.register({ kind: "exact", path: "/api/worktable/generations", handler: async (req, res) => {
     const send = (status, value) => {
       res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" });
       res.end(JSON.stringify(value));
@@ -3492,7 +3492,7 @@ function mountGenerations(ctx) {
       send(error.status ?? 500, { code: error.code ?? "generation-failed", error: error.status ? error.message : "\u751F\u6210\u68C0\u67E5\u5931\u8D25\uFF1B\u65E7\u8349\u7A3F\u3001\u4EA7\u7269\u548C\u539F\u751F\u8F68\u8FF9\u4FDD\u7559\u3002" });
     }
   } }), "worktable authenticated generation API");
-  ctx.effect(() => () => {
+  ctx2.effect(() => () => {
     closing = true;
   }, "worktable generation route retirement");
 }
@@ -3713,34 +3713,46 @@ var same = (a, b) => {
     return false;
   }
 };
-function createRoleAuthority(ctx, capabilities) {
+var dirOf = (row) => {
+  if (!row || typeof row !== "object") return null;
+  try {
+    const envs = ctx.workspaceRegistry?.environments;
+    if (envs && typeof envs.mainDirectory === "function" && typeof row.defaultEnvironmentId === "string" && row.defaultEnvironmentId) {
+      const dir = envs.mainDirectory(row.defaultEnvironmentId);
+      if (typeof dir === "string" && dir) return dir;
+    }
+  } catch {
+  }
+  return typeof row.path === "string" ? row.path : null;
+};
+function createRoleAuthority(ctx2, capabilities) {
   const workspace = (cwd) => {
-    const row = ctx.workspaceRegistry.list().find((row2) => same(row2.path, cwd));
+    const row = ctx2.workspaceRegistry.list().find((row2) => same(dirOf(row2), cwd));
     if (!row) reject2("workspace-unavailable", "\u8BF7\u5148\u5728\u539F\u751FDSH\u767B\u8BB0\u89D2\u8272\u5DE5\u4F5C\u76EE\u5F55\u3002");
     return row;
   };
   const hydrateLegacy = async (sessionId) => {
-    const stored = await ctx.sessionPersistence.stat(sessionId);
+    const stored = await ctx2.sessionPersistence.stat(sessionId);
     if (!stored) reject2("session-missing", "\u89D2\u8272\u539F\u751F\u4F1A\u8BDD\u7F3A\u5931\uFF0C\u8BF7\u6062\u590D\u5386\u53F2\u6216\u660E\u786E\u66FF\u6362\u3002");
     if (stored.header?.id !== sessionId) reject2("native-identity", "\u89D2\u8272\u4F1A\u8BDD\u8EAB\u4EFD\u4E0D\u5339\u914D\u3002");
     if (stored.formatStatus === "migration-required") reject2("session-migration-required", "\u8BF7\u5148\u5728\u539F\u751FDSH\u5B8C\u6210\u4F1A\u8BDD\u8FC1\u79FB\u3002");
     if (stored.formatStatus !== void 0 && stored.formatStatus !== "current") reject2("native-identity", "\u539F\u751F\u4F1A\u8BDD\u683C\u5F0F\u672A\u77E5\u3002");
-    const projection = await ctx.sessionController.projections({ sessionId }, new AbortController().signal);
+    const projection = await ctx2.sessionController.projections({ sessionId }, new AbortController().signal);
     if (!projection) reject2("session-missing", "\u89D2\u8272\u539F\u751F\u4F1A\u8BDD\u7F3A\u5931\uFF0C\u8BF7\u6062\u590D\u5386\u53F2\u6216\u660E\u786E\u66FF\u6362\u3002");
     if (projection.kind !== "sequenced") reject2("session-migration-required", "\u8BF7\u5148\u5728\u539F\u751FDSH\u5B8C\u6210\u4F1A\u8BDD\u8FC1\u79FB\u3002");
     const presetId = projection.values?.agentPreset, cwd = stored.header.cwd;
     if (typeof presetId !== "string" || !presetId || typeof cwd !== "string" || !isAbsolute6(cwd)) reject2("native-identity", "\u5386\u53F2\u4F1A\u8BDD\u7F3A\u5C11\u53EF\u9A8C\u8BC1\u7684Agent\u6216\u76EE\u5F55\u3002");
-    const memberships = ctx.workspaceRegistry.list().filter((row) => row.sessionIds.includes(sessionId));
+    const memberships = ctx2.workspaceRegistry.list().filter((row) => row.sessionIds.includes(sessionId));
     if (memberships.length > 1) reject2("native-conflict", "\u539F\u751F\u4F1A\u8BDD\u5DE5\u4F5C\u533A\u5F52\u5C5E\u51B2\u7A81\u3002");
-    if (memberships.length !== 1 || !same(memberships[0].path, cwd)) reject2("workspace-membership", "\u89D2\u8272\u4F1A\u8BDD\u4E0D\u5728\u539F\u751F\u5DE5\u4F5C\u533A\u4E2D\u3002");
+    if (memberships.length !== 1 || !same(dirOf(memberships[0]), cwd)) reject2("workspace-membership", "\u89D2\u8272\u4F1A\u8BDD\u4E0D\u5728\u539F\u751F\u5DE5\u4F5C\u533A\u4E2D\u3002");
     return { sessionId, presetId, creation: { cwd } };
   };
   const existing = async (row) => {
-    const stored = await ctx.sessionPersistence.stat(row.sessionId);
+    const stored = await ctx2.sessionPersistence.stat(row.sessionId);
     if (!stored) reject2("session-missing", "\u89D2\u8272\u539F\u751F\u4F1A\u8BDD\u7F3A\u5931\uFF0C\u8BF7\u6062\u590D\u5386\u53F2\u6216\u660E\u786E\u66FF\u6362\u3002");
     if (stored.header.id !== row.sessionId) reject2("native-identity", "\u89D2\u8272\u4F1A\u8BDD\u8EAB\u4EFD\u4E0D\u5339\u914D\u3002");
     if (stored.formatStatus === "migration-required") reject2("session-migration-required", "\u8BF7\u5148\u5728\u539F\u751FDSH\u5B8C\u6210\u4F1A\u8BDD\u8FC1\u79FB\u3002");
-    const projection = await ctx.sessionController.projections({ sessionId: row.sessionId }, new AbortController().signal);
+    const projection = await ctx2.sessionController.projections({ sessionId: row.sessionId }, new AbortController().signal);
     if (!projection) reject2("session-missing", "\u89D2\u8272\u539F\u751F\u4F1A\u8BDD\u7F3A\u5931\uFF0C\u8BF7\u6062\u590D\u5386\u53F2\u6216\u660E\u786E\u66FF\u6362\u3002");
     if (projection.kind !== "sequenced") reject2("session-migration-required", "\u8BF7\u5148\u5728\u539F\u751FDSH\u5B8C\u6210\u4F1A\u8BDD\u8FC1\u79FB\u3002");
     if (projection.values.agentPreset !== row.presetId) reject2("agent-changed", "\u89D2\u8272\u539F\u751F\u4F1A\u8BDDAgent\u5DF2\u6539\u53D8\uFF0C\u8BF7\u660E\u786E\u66FF\u6362\u3002");
@@ -3757,7 +3769,7 @@ function createRoleAuthority(ctx, capabilities) {
     hydrateLegacy,
     validateLegacy: async (row, { allowMissing = false, creation } = {}) => {
       if (creation && !same(creation.cwd, row.creation.cwd)) reject2("workspace-changed", "\u65E7\u7ED1\u5B9A\u76EE\u5F55\u4E0E\u5E94\u7528\u58F0\u660E\u4E0D\u540C\uFF0C\u672A\u6539\u5199\u65E7\u4F1A\u8BDD\u76EE\u5F55\u3002");
-      if (allowMissing && !await ctx.sessionPersistence.stat(row.sessionId)) return { sessionId: row.sessionId, presetId: row.presetId, cwd: row.creation.cwd, status: "missing" };
+      if (allowMissing && !await ctx2.sessionPersistence.stat(row.sessionId)) return { sessionId: row.sessionId, presetId: row.presetId, cwd: row.creation.cwd, status: "missing" };
       return existing(row);
     },
     validateAttachment: async (definition, sessionId) => existing({ sessionId, presetId: definition.presetId, creation: definition.creation }),
@@ -3768,20 +3780,20 @@ function createRoleAuthority(ctx, capabilities) {
         if (error.code === "session-missing") reject2("creation-unknown", "\u539F\u751F\u521B\u5EFA\u7ED3\u679C\u672A\u77E5\uFF0C\u8BF7\u6838\u5BF9\u539F\u4F1A\u8BDD\u540E\u6062\u590D\u6216\u660E\u786E\u66FF\u6362\u3002");
         throw error;
       }
-      await ctx.sessionPersistence.flush();
+      await ctx2.sessionPersistence.flush();
       return row.sessionId;
     },
     create: async (row) => {
       const registered = workspace(row.creation.cwd);
-      if (await ctx.sessionPersistence.stat(row.sessionId)) reject2("native-conflict", "\u9884\u7559\u4F1A\u8BDD\u8EAB\u4EFD\u5DF2\u5B58\u5728\uFF0C\u8BF7\u6838\u5BF9\u540E\u6062\u590D\u6216\u660E\u786E\u66FF\u6362\u3002");
+      if (await ctx2.sessionPersistence.stat(row.sessionId)) reject2("native-conflict", "\u9884\u7559\u4F1A\u8BDD\u8EAB\u4EFD\u5DF2\u5B58\u5728\uFF0C\u8BF7\u6838\u5BF9\u540E\u6062\u590D\u6216\u660E\u786E\u66FF\u6362\u3002");
       let value;
       try {
-        value = await ctx.sessionController.create({ sessionId: row.sessionId, agentPreset: row.presetId, workspaceId: registered.id });
+        value = await ctx2.sessionController.create({ sessionId: row.sessionId, agentPreset: row.presetId, workspaceId: registered.id });
       } catch {
         reject2("creation-unknown", "\u539F\u751F\u521B\u5EFA\u7ED3\u679C\u672A\u77E5\uFF0C\u8BF7\u6838\u5BF9\u539F\u4F1A\u8BDD\u540E\u6062\u590D\u6216\u660E\u786E\u66FF\u6362\u3002");
       }
       if (value?.sessionId !== row.sessionId || value.agentPreset !== row.presetId) reject2("native-identity", "\u539F\u751F\u521B\u5EFA\u8FD4\u56DE\u4E86\u4E0D\u540C\u8EAB\u4EFD\u6216Agent\uFF0C\u8BF7\u6838\u5BF9\u539F\u751F\u4F1A\u8BDD\uFF1B\u672A\u81EA\u52A8\u91CD\u8BD5\u3002");
-      await ctx.sessionPersistence.flush();
+      await ctx2.sessionPersistence.flush();
       await existing(row);
       return value.sessionId;
     }
@@ -3789,9 +3801,9 @@ function createRoleAuthority(ctx, capabilities) {
 }
 
 // src/framework/role-host.mjs
-function mountRoles(ctx) {
+function mountRoles(ctx2) {
   let owner = null, closing = false;
-  ctx.inject(["worktableAdmission", "profileContext", "connection", "connection.authentication", "worktableApplications", "sessionController", "sessionPersistence", "workspaceRegistry", "agentPresets", "skills"], (child) => {
+  ctx2.inject(["worktableAdmission", "profileContext", "connection", "connection.authentication", "worktableApplications", "sessionController", "sessionPersistence", "workspaceRegistry", "agentPresets", "skills"], (child) => {
     child.effect(async function* () {
       const store = await RoleStore.open(join7(child.profileContext.dir, "worktable-platform", "roles.v1.json"));
       const capabilities = new CapabilityDirectory(store, child, child.worktableAdmission);
@@ -3825,7 +3837,7 @@ function mountRoles(ctx) {
       }
     }, "worktable role and capability owner");
   });
-  const remove = ctx.webServer.register({ kind: "exact", path: "/api/worktable/roles", handler: async (req, res) => {
+  const remove = ctx2.webServer.register({ kind: "exact", path: "/api/worktable/roles", handler: async (req, res) => {
     const send = (status, body) => {
       res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
       res.end(JSON.stringify(body));
@@ -3901,7 +3913,7 @@ function mountRoles(ctx) {
       runtime.requests.delete(task);
     }
   } });
-  ctx.effect(() => () => {
+  ctx2.effect(() => () => {
     closing = true;
     remove();
   }, "worktable role route");
@@ -4233,8 +4245,8 @@ async function saveProjectLayout(folder, layout, expectedRevision) {
 }
 
 // src/layout/project-layout-host.mjs
-function mountProjectLayouts(ctx) {
-  const server = protectWorktableRoutes(ctx, ctx.webServer);
+function mountProjectLayouts(ctx2) {
+  const server = protectWorktableRoutes(ctx2, ctx2.webServer);
   const dispose = server.register({ kind: "exact", path: "/api/worktable/project-layout", handler: async (req, res) => {
     const send = (code, value) => {
       res.writeHead(code, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
@@ -4261,7 +4273,7 @@ function mountProjectLayouts(ctx) {
       return send(error.status ?? 500, { status: "error", message: error.status ? error.message : "\u5E03\u5C40\u64CD\u4F5C\u5931\u8D25\uFF1B\u539F\u6587\u4EF6\u4FDD\u7559\uFF0C\u8BF7\u91CD\u8BD5\u3002" });
     }
   } });
-  ctx.effect(() => dispose, "worktable: authenticated project layout API");
+  ctx2.effect(() => dispose, "worktable: authenticated project layout API");
 }
 
 // src/index.ts
@@ -4380,7 +4392,7 @@ function resolveDshHomeSafe() {
   cachedDshHome = baseDshHome();
   return cachedDshHome;
 }
-var PLUGIN_VERSION = false ? "dev" : "0.10.0-rc.3.15";
+var PLUGIN_VERSION = false ? "dev" : "0.10.0-rc.3.16";
 var name = "dsh-worktable";
 var inject = ["webServer", "sessions", "connection", "connection.authentication"];
 var HEALTH_PATH = "/api/worktable/health";
@@ -4460,10 +4472,10 @@ function loadPkg(pkg) {
 function __wtLoadProbeStats() {
   return { attempts: loadProbeAttempts, homeSource: dshHomeSource };
 }
-function serverCwd(ctx, sessionId, clientCwd) {
+function serverCwd(ctx2, sessionId, clientCwd) {
   if (sessionId) {
     try {
-      const headerCwd = ctx.sessions?.get?.(sessionId)?.header?.cwd;
+      const headerCwd = ctx2.sessions?.get?.(sessionId)?.header?.cwd;
       if (typeof headerCwd === "string" && headerCwd) return headerCwd;
     } catch {
     }
@@ -4514,13 +4526,13 @@ async function gitStatus(cwd) {
     return { isRepo: false, branch: void 0, entries: [] };
   }
 }
-function setupTerminal(webServer, ctx) {
+function setupTerminal(webServer, ctx2) {
   if (typeof webServer.registerUpgrade !== "function") return;
   const wsMod = loadPkg("ws");
   const ptyMod = loadPkg("node-pty");
-  ctx.logger?.info?.("[dsh-worktable] term deps: ws=" + (wsMod ? "ok" : "MISSING") + " node-pty=" + (ptyMod ? "ok" : "MISSING"));
+  ctx2.logger?.info?.("[dsh-worktable] term deps: ws=" + (wsMod ? "ok" : "MISSING") + " node-pty=" + (ptyMod ? "ok" : "MISSING"));
   if (!wsMod || !ptyMod) {
-    ctx.logger?.warn("[dsh-worktable] \u7EC8\u7AEF\u8DEF\u7531\u672A\u6CE8\u518C\uFF1Aws/node-pty \u4E0D\u53EF\u7528");
+    ctx2.logger?.warn("[dsh-worktable] \u7EC8\u7AEF\u8DEF\u7531\u672A\u6CE8\u518C\uFF1Aws/node-pty \u4E0D\u53EF\u7528");
     return;
   }
   const WebSocketServer = wsMod.WebSocketServer ?? wsMod.default?.WebSocketServer;
@@ -4529,7 +4541,7 @@ function setupTerminal(webServer, ctx) {
   const wss = new WebSocketServer({ noServer: true });
   const terminals = /* @__PURE__ */ new Map();
   let closing = false;
-  ctx.effect(() => () => {
+  ctx2.effect(() => () => {
     closing = true;
     for (const release of terminals.values()) release();
     for (const ws of wss.clients) {
@@ -4542,7 +4554,7 @@ function setupTerminal(webServer, ctx) {
   }, "dsh-worktable: owned terminal connections");
   const spawnShell = () => process.platform === "win32" ? { cmd: "powershell.exe", args: ["-NoLogo", "-NoProfile"] } : { cmd: process.env.SHELL || "/bin/bash", args: [] };
   const clampDim = (v, fallback) => Math.min(1024, Math.max(2, Number.isFinite(v) ? v : fallback));
-  ctx.effect(() => webServer.registerUpgrade({
+  ctx2.effect(() => webServer.registerUpgrade({
     path: "/api/worktable/term",
     handler: (req, socket, head) => {
       wss.handleUpgrade(req, socket, head, (ws) => {
@@ -4551,7 +4563,7 @@ function setupTerminal(webServer, ctx) {
           return;
         }
         const u = new URL(req.url ?? "/", "http://dsh.internal");
-        const cwd = serverCwd(ctx, u.searchParams.get("sessionId") || void 0, u.searchParams.get("cwd") || void 0);
+        const cwd = serverCwd(ctx2, u.searchParams.get("sessionId") || void 0, u.searchParams.get("cwd") || void 0);
         const cols = clampDim(Number(u.searchParams.get("cols")), 80);
         const rows = clampDim(Number(u.searchParams.get("rows")), 24);
         let term = null;
@@ -4620,12 +4632,12 @@ function setupTerminal(webServer, ctx) {
     }
   }), "dsh-worktable: terminal upgrade");
 }
-function hostCapabilities(ctx) {
+function hostCapabilities(ctx2) {
   const out = {};
   for (const name2 of ["webServer", "connection", "profileContext", "sessions"]) {
     let present = false;
     try {
-      present = ctx.get?.(name2) !== void 0;
+      present = ctx2.get?.(name2) !== void 0;
     } catch {
       present = false;
     }
@@ -4633,23 +4645,23 @@ function hostCapabilities(ctx) {
   }
   return out;
 }
-function admittedCaller(ctx, req) {
+function admittedCaller(ctx2, req) {
   try {
-    const connection = ctx.get?.("connection");
+    const connection = ctx2.get?.("connection");
     if (!connection?.admit) return false;
     return !("rejection" in connection.admit(req));
   } catch {
     return false;
   }
 }
-function apply(ctx) {
-  const originalServer = ctx.webServer;
-  const webServer = originalServer ? protectWorktableRoutes(ctx, originalServer) : null;
+function apply(ctx2) {
+  const originalServer = ctx2.webServer;
+  const webServer = originalServer ? protectWorktableRoutes(ctx2, originalServer) : null;
   if (!webServer) {
-    ctx.logger?.warn("[dsh-worktable] ctx.webServer \u4E0D\u53EF\u7528\uFF08headless profile\uFF1F\uFF09\uFF0C\u8DF3\u8FC7\u670D\u52A1\u7AEF\u8DEF\u7531");
+    ctx2.logger?.warn("[dsh-worktable] ctx.webServer \u4E0D\u53EF\u7528\uFF08headless profile\uFF1F\uFF09\uFF0C\u8DF3\u8FC7\u670D\u52A1\u7AEF\u8DEF\u7531");
     return;
   }
-  const registerRoute = (route) => ctx.effect(() => webServer.register(route), "dsh-worktable: HTTP " + route.path);
+  const registerRoute = (route) => ctx2.effect(() => webServer.register(route), "dsh-worktable: HTTP " + route.path);
   registerRoute({
     kind: "exact",
     path: HEALTH_PATH,
@@ -4658,15 +4670,15 @@ function apply(ctx) {
         plugin: "dsh-worktable",
         version: PLUGIN_VERSION,
         ok: true,
-        ...admittedCaller(ctx, req) ? { hostCapabilities: hostCapabilities(ctx) } : {}
+        ...admittedCaller(ctx2, req) ? { hostCapabilities: hostCapabilities(ctx2) } : {}
       });
     }
   });
-  mountApplications(ctx);
-  mountRoles(ctx);
-  mountTasks(ctx);
-  mountGenerations(ctx);
-  mountProjectLayouts(ctx);
+  mountApplications(ctx2);
+  mountRoles(ctx2);
+  mountTasks(ctx2);
+  mountGenerations(ctx2);
+  mountProjectLayouts(ctx2);
   registerRoute({
     kind: "exact",
     path: "/api/worktable/file",
@@ -4798,7 +4810,7 @@ function apply(ctx) {
     handler: async (req, res) => {
       try {
         const body = await readJsonBody(req);
-        const path = typeof body.path === "string" && body.path ? body.path : serverCwd(ctx, body.sessionId, body.cwd);
+        const path = typeof body.path === "string" && body.path ? body.path : serverCwd(ctx2, body.sessionId, body.cwd);
         json(res, 200, await listDirectory(path));
       } catch (err) {
         json(res, 500, { path: "", entries: [], truncated: false, error: String(err) });
@@ -4812,12 +4824,12 @@ function apply(ctx) {
       try {
         let registry = null;
         try {
-          registry = ctx.workspaceRegistry ?? null;
+          registry = ctx2.workspaceRegistry ?? null;
         } catch {
         }
         if (!registry) {
           try {
-            registry = ctx.get?.("workspaceRegistry") ?? null;
+            registry = ctx2.get?.("workspaceRegistry") ?? null;
           } catch {
           }
         }
@@ -4920,11 +4932,11 @@ function apply(ctx) {
     path: "/api/worktable/git",
     handler: async (req, res) => {
       const body = await readJsonBody(req);
-      const cwd = serverCwd(ctx, body.sessionId, body.cwd);
+      const cwd = serverCwd(ctx2, body.sessionId, body.cwd);
       json(res, 200, await gitStatus(cwd));
     }
   });
-  setupTerminal(webServer, ctx);
+  setupTerminal(webServer, ctx2);
 }
 export {
   HEALTH_PATH,

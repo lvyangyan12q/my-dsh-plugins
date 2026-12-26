@@ -1436,6 +1436,7 @@ const REAL_MODULE_PATHS = {
   tools: join(CHECKOUT, 'packages', 'core', 'tools', 'lib', 'index.js'),
   systemPrompt: join(CHECKOUT, 'packages', 'core', 'system-prompt', 'lib', 'index.js'),
   scope: join(CHECKOUT, 'packages', 'core', 'scope', 'lib', 'index.js'),
+  nativeToolRegistry: join(CHECKOUT, 'packages', 'core', 'tool-registry-native', 'lib', 'index.js'),
 }
 
 async function loadRealDsh() {
@@ -1443,17 +1444,19 @@ async function loadRealDsh() {
     if (!existsSync(filePath)) return null
   }
   try {
-    const [cordis, tools, systemPrompt, scope] = await Promise.all([
+    const [cordis, tools, systemPrompt, scope, nativeRegistry] = await Promise.all([
       import(pathToFileURL(REAL_MODULE_PATHS.cordis).href),
       import(pathToFileURL(REAL_MODULE_PATHS.tools).href),
       import(pathToFileURL(REAL_MODULE_PATHS.systemPrompt).href),
       import(pathToFileURL(REAL_MODULE_PATHS.scope).href),
+      import(pathToFileURL(REAL_MODULE_PATHS.nativeToolRegistry).href),
     ])
     if (typeof cordis.Context !== 'function') return null
     if (typeof cordis.Service !== 'function') return null
     if (typeof tools.ToolsService !== 'function' || typeof tools.assertSupportedJsonSchema !== 'function') return null
     if (typeof systemPrompt.SystemPrompt !== 'function') return null
     if (typeof scope.createScope !== 'function' || typeof scope.bindScopeParent !== 'function') return null
+    if (typeof nativeRegistry.apply !== 'function') return null
     return {
       Context: cordis.Context,
       Service: cordis.Service,
@@ -1462,6 +1465,8 @@ async function loadRealDsh() {
       SystemPrompt: systemPrompt.SystemPrompt,
       createScope: scope.createScope,
       bindScopeParent: scope.bindScopeParent,
+      // 0.4 起 ToolsService 需要作用域选定根注册表（原生或 PTC）后才能 getAll；测试挂真实原生根。
+      nativeToolRegistry: nativeRegistry,
     }
   } catch {
     return null
@@ -1533,7 +1538,7 @@ describe('central-agent hub 工具层：真实 Cordis 契约', () => {
     const root = new Context()
     const facade = createFacade({ ok: true, operation: 'get_task', task: { id: 't1', status: 'reviewed' } })
     root.provide('centralAgent', facade)
-    new SystemPrompt(root, {})
+    new SystemPrompt(root, SystemPrompt.Config({}))
     new ToolsService(root)
 
     const definition = createCentralAgentTool(root, {})
@@ -1561,7 +1566,7 @@ describe('central-agent hub 工具层：真实 Cordis 契约', () => {
   it('真实 tools 注册会拒绝缺少 output.render 的定义（对照，证明测试确实经过宿主校验）', { skip: realSkip }, () => {
     const { Context, ToolsService, SystemPrompt } = REAL_DSH
     const root = new Context()
-    new SystemPrompt(root, {})
+    new SystemPrompt(root, SystemPrompt.Config({}))
     new ToolsService(root)
     assert.throws(
       () => root.tools.register({ name: 'broken', description: 'x', parameters: { type: 'object', properties: {} } }),
@@ -1646,7 +1651,7 @@ describe('central-agent hub 工具层：真实 Cordis 契约', () => {
   })
 
   it('真实 Cordis+scope：preset scope 隔离全局工具，central_agent 唯一；晚注册/移除/释放同步生效', { skip: realSkip }, async () => {
-    const { Context, ToolsService, SystemPrompt, createScope, bindScopeParent } = REAL_DSH
+    const { Context, ToolsService, SystemPrompt, createScope, bindScopeParent, nativeToolRegistry } = REAL_DSH
     const toolOf = (name) => ({
       name,
       description: name,
@@ -1655,8 +1660,9 @@ describe('central-agent hub 工具层：真实 Cordis 契约', () => {
       execute: async () => 'ok',
     })
     const root = new Context()
-    new SystemPrompt(root, {})
+    new SystemPrompt(root, SystemPrompt.Config({}))
     new ToolsService(root)
+    await root.plugin(nativeToolRegistry)
     root.tools.register(toolOf('host-global'))
     const presetKey = {}
     const preset = createScope(root, presetKey)

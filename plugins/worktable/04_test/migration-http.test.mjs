@@ -8,7 +8,7 @@ import {mountApplications} from '../01_content/src/framework/host.mjs'
 
 test('authenticated Host route enforces managed upgrade admission and preserves unknown ledger bytes',async()=>{
  const dir=await mkdtemp(join(tmpdir(),'wt-migration-http-')),routes=[],services={},effects=[];let admitted=false;
- const ctx={profileContext:{dir},connection:{admit:()=>admitted?{peer:{}}:{rejection:401}},inject:(keys,install)=>{if(keys.includes('profileContext')&&keys.includes('connection')&&keys.length===2)install(ctx)},provide:(name,value)=>{services[name]=value},effect:(factory,label)=>effects.push({factory,label}),webServer:{register:route=>{routes.push(route);return()=>{}}}};
+ const ctx={profileContext:{dir},connection:{admit:()=>admitted?{peer:{}}:{rejection:401}},inject:(keys,install)=>{if(keys.includes('profileContext')&&keys.includes('connection')&&keys.includes('connection.authentication'))install(ctx)},provide:(name,value)=>{services[name]=value},effect:(factory,label)=>effects.push({factory,label}),webServer:{register:route=>{routes.push(route);return()=>{}}}};
  const call=async(path,body)=>{const route=routes.find(row=>row.path===path);assert.ok(route,'public route registered: '+path);const req=Readable.from([JSON.stringify(body)]);req.method='POST';req.headers={'content-type':'application/json',host:'localhost'};const res={writeHead(code){this.status=code},end(text){this.body=JSON.parse(text)}};await route.handler(req,res);return res};
  try{
   mountApplications(ctx);for(const effect of effects.filter(row=>row.label==='worktable authenticated migration API'))effect.factory();assert.equal((await call('/api/worktable/migrations',{action:'get',viewId:'absent'})).status,401);admitted=true;

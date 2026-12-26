@@ -7,9 +7,21 @@ const same=(a,b)=>{
  if(normalized(a)===normalized(b))return true
  try{return normalized(realpathSync.native(a))===normalized(realpathSync.native(b))}catch{return false}
 }
+/** 工作区主目录：0.4 起 Workspace 不再有 path，主目录在默认环境的 mainDirectory 上；旧版回退 row.path。 */
+const dirOf=row=>{
+ if(!row||typeof row!=='object')return null
+ try{
+  const envs=ctx.workspaceRegistry?.environments
+  if(envs&&typeof envs.mainDirectory==='function'&&typeof row.defaultEnvironmentId==='string'&&row.defaultEnvironmentId){
+   const dir=envs.mainDirectory(row.defaultEnvironmentId)
+   if(typeof dir==='string'&&dir)return dir
+  }
+ }catch{}
+ return typeof row.path==='string'?row.path:null
+}
 /** Exact rc.3 public Host interfaces; read-only validation never opens or migrates a Session. */
 export function createRoleAuthority(ctx,capabilities){
- const workspace=cwd=>{const row=ctx.workspaceRegistry.list().find(row=>same(row.path,cwd));if(!row)reject('workspace-unavailable','请先在原生DSH登记角色工作目录。');return row}
+ const workspace=cwd=>{const row=ctx.workspaceRegistry.list().find(row=>same(dirOf(row),cwd));if(!row)reject('workspace-unavailable','请先在原生DSH登记角色工作目录。');return row}
  const hydrateLegacy=async sessionId=>{
   const stored=await ctx.sessionPersistence.stat(sessionId)
   if(!stored)reject('session-missing','角色原生会话缺失，请恢复历史或明确替换。')
@@ -23,7 +35,7 @@ export function createRoleAuthority(ctx,capabilities){
   if(typeof presetId!=='string'||!presetId||typeof cwd!=='string'||!isAbsolute(cwd))reject('native-identity','历史会话缺少可验证的Agent或目录。')
   const memberships=ctx.workspaceRegistry.list().filter(row=>row.sessionIds.includes(sessionId))
   if(memberships.length>1)reject('native-conflict','原生会话工作区归属冲突。')
-  if(memberships.length!==1||!same(memberships[0].path,cwd))reject('workspace-membership','角色会话不在原生工作区中。')
+  if(memberships.length!==1||!same(dirOf(memberships[0]),cwd))reject('workspace-membership','角色会话不在原生工作区中。')
   return {sessionId,presetId,creation:{cwd}}
  }
  const existing=async row=>{

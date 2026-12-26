@@ -13,7 +13,7 @@ import {mountApplications} from '../01_content/src/framework/host.mjs'
 // fs mocks, real DSH profiles, native models, or production listeners are involved.
 test('real filesystem write refusal through HTTP preserves old instances and identical retry succeeds after recovery',{skip:process.platform!=='win32'},async()=>{
  const dir=await mkdtemp(join(tmpdir(),'wt-storage-http-')),effects=[],routes=[];let activate,locker,server;
- const ctx={connection:{admit:()=>({peer:{}})},profileContext:{dir},inject:(keys,callback)=>{if(keys.length===2)activate=callback},provide(){},effect:(factory,label)=>effects.push({factory,label}),webServer:{register:route=>{routes.push(route);return()=>{}}}};
+ const ctx={connection:{admit:()=>({peer:{}})},profileContext:{dir},inject:(keys,callback)=>{if(keys.includes('profileContext')&&keys.includes('connection')&&keys.includes('connection.authentication'))activate=callback},provide(){},effect:(factory,label)=>effects.push({factory,label}),webServer:{register:route=>{routes.push(route);return()=>{}}}};
  const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
  try{
   mountApplications(ctx);activate(ctx);const route=routes.find(row=>row.path==='/api/worktable/applications');
